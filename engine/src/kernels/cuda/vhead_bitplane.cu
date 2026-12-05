@@ -91,6 +91,69 @@ __device__ __forceinline__ void atomic_max_float(int32_t* addr, float val) {
     atomicMax(addr, float_to_ordered(val));
 }
 
+__device__ __forceinline__ uint32_t vhead_ld32u(const uint8_t* p) {
+    uint32_t v;
+    __builtin_memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+__device__ __forceinline__ int vhead_ld32i(const void* p) {
+    int v;
+    __builtin_memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+__device__ __forceinline__ float vhead_qsum4(float v) {
+#if defined(__gfx906__)
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0xB1, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x4E, 0xf, 0xf, false));
+#elif defined(__HIPCC__)
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xf, 0xf, false));
+#else
+    v += __shfl_xor_sync(0xffffffffu, v, 1);
+    v += __shfl_xor_sync(0xffffffffu, v, 2);
+#endif
+    return v;
+}
+
+__device__ __forceinline__ float vhead_tmax32_from4(float v) {
+#if defined(__gfx906__)
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x141, 0xf, 0xf, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x140, 0xf, 0xf, false)));
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 16));
+#elif defined(__HIPCC__)
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xf, 0xf, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xf, 0xf, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false)));
+#else
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 4));
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 8));
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 16));
+#endif
+    return v;
+}
+
+__device__ __forceinline__ float vhead_wsum32(float v) {
+#if defined(__gfx906__)
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0xB1, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x4E, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x141, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x140, 0xf, 0xf, false));
+    v += __shfl_xor_sync(0xffffffffu, v, 16);
+#elif defined(__HIPCC__)
+    v += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xf, 0xf, false));
+#else
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+#endif
+    return v;
+}
+
 __device__ __forceinline__ uint32_t unpack_s4x4(uint16_t p) {
     const uint32_t v = (uint32_t) (p & 0x000Fu) |
                        ((uint32_t) (p & 0x00F0u) << 4) |
@@ -669,12 +732,8 @@ __global__ void __launch_bounds__(128) vhead_stage1_hip_kernel(
 #pragma unroll
     for (int t = 0; t < MAX_T; ++t) {
         if (t >= T) break;
-        float ap0 = acc0[t];
-        float ap1 = acc1[t];
-        ap0 += __shfl_xor_sync(0xffffffffu, ap0, 1);
-        ap0 += __shfl_xor_sync(0xffffffffu, ap0, 2);
-        ap1 += __shfl_xor_sync(0xffffffffu, ap1, 1);
-        ap1 += __shfl_xor_sync(0xffffffffu, ap1, 2);
+        const float ap0 = vhead_qsum4(acc0[t]);
+        const float ap1 = vhead_qsum4(acc1[t]);
 
         const float xn = s_xnorm[t];
         const float rad0 = rho0 * xn;
@@ -684,13 +743,8 @@ __global__ void __launch_bounds__(128) vhead_stage1_hip_kernel(
         const float lo1 = v1 ? (ap1 - rad1) : -1e30f;
         const float hi1 = v1 ? (ap1 + rad1) : -1e38f;
 
-        float tile_lo = fmaxf(lo0, lo1);
-        float tile_hi = fmaxf(hi0, hi1);
-#pragma unroll
-        for (int o = 4; o < 32; o <<= 1) {
-            tile_lo = fmaxf(tile_lo, __shfl_xor_sync(0xffffffffu, tile_lo, o));
-            tile_hi = fmaxf(tile_hi, __shfl_xor_sync(0xffffffffu, tile_hi, o));
-        }
+        const float tile_lo = vhead_tmax32_from4(fmaxf(lo0, lo1));
+        const float tile_hi = vhead_tmax32_from4(fmaxf(hi0, hi1));
         if (g == 0 && tig == 0) {
             d_tile_hi[(size_t) t * (size_t) n_tiles + (size_t) tile] = tile_hi;
             if (tile_lo > ordered_to_float(*reinterpret_cast<volatile int32_t*>(d_max_lo + t))) {
@@ -714,15 +768,12 @@ __device__ __forceinline__ float exact_dot_q8_0_warp(const uint8_t* __restrict__
         int dot = 0;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            const uint8_t* p = blk + 2 + j * 4;
-            const int wv = (int) ((uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24));
+            const int wv = vhead_ld32i(blk + 2 + j * 4);
             dot = STRATA_DP4A(wv, x4[j], dot);
         }
         sum = fmaf(dw * dx, (float) dot, sum);
     }
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
-    return sum;
+    return vhead_wsum32(sum);
 }
 
 __device__ __forceinline__ float exact_dot_q6_k_warp(const uint8_t* __restrict__ raw_w, int row,
@@ -736,7 +787,8 @@ __device__ __forceinline__ float exact_dot_q6_k_warp(const uint8_t* __restrict__
         const int sub = gsub & 15;
         const uint8_t* blk = rsrc + (size_t) sb * 210u;
         const int8_t sc = reinterpret_cast<const int8_t*>(blk + 192)[sub];
-        const float d_all = __half2float(__ushort_as_half((uint16_t) blk[208] | ((uint16_t) blk[209] << 8)));
+        const uint16_t dbits = (uint16_t) blk[208] | ((uint16_t) blk[209] << 8);
+        const float d_all = __half2float(__ushort_as_half(dbits));
         const float d_sub = d_all * (float) sc;
 
         const int b32 = gsub >> 1;
@@ -744,14 +796,27 @@ __device__ __forceinline__ float exact_dot_q6_k_warp(const uint8_t* __restrict__
         const float dx = __low2float(xt[b32].ds);
         const int8_t* xq16 = xt[b32].qs + half16 * 16;
 
+        const int n = sub >> 3;
+        const int rem = sub & 7;
+        const int l0 = (rem & 1) * 16;
+        const int qid = rem >> 1;
+        const uint8_t* ql_p = blk + 64 * n + ((qid & 1) ? 32 : 0) + l0;
+        const int ql_shift = (qid >= 2) ? 4 : 0;
+        const uint8_t* qh_p = blk + 128 + 32 * n + l0;
+        const int qh_shift = 2 * qid;
+
         int dot = 0;
 #pragma unroll
-        for (int j = 0; j < 16; ++j) dot += decode_q6k_elem(blk, sub, j) * (int) xq16[j];
+        for (int w = 0; w < 4; ++w) {
+            const uint32_t ql4 = (vhead_ld32u(ql_p + 4 * w) >> ql_shift) & 0x0F0F0F0Fu;
+            const uint32_t qh4 = ((vhead_ld32u(qh_p + 4 * w) >> qh_shift) & 0x03030303u) << 4;
+            const uint32_t q_s8 = ((ql4 | qh4) + 0x60606060u) ^ 0x80808080u;
+            const int x_s8 = vhead_ld32i(xq16 + 4 * w);
+            dot = STRATA_DP4A((int) q_s8, x_s8, dot);
+        }
         sum = fmaf(d_sub * dx, (float) dot, sum);
     }
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
-    return sum;
+    return vhead_wsum32(sum);
 }
 
 // ---- Stage 2 Multi-CTA Exact Tile Refinement (grid = (32, T), 4 warps/CTA = 128 warps/token) ----
@@ -941,7 +1006,13 @@ bool vhead_bitplane_argmax(BitplaneHeadHandle* h, const void* x_q8_1, int T, int
     const unsigned grid_s1 = (unsigned) ((h->n_tiles + 3) / 4);
 #if defined(__HIPCC__)
     if (is_q6k) {
-        if (T <= 4)
+        if (T == 1)
+            vhead_stage1_hip_kernel<true, 1><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, h->rho, xq, h->d_x_norm,
+                                                                     h->d_x_sum, h->n_in, h->n_out, T, h->d_max_lo, h->d_tile_hi);
+        else if (T == 2)
+            vhead_stage1_hip_kernel<true, 2><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, h->rho, xq, h->d_x_norm,
+                                                                     h->d_x_sum, h->n_in, h->n_out, T, h->d_max_lo, h->d_tile_hi);
+        else if (T <= 4)
             vhead_stage1_hip_kernel<true, 4><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, h->rho, xq, h->d_x_norm,
                                                                      h->d_x_sum, h->n_in, h->n_out, T, h->d_max_lo, h->d_tile_hi);
         else if (T <= 8)
@@ -951,7 +1022,13 @@ bool vhead_bitplane_argmax(BitplaneHeadHandle* h, const void* x_q8_1, int T, int
             vhead_stage1_hip_kernel<true, 16><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, h->rho, xq, h->d_x_norm,
                                                                       h->d_x_sum, h->n_in, h->n_out, T, h->d_max_lo, h->d_tile_hi);
     } else {
-        if (T <= 4)
+        if (T == 1)
+            vhead_stage1_hip_kernel<false, 1><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, h->rho, xq, h->d_x_norm,
+                                                                      h->d_x_sum, h->n_in, h->n_out, T, h->d_max_lo, h->d_tile_hi);
+        else if (T == 2)
+            vhead_stage1_hip_kernel<false, 2><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, h->rho, xq, h->d_x_norm,
+                                                                      h->d_x_sum, h->n_in, h->n_out, T, h->d_max_lo, h->d_tile_hi);
+        else if (T <= 4)
             vhead_stage1_hip_kernel<false, 4><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, h->rho, xq, h->d_x_norm,
                                                                       h->d_x_sum, h->n_in, h->n_out, T, h->d_max_lo, h->d_tile_hi);
         else if (T <= 8)

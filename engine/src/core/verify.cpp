@@ -3630,8 +3630,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, int64_t l
                         *hu = wt.find("output_hc_up.weight");
         if (!hn || !hd || !hu) { err = "verify: an output_hc_* weight is missing"; return false; }
         static const bool logits_dump = std::getenv("STRATA_LOGITS_DUMP") != nullptr;
+#if defined(STRATA_USE_HIP)
+        const bool q6k_bp_t_ok = T >= 1;
+#else
+        const bool q6k_bp_t_ok = T >= 4;
+#endif
         const bool use_bitplane = head_ != nullptr && head_->loaded() && head_->bitplane() != nullptr &&
-                                  T <= 16 && (head_->type() == 8 || T >= 4) && !logits_dump;
+                                  T <= 16 && (head_->type() == 8 || q6k_bp_t_ok) && !logits_dump;
         if (!fuse_head_gr) launch_r_pin_copy();
       for (int h0 = 0; h0 < T; h0 += kFusedGrMaxT) {
         const int HT = std::min(T - h0, kFusedGrMaxT);   // this chunk's columns: h0 .. h0 + HT

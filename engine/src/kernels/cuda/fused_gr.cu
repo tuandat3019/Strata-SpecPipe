@@ -60,8 +60,22 @@ constexpr int UP_COLS = 32;                      // columns d per `up` block (x 
 constexpr int UP_BLOCKS = N / UP_COLS;           // 80
 
 __device__ __forceinline__ float warp_sum(float v) {
+#if defined(__gfx906__)
+    v += __shfl_xor_sync(0xffffffffu, v, 16);
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x128, 0xf, 0xf, false));
+    v += __shfl_xor_sync(0xffffffffu, v, 4);
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x4E, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0xB1, 0xf, 0xf, false));
+#elif defined(__HIPCC__)
+    v += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xf, 0xf, false));
+#else
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+#endif
     return v;
 }
 // warp_sum of 8 independent values at once, token t's total ending in every lane whose bits 4..2 spell t ((lane >> 2) & 7).  The same
@@ -2186,7 +2200,16 @@ constexpr int Q8_RPW = 4;                           // down rows per warp
 constexpr int Q8_RG = LR / (WARPS * Q8_RPW);        // 10 row groups (+1: the inject rows)
 // the chunk width: the largest multiple of 128 up to 1024 that divides n_embd (Flash-Next's 2560: 640, as before; q4_lite's 2048: 1024; 3072: 1024;
 // 4096: 1024: at most 16 chunks of the scratch's room), so a stream is a whole number of chunks and no column of D is left out (a fixed 640 left D % 640 columns unread at 2048/3072/4096)
-constexpr int q8_chunk_cols(int n) { int best = 128; for (int k = 128; k <= 1024; k += 128) if (n % k == 0) best = k; return best; }
+constexpr int q8_chunk_cols(int n) {
+#if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+    const int cap = 512;
+#else
+    const int cap = 1024;
+#endif
+    int best = 128;
+    for (int k = 128; k <= cap; k += 128) if (n % k == 0) best = k;
+    return best;
+}
 constexpr int Q8_KC = q8_chunk_cols(N), Q8_NKC = D / Q8_KC;      // 16 chunks, 4 per stream in Flash-Next
 static_assert(N % Q8_KC == 0 && D % Q8_KC == 0, "fused_gr Q8_0 read: n_embd must be a multiple of 128 (chunks of the largest such width <= 1024)");
 static_assert(LR % (WARPS * 4) == 0, "fused_gr Q8_0 read: hc_lr must be a multiple of 32");
@@ -5253,23 +5276,27 @@ __global__ void __launch_bounds__(THREADS) persist_kernel(PArgs f) {
     // (C) the up projection, a thread pair per row (block b: columns 32 b .. 32 b + 31 of all four streams), then the
     // epilogue as gr_up_kernel
     {
+        static_assert(LR % 16 == 0, "persist_kernel requires hc_lr divisible by 16");
+        constexpr int HALF_LR = LR / 2;
+        constexpr int HALF_U4 = HALF_LR / 8;
+        constexpr int BATCH_U4 = (HALF_U4 % 4 == 0) ? 4 : ((HALF_U4 % 5 == 0) ? 5 : 1);
         const int d0 = b * UPC;
         const int ur = tid >> 1, uh = tid & 1, uc = ur / UPC, udd = ur - uc * UPC, ui = uc * N + d0 + udd;
-        const uint4* w4u = reinterpret_cast<const uint4*>(a0.w_up + (size_t) ui * LR) + uh * 20;
+        const uint4* w4u = reinterpret_cast<const uint4*>(a0.w_up + (size_t) ui * LR) + uh * HALF_U4;
         A v[T];
 #pragma unroll
         for (int k = 0; k < T; ++k) v[k] = 0;
 #pragma unroll 1
-        for (int j0 = 0; j0 < 20; j0 += 5) {   // five chunks a batch (all twenty at once costs registers)
-            uint4 w[5];
+        for (int j0 = 0; j0 < HALF_U4; j0 += BATCH_U4) {
+            uint4 w[BATCH_U4];
 #pragma unroll
-            for (int q = 0; q < 5; ++q) w[q] = __ldg(w4u + j0 + q);
+            for (int q = 0; q < BATCH_U4; ++q) w[q] = __ldg(w4u + j0 + q);
 #pragma unroll
-            for (int q = 0; q < 5; ++q)
+            for (int q = 0; q < BATCH_U4; ++q)
 #pragma unroll
                 for (int k = 0; k < T; ++k) {
-                    if constexpr (DP) v[k] += dot8d(w[q], &lo[k][uh * 160] + (j0 + q) * 8);
-                    else v[k] += dot8(w[q], &lo[k][uh * 160] + (j0 + q) * 8);
+                    if constexpr (DP) v[k] += dot8d(w[q], &lo[k][uh * HALF_LR] + (j0 + q) * 8);
+                    else v[k] += dot8(w[q], &lo[k][uh * HALF_LR] + (j0 + q) * 8);
                 }
         }
         float acc[T];
@@ -5366,9 +5393,9 @@ void fused_gr_persist_init() {
 #endif
     cudaDeviceProp prop{};
     cudaGetDeviceProperties(&prop, dev);
-    if (prop.warpSize != 32) {
-        std::fprintf(stderr, "strata hc: CUDA%d: STRATA_HC_PERSIST=1 is off here: the kernel is written for 32-lane waves "
-                             "(this card runs %d)\n", dev, prop.warpSize);
+    if (prop.warpSize != 32 && prop.warpSize != 64) {
+        std::fprintf(stderr, "strata hc: CUDA%d: STRATA_HC_PERSIST=1 is off here: unsupported wave size (%d)\n",
+                     dev, prop.warpSize);
         return;
     }
 #if defined(__HIPCC__)

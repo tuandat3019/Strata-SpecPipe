@@ -352,6 +352,23 @@ __device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_vmmq(const int* __restri
     const float2 dm4f = __half22float2(dm4);
     return dm4f.x * sumf_d - dm4f.y * sumf_m;
 }
+__device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_qsum(const int* __restrict__ v, const int* __restrict__ u,
+                                                             const int* __restrict__ dot2_pre,
+                                                             const uint8_t* __restrict__ sc, const uint8_t* __restrict__ m,
+                                                             const half2& dm4, const float* __restrict__ d8) {
+    float sumf_d = 0.0f;
+    float sumf_m = 0.0f;
+#pragma unroll
+    for (int i = 0; i < QR4_K; ++i) {
+        const int v0i = (v[0] >> (4 * i)) & 0x0F0F0F0F;
+        const int v1i = (v[1] >> (4 * i)) & 0x0F0F0F0F;
+        const int dot1 = ggml_cuda_dp4a(v1i, u[2 * i + 1], ggml_cuda_dp4a(v0i, u[2 * i + 0], 0));
+        sumf_d += d8[i] * (dot1 * sc[i]);
+        sumf_m += d8[i] * (dot2_pre[i] * m[i]);
+    }
+    const float2 dm4f = __half22float2(dm4);
+    return dm4f.x * sumf_d - dm4f.y * sumf_m;
+}
 __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_vmmq(const int* __restrict__ vl, const int* __restrict__ vh,
                                                              const int* __restrict__ u, const uint8_t* __restrict__ sc,
                                                              const uint8_t* __restrict__ m, const half2& dm5,
@@ -370,6 +387,27 @@ __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_vmmq(const int* __restri
         const int dot2 = ggml_cuda_dp4a(0x01010101, u[2 * i + 0], ggml_cuda_dp4a(0x01010101, u[2 * i + 1], 0));
         sumf_d += d8[i] * (dot1 * sc[i]);
         sumf_m += d8[i] * (dot2 * m[i]);
+    }
+    const float2 dm5f = __half22float2(dm5);
+    return dm5f.x * sumf_d - dm5f.y * sumf_m;
+}
+__device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_qsum(const int* __restrict__ vl, const int* __restrict__ vh,
+                                                             const int* __restrict__ u, const int* __restrict__ dot2_pre,
+                                                             const uint8_t* __restrict__ sc, const uint8_t* __restrict__ m,
+                                                             const half2& dm5, const float* __restrict__ d8) {
+    float sumf_d = 0.0f;
+    float sumf_m = 0.0f;
+#pragma unroll
+    for (int i = 0; i < QR5_K; ++i) {
+        const int vl0i = (vl[0] >> (4 * i)) & 0x0F0F0F0F;
+        const int vl1i = (vl[1] >> (4 * i)) & 0x0F0F0F0F;
+        const int vh0i = ((vh[0] >> i) << 4) & 0x10101010;
+        const int vh1i = ((vh[1] >> i) << 4) & 0x10101010;
+        const int v0i = vl0i | vh0i;
+        const int v1i = vl1i | vh1i;
+        const int dot1 = ggml_cuda_dp4a(v0i, u[2 * i + 0], ggml_cuda_dp4a(v1i, u[2 * i + 1], 0));
+        sumf_d += d8[i] * (dot1 * sc[i]);
+        sumf_m += d8[i] * (dot2_pre[i] * m[i]);
     }
     const float2 dm5f = __half22float2(dm5);
     return dm5f.x * sumf_d - dm5f.y * sumf_m;
@@ -941,8 +979,56 @@ template<> struct Fmt<40> { static constexpr int qk = 64, ipb = 2, step = 4;    
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_nvfp4_q8_1(v, y, kbx, iqs); } };
 
 __device__ __forceinline__ float warp_sum(float v) {
+#if defined(__gfx906__)
+    v += __shfl_xor_sync(0xffffffffu, v, 16);
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x128, 0xf, 0xf, false));
+    v += __shfl_xor_sync(0xffffffffu, v, 4);
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x4E, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0xB1, 0xf, 0xf, false));
+#elif defined(__HIPCC__)
+    v += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xf, 0xf, false));
+#else
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+#endif
+    return v;
+}
+__device__ __forceinline__ float sub8_sum(float v) {
+#if defined(__gfx906__)
+    v += __shfl_xor_sync(0xffffffffu, v, 4);
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x4E, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0xB1, 0xf, 0xf, false));
+#elif defined(__HIPCC__)
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xf, 0xf, false));
+#else
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+#endif
+    return v;
+}
+__device__ __forceinline__ float warp_max(float v) {
+#if defined(__gfx906__)
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 16));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x128, 0xf, 0xf, false)));
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 4));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x4E, 0xf, 0xf, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0xB1, 0xf, 0xf, false)));
+#elif defined(__HIPCC__)
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xf, 0xf, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xf, 0xf, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xf, 0xf, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xf, 0xf, false)));
+#else
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+#endif
     return v;
 }
 
@@ -1410,6 +1496,26 @@ template<> struct S27<12> {   // Q4_K
         const uint8_t* m = sc + 2;
         return vec_dot_q4_K_q8_1_impl_vmmq(r.v, u, sc, m, r.dm, d8);
     }
+    __device__ static float apply_qsum(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs,
+                                       const int* __restrict__ qsum_block_base) {
+        const int bq8_offset = QR4_K * ((iqs / 2) / (QI8_1 / 2));
+        const int s4 = (iqs / 2) % 4;
+        int u[2 * QR4_K];
+        int dot2_pre[QR4_K];
+        float d8[QR4_K];
+#pragma unroll
+        for (int i = 0; i < QR4_K; ++i) {
+            const block_q8_1* bq8i = bq8_1 + bq8_offset + i;
+            d8[i] = __low2float(bq8i->ds);
+            const int* q8 = (const int*) bq8i->qs + s4;
+            u[2 * i + 0] = q8[0];
+            u[2 * i + 1] = q8[4];
+            dot2_pre[i] = qsum_block_base[(bq8_offset + i) * 4 + s4];
+        }
+        const uint8_t* sc = (const uint8_t*) r.aux;
+        const uint8_t* m = sc + 2;
+        return vec_dot_q4_K_q8_1_impl_qsum(r.v, u, dot2_pre, sc, m, r.dm, d8);
+    }
 };
 template<> struct S27<13> {   // Q5_K
     struct W { int vl[2]; int vh[2]; uint16_t aux[2]; half2 dm; };
@@ -1442,6 +1548,26 @@ template<> struct S27<13> {   // Q5_K
         const uint8_t* sc = (const uint8_t*) r.aux;
         const uint8_t* m = sc + 2;
         return vec_dot_q5_K_q8_1_impl_vmmq(r.vl, r.vh, u, sc, m, r.dm, d8);
+    }
+    __device__ static float apply_qsum(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs,
+                                       const int* __restrict__ qsum_block_base) {
+        const int bq8_offset = QR5_K * ((iqs / 2) / (QI8_1 / 2));
+        const int s4 = (iqs / 2) % 4;
+        int u[2 * QR5_K];
+        int dot2_pre[QR5_K];
+        float d8[QR5_K];
+#pragma unroll
+        for (int i = 0; i < QR5_K; ++i) {
+            const block_q8_1* bq8i = bq8_1 + bq8_offset + i;
+            d8[i] = __low2float(bq8i->ds);
+            const int* q8 = (const int*) bq8i->qs + s4;
+            u[2 * i + 0] = q8[0];
+            u[2 * i + 1] = q8[4];
+            dot2_pre[i] = qsum_block_base[(bq8_offset + i) * 4 + s4];
+        }
+        const uint8_t* sc = (const uint8_t*) r.aux;
+        const uint8_t* m = sc + 2;
+        return vec_dot_q5_K_q8_1_impl_qsum(r.vl, r.vh, u, dot2_pre, sc, m, r.dm, d8);
     }
 };
 template<> struct S27<7> {   // Q5_1
@@ -6367,6 +6493,8 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
     constexpr bool kStageSplit = (TD == 18 || TD == 21);
     constexpr int kGridN = (TD == 21) ? 1024 : (TD == 18) ? 512 : 1;
     __shared__ uint32_t sgrid[kGridN];
+    constexpr int kDownQsumN = (TD == 12 || TD == 13) ? (LDS_NT * 32 * 4) : 1;
+    __shared__ int sh_qsum[kDownQsumN];
     extern __shared__ int sh_raw[];   // LDS_NT entries x hb blocks of q8_1
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
@@ -6387,19 +6515,41 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
     const int n_items = nb * F::ipb;
     const int nrow = (int) L.n_embd;
     const block_q8_1* sh = (const block_q8_1*) sh_raw;
+    const bool use_qsum_down = (TD == 12 || TD == 13) && hb <= 32;
     constexpr bool kDownSplit = kSplit<TD> || (TD == 7);
     constexpr bool kCanSub8 = kDownSplit && (TD != 8);
     constexpr bool kCanSub16 = kSplit<TD> && (TD != 40 && TD != 42 && TD != 20);
-    const bool use_sub8 = NT == 256 && kCanSub8 && (n_items == 40 || n_items == 20 || n_items == 24);
+    const bool use_sub8 = NT == 256 && kCanSub8 && (n_items == 40 || n_items == 20 || n_items == 24 || n_items == 16);
     const bool use_sub16 = NT == 256 && kCanSub16 && !use_sub8 && (n_items == 80 || n_items == 16 || n_items == 48);
     for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
         const int cn = min(LDS_NT, e1 - c0);
         __syncthreads();
         {
             const int* src = (const int*) (hq + (size_t) c0 * hb);   // the chunk's entries are contiguous
-            for (int i = tid; i < cn * hb * 9; i += NT) sh_raw[i] = src[i];
+            const int tot = cn * hb * 9;
+            if (((uintptr_t) src & 15u) == 0u) {
+                const int n4 = tot >> 2;
+                const int4* s4 = (const int4*) src;
+                int4* d4 = (int4*) sh_raw;
+                for (int i = tid; i < n4; i += NT) d4[i] = s4[i];
+                for (int i = (n4 << 2) + tid; i < tot; i += NT) sh_raw[i] = src[i];
+            } else {
+                for (int i = tid; i < tot; i += NT) sh_raw[i] = src[i];
+            }
         }
         __syncthreads();
+        if constexpr (TD == 12 || TD == 13) {
+            if (use_qsum_down) {
+                const int qn = cn * hb * 4;
+                for (int qi = tid; qi < qn; qi += NT) {
+                    const int s4 = qi & 3;
+                    const int b = qi >> 2;
+                    const int* q8 = (const int*) sh[b].qs + s4;
+                    sh_qsum[qi] = ggml_cuda_dp4a(0x01010101, q8[4], ggml_cuda_dp4a(0x01010101, q8[0], 0));
+                }
+                __syncthreads();
+            }
+        }
         if constexpr (kCanSub8) if (use_sub8) {
             // 8-lane sub-warp (4 rows/warp = 32 rows/block in 2 passes of 32 = 64 rows), 100% active lanes + hoisted load!
             const int sub_row = (tid >> 3);   // 0..31 within block
@@ -6450,8 +6600,15 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
                             const auto rw = Split<TD>::template load<kStageSplit>(w, kbx, iqs, sgrid);
 #pragma unroll
                             for (int j = 0; j < NTC; ++j) {
-                                const block_q8_1* xk = sh + (size_t) j * hb + kbx * (F::qk / 32);
-                                s[j] += Split<TD>::apply(rw, xk, iqs);
+                                const int boff = j * hb + kbx * (F::qk / 32);
+                                const block_q8_1* xk = sh + boff;
+                                if constexpr (TD == 12 || TD == 13) {
+                                    s[j] += use_qsum_down
+                                                ? Split<TD>::apply_qsum(rw, xk, iqs, sh_qsum + boff * 4)
+                                                : Split<TD>::apply(rw, xk, iqs);
+                                } else {
+                                    s[j] += Split<TD>::apply(rw, xk, iqs);
+                                }
                             }
                         } else if constexpr (TD == 7) {
                             const auto rw = S27<7>::load(w, kbx, iqs);
@@ -6464,9 +6621,7 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
                     }
 #pragma unroll
                     for (int j = 0; j < NTC; ++j) {
-                        float v = s[j];
-#pragma unroll
-                        for (int o = 4; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+                        float v = sub8_sum(s[j]);
                         if (slane == 0) {
                             if constexpr (TD == 40) v *= sd;
                             out[(size_t) ent_dst[c0 + j] * L.n_embd + r] = v;
@@ -6515,8 +6670,15 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
                             const auto rw = Split<TD>::template load<kStageSplit>(w, kbx, iqs, sgrid);
 #pragma unroll
                             for (int j = 0; j < NTC; ++j) {
-                                const block_q8_1* xk = sh + (size_t) j * hb + kbx * (F::qk / 32);
-                                s[j] += Split<TD>::apply(rw, xk, iqs);
+                                const int boff = j * hb + kbx * (F::qk / 32);
+                                const block_q8_1* xk = sh + boff;
+                                if constexpr (TD == 12 || TD == 13) {
+                                    s[j] += use_qsum_down
+                                                ? Split<TD>::apply_qsum(rw, xk, iqs, sh_qsum + boff * 4)
+                                                : Split<TD>::apply(rw, xk, iqs);
+                                } else {
+                                    s[j] += Split<TD>::apply(rw, xk, iqs);
+                                }
                             }
                         }
 #pragma unroll
@@ -6558,9 +6720,20 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
                         const auto rw1 = Split<TD>::template load<kStageSplit>(w1, kbx, iqs, sgrid);
 #pragma unroll
                         for (int j = 0; j < NTC; ++j) {
-                            const block_q8_1* xk = sh + (size_t) j * hb + kbx * (F::qk / 32);
-                            s0[j] += Split<TD>::apply(rw0, xk, iqs);
-                            s1[j] += Split<TD>::apply(rw1, xk, iqs);
+                            const int boff = j * hb + kbx * (F::qk / 32);
+                            const block_q8_1* xk = sh + boff;
+                            if constexpr (TD == 12 || TD == 13) {
+                                if (use_qsum_down) {
+                                    s0[j] += Split<TD>::apply_qsum(rw0, xk, iqs, sh_qsum + boff * 4);
+                                    s1[j] += Split<TD>::apply_qsum(rw1, xk, iqs, sh_qsum + boff * 4);
+                                } else {
+                                    s0[j] += Split<TD>::apply(rw0, xk, iqs);
+                                    s1[j] += Split<TD>::apply(rw1, xk, iqs);
+                                }
+                            } else {
+                                s0[j] += Split<TD>::apply(rw0, xk, iqs);
+                                s1[j] += Split<TD>::apply(rw1, xk, iqs);
+                            }
                         }
                     } else {
 #pragma unroll
@@ -6632,6 +6805,8 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
     using GT = typename std::conditional<(TG == 16 || TG == 17 || TG == 22), uint64_t, uint32_t>::type;
     __shared__ GT sgrid[kGridN];
     __shared__ float res[LDS_NT][64];
+    constexpr int kGuQsumN = (TG == 12 || TG == 13) ? (LDS_NT * 64 * 4) : 1;
+    __shared__ int sh_qsum[kGuQsumN];
     extern __shared__ int sx_raw[];
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
@@ -6655,6 +6830,7 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
     const float s_gate = (TG == 40 && L.tail_off) ? ld_tail_f32(blob, L.tail_off, 0) : 1.0f;
     const float s_up   = (TG == 40 && L.tail_off) ? ld_tail_f32(blob, L.tail_off, 1) : 1.0f;
     const int nb = (int) (L.n_embd / F::qk), xb = (int) (L.n_embd / 32), hb = (int) (L.n_ff / 32);
+    const bool use_qsum_gu = (TG == 12 || TG == 13) && xb <= 64;
     const int r0 = blockIdx.x * 32;
     const block_q8_1* sx = (const block_q8_1*) sx_raw;
     auto wrow = [&](int i) -> const uint8_t* {   // i < 32: gate row r0 + i, else up row r0 + i - 32
@@ -6669,6 +6845,18 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
             for (int i = tid; i < xb * 9; i += NT) sx_raw[j * xb * 9 + i] = src[i];
         }
         __syncthreads();
+        if constexpr (TG == 12 || TG == 13) {
+            if (use_qsum_gu) {
+                const int qn = cn * xb * 4;
+                for (int qi = tid; qi < qn; qi += NT) {
+                    const int s4 = qi & 3;
+                    const int b = qi >> 2;
+                    const int* q8 = (const int*) sx[b].qs + s4;
+                    sh_qsum[qi] = ggml_cuda_dp4a(0x01010101, q8[4], ggml_cuda_dp4a(0x01010101, q8[0], 0));
+                }
+                __syncthreads();
+            }
+        }
         if (NT == 256 && kSplit<TG> && (nb * F::ipb == 80)) {
             // 16-lane sub-warp dual-row (gate+up pair): 16 pairs/pass x 2 passes = 64 rows, 100% active lanes (0 idle
             // lanes on k=64..79), halves shared activation reads, bitwise identical addition tree to warp_sum!
@@ -6718,9 +6906,20 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
                             const auto rw1 = Split<TG>::template load<kStageSplit>(w1, kbx, iqs, (const uint32_t*) sgrid);
 #pragma unroll
                             for (int j = 0; j < NTC; ++j) {
-                                const block_q8_1* xk = sx + (size_t) j * xb + kbx * (F::qk / 32);
-                                s0[j] += Split<TG>::apply(rw0, xk, iqs);
-                                s1[j] += Split<TG>::apply(rw1, xk, iqs);
+                                const int boff = j * xb + kbx * (F::qk / 32);
+                                const block_q8_1* xk = sx + boff;
+                                if constexpr (TG == 12 || TG == 13) {
+                                    if (use_qsum_gu) {
+                                        s0[j] += Split<TG>::apply_qsum(rw0, xk, iqs, sh_qsum + boff * 4);
+                                        s1[j] += Split<TG>::apply_qsum(rw1, xk, iqs, sh_qsum + boff * 4);
+                                    } else {
+                                        s0[j] += Split<TG>::apply(rw0, xk, iqs);
+                                        s1[j] += Split<TG>::apply(rw1, xk, iqs);
+                                    }
+                                } else {
+                                    s0[j] += Split<TG>::apply(rw0, xk, iqs);
+                                    s1[j] += Split<TG>::apply(rw1, xk, iqs);
+                                }
                             }
                         } else {
 #pragma unroll
@@ -6755,12 +6954,8 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
 #else
             const float xi = __fmul_rn(gg / (1.0f + __expf(-gg)), uu);
 #endif
-            float amax = fabsf(xi), sum = xi;
-#pragma unroll
-            for (int o = 16; o > 0; o >>= 1) {
-                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-                sum += __shfl_xor_sync(0xffffffffu, sum, o);
-            }
+            const float amax = warp_max(fabsf(xi));
+            const float sum = warp_sum(xi);
             const float d = q8_1_finite(amax / 127.0f);   // #606, as q8_1_store: finite blocks bit for bit
             const int8_t q = q8_1_quant(xi, d, amax);
             block_q8_1* y = hq + (size_t) (c0 + warp) * hb + blockIdx.x;

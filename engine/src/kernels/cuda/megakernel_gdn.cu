@@ -40,7 +40,16 @@ struct Q80Block {
 static_assert(sizeof(Q81Block) == 36 && sizeof(Q80Block) == 34);
 
 __device__ __forceinline__ float warp_sum(float x) {
-#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906) && !defined(__gfx906__)
+#if defined(__gfx906__)
+#define MK_DPP9(val, c) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), c, 0xf, 0xf, false))
+    x += MK_DPP9(x, 0xB1);
+    x += MK_DPP9(x, 0x4E);
+    x += MK_DPP9(x, 0x141);
+    x += MK_DPP9(x, 0x140);
+#undef MK_DPP9
+    x += __shfl_xor_sync(0xffffffffu, x, 16, WARP);
+    return x;
+#elif defined(__HIP_PLATFORM_AMD__)
 #define MK_DPP(val, c) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), c, 0xf, 0xf, false))
     x += MK_DPP(x, 0x161);
     x += MK_DPP(x, 0x162);
@@ -56,7 +65,16 @@ __device__ __forceinline__ float warp_sum(float x) {
 #endif
 }
 __device__ __forceinline__ float warp_max(float x) {
-#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906) && !defined(__gfx906__)
+#if defined(__gfx906__)
+#define MK_DPP9(val, c) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), c, 0xf, 0xf, false))
+    x = fmaxf(x, MK_DPP9(x, 0xB1));
+    x = fmaxf(x, MK_DPP9(x, 0x4E));
+    x = fmaxf(x, MK_DPP9(x, 0x141));
+    x = fmaxf(x, MK_DPP9(x, 0x140));
+#undef MK_DPP9
+    x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, 16, WARP));
+    return x;
+#elif defined(__HIP_PLATFORM_AMD__)
 #define MK_DPP(val, c) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), c, 0xf, 0xf, false))
     x = fmaxf(x, MK_DPP(x, 0x161));
     x = fmaxf(x, MK_DPP(x, 0x162));
