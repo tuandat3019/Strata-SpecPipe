@@ -25,6 +25,18 @@
 
 **Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
 
+---
+
+## Strata-SpecPipe (Research Fork)
+
+> **Strata-SpecPipe** is an independent R&D fork of [Niko1221/Strata](https://github.com/Niko1221/Strata) focused on **SpecPipe (`--spec-pipe`)** — an **Overlapped Speculative Pipeline** architecture for asymmetric and non-P2P multi-GPU setups (see [docs/SPEC_PIPE.md](docs/SPEC_PIPE.md) and upstream [PR #8124](https://github.com/Niko1221/Strata/pull/8124)).
+>
+> - **Sequential Layer Split** (`--layer-split K --pipeline-windows 0`): `66.23 t/s`
+> - **Host-Synced Speculative Pipeline** (`--layer-split K --pipeline-windows 2`): `87.6–87.9 t/s`
+> - **SpecPipe** (`--spec-pipe K`): **`94.35–95.40 t/s`** (`95.10 t/s` clean peak on 2-GPU non-P2P MI50 + RX 6800)
+>
+> Distributed under the same upstream [MIT License](LICENSE).
+
 ## Models
 
 We recommend **ISTA-DASLab first**, then **Unsloth** and other providers, where a compatible model fits.

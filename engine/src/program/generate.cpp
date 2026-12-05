@@ -1085,6 +1085,8 @@ struct Options {
     /// --serve, multi-GPU layer split: "K" or "K1,K2,.." (the first layer of each later stage) or "auto" (placed
     /// from each GPU's free VRAM); empty = one GPU
     std::string layer_split;
+    /// --spec-pipe K|auto (--serve, two GPUs): SpecPipe (Overlapped Speculative Pipeline) shorthand.
+    bool spec_pipe = false;
     /// the later stages' devices "D1,D2,.." (default: the next visible GPUs; "0" with one K: both stages on this
     /// GPU, sharing everything - the bit-exact A/B of the hand-off)
     std::string split_device;
@@ -1358,6 +1360,11 @@ void usage() {
                  "                       window (STRATA_BATCH_MTP=1 does the same); works on one GPU and on a layer split (the\n"
                  "                       slot drafters sit on the last stage's GPU; not with --batch-groups); needs VRAM per slot\n"
                  "  --batch-groups G     --batch with a layer split: the slots in G groups pipelined through the GPUs\n"
+                 "  --spec-pipe K|auto   --serve (SpecPipe: Overlapped Speculative Pipeline): shorthand for a 2-GPU overlapped\n"
+                 "                       speculative pipeline on cut K (or auto); enables --pipeline-windows 2, 2-parity hand-off\n"
+                 "                       overlap, async Stage-1 commit/launch, high-priority stage streams, Stage-0 MTP drafting\n"
+                 "                       (with automatic non-P2P fallback), lazy chain, lookup run, and hit_min=0.30; env vars still\n"
+                 "                       override each individual switch; docs/SPEC_PIPE.md\n"
                  "  --pipeline-windows N --serve with a layer split on two GPUs (on by default for 2+ stages on AMD gfx12;\n"
                  "                       STRATA_PIPELINE_AUTO=0 or N=0 turns it off): one conversation's verify windows\n"
                  "                       with the GPUs overlapped - 1 = the prompt's short reads, 2 = decode as well\n"
@@ -4233,6 +4240,7 @@ int main(int argc, char** argv) {
         else if (a == "--spec-min-p") o.spec_min_p = std::atof(next("--spec-min-p"));
         else if (a == "--stop-eos") o.stop_eos = true;
         else if (a == "--spec-split") o.spec_split = true;
+        else if (a == "--spec-pipe") { o.spec_pipe = true; o.layer_split = next("--spec-pipe"); }
         else if (a == "--layer-split") o.layer_split = next("--layer-split");
         else if (a == "--split-device") o.split_device = next("--split-device");
         else if (a == "--split-skip-if-fits") o.split_skip_if_fits = true;
@@ -6843,6 +6851,7 @@ int main(int argc, char** argv) {
         return e != nullptr && e[0] == '1';
     }();
     const bool batch_blocks_pw = o.batch != 0 && !pw_with_batch;
+    if (o.spec_pipe && o.pipeline_windows < 0) o.pipeline_windows = 2;
     const bool pw_auto = o.pipeline_windows < 0;
     if (pw_auto) {
         static const char* ae = std::getenv("STRATA_PIPELINE_AUTO");
@@ -6895,7 +6904,7 @@ int main(int argc, char** argv) {
             // #2637: the default (above) takes two stages only with the draft layer on the first card (mtp_first); asked for by
             // hand it was taken without a word.  Recommend, never force: it stays on as asked, and the line says what it costs.
             const char* e0 = std::getenv("STRATA_MTP_STAGE0");
-            const bool first_card = mtp_first_ok && (e0 != nullptr ? std::atoi(e0) != 0 : mtp_first_default_on());
+            const bool first_card = mtp_first_ok && ((e0 != nullptr && e0[0] != '\0') ? std::atoi(e0) != 0 : (o.spec_pipe || mtp_first_default_on()));
             if (!first_card)
                 std::fprintf(stderr, "strata generate: note: --pipeline-windows %d on a layer split of two stages without the draft layer "
                                      "on the first card (%s): the draft chain then shares the last card with its window and the "
@@ -7027,8 +7036,8 @@ int main(int argc, char** argv) {
     const bool mtp_first = [&] {
         if (!mtp_first_ok || o.pipeline_windows < 2 || stages.empty() || batch_blocks_pw) return false;
         const char* e = std::getenv("STRATA_MTP_STAGE0");
-        if (e != nullptr) return std::atoi(e) != 0;   // 0 keeps the drafter on the last card, 1 asks for the first
-        return mtp_first_default_on();
+        if (e != nullptr && e[0] != '\0') return std::atoi(e) != 0;   // 0 keeps the drafter on the last card, 1 asks for the first
+        return o.spec_pipe || mtp_first_default_on();
     }();
     // DFlash2 on a layer split: its card is the LAST stage's by default (the head rows, the embedding path and the Main role are there; only the
     // earlier stages' taps cross, a few KB a window), or the FIRST stage's with STRATA_DF2_STAGE=first (a measurement seam, not a default).
@@ -13690,9 +13699,9 @@ int main(int argc, char** argv) {
         // K+1 while stage 1 still reads window K's hand-off.  With more stages every stage but the last is a "front"
         // stage: window K+1 follows window K through them one card behind, and only the last stage waits for K's verdict
         const bool pipe = o.pipeline_windows > 0 && n_stages >= 2 && !split_same && (int) stages.size() == n_stages - 1;
-        const bool overlap_asked = [] {
+        const bool overlap_asked = [&] {
             const char* v = std::getenv("STRATA_SPLIT_OVERLAP");
-            return v != nullptr && std::atoi(v) != 0;
+            return (v != nullptr && v[0] != '\0') ? std::atoi(v) != 0 : o.spec_pipe;
         }();
         bool pl_overlap = false;
         strata::core::Verifier ver_b;
@@ -13705,9 +13714,9 @@ int main(int argc, char** argv) {
         };
         if (pipe) {
             bool ok_p = true;
-            static const bool pl_high_prio = [] {
+            const bool pl_high_prio = [&] {
                 const char* v = std::getenv("STRATA_PIPELINE_HIGH_PRIO");
-                return v != nullptr && std::atoi(v) != 0;
+                return (v != nullptr && v[0] != '\0') ? std::atoi(v) != 0 : o.spec_pipe;
             }();
             auto make_stage_stream = [&](int st, cudaStream_t* out) -> bool {
                 if (pl_high_prio) {
@@ -14048,7 +14057,12 @@ int main(int argc, char** argv) {
                 }
                 ver_b.set_handoff_flags(nullptr, nullptr, hflag_b_h, hflag_b_d_out);
                 stages[0]->ver_b.set_handoff_flags(hflag_b_h, hflag_b_d_in, nullptr, nullptr);
-                std::fprintf(stderr, "strata serve: --pipeline-windows 2: overlapped speculative pipeline enabled (2-parity hand-off, STRATA_SPLIT_OVERLAP=1)\n");
+                if (o.spec_pipe) {
+                    std::fprintf(stderr, "strata serve: SpecPipe (Overlapped Speculative Pipeline) enabled on cut %s (2-parity overlap, async Stage-1, high-priority streams, Stage-0 MTP)\n",
+                                 o.layer_split.c_str());
+                } else {
+                    std::fprintf(stderr, "strata serve: --pipeline-windows 2: overlapped speculative pipeline enabled (2-parity hand-off, STRATA_SPLIT_OVERLAP=1)\n");
+                }
             }
             for (int st = 1; st < n_stages; ++st) {
                 GpuStage& gs = *stages[(size_t) st - 1];
@@ -21081,9 +21095,11 @@ int main(int argc, char** argv) {
             // #5860 (ENG-SERVE-1116): the three mechanisms below are opt-in until the two-card measurement decides
             // their defaults; with none of the switches set the loop is the one before #5860 (the theta gate at 0.2,
             // the whole chain, the chain's window behind a lookup).
-            float pl_hit_min = [] {
+            float pl_hit_min = [&] {
                 const char* v = std::getenv("STRATA_PIPELINE_HIT_MIN");
-                return v != nullptr && v[0] != '\0' ? (float) std::atof(v) : -1.0f;
+                if (v != nullptr && v[0] != '\0') return (float) std::atof(v);
+                if (o.spec_pipe && pipe_dbg_env("STRATA_PIPELINE_THETA") == nullptr) return 0.30f;
+                return -1.0f;
             }();
             float pl_theta = [&] {
                 const char* v = pipe_dbg_env("STRATA_PIPELINE_THETA");
@@ -21091,16 +21107,16 @@ int main(int argc, char** argv) {
             }();
             // The drafter's chain behind a window runs the steps the outputs before them call for (chain_extend), not
             // every step it has graphs for.  STRATA_PIPELINE_LAZY_CHAIN=1 (opt-in): that; unset, the whole chain at once.
-            bool pl_lazy = [] {
+            bool pl_lazy = [&] {
                 const char* v = std::getenv("STRATA_PIPELINE_LAZY_CHAIN");
-                return v != nullptr && std::atoi(v) != 0;
+                return (v != nullptr && v[0] != '\0') ? std::atoi(v) != 0 : o.spec_pipe;
             }();
             // Behind a lookup's continuation that was on the path the next window is the same lookup's, not the chain's
             // (2x RTX 3090: a 2400-token rewrite +23.5% over the serial loop against +17.9% without, other text level).
             // STRATA_PIPELINE_LOOKUP_RUN=1 (opt-in): that; unset, the chain's.
-            bool pl_run = [] {
+            bool pl_run = [&] {
                 const char* v = std::getenv("STRATA_PIPELINE_LOOKUP_RUN");
-                return v != nullptr && std::atoi(v) != 0;
+                return (v != nullptr && v[0] != '\0') ? std::atoi(v) != 0 : o.spec_pipe;
             }();
             int pl_force_miss = [] {   // exactness test: every k-th speculative window gets a wrong first token
                 const char* v = pipe_dbg_env("STRATA_PIPELINE_FORCE_MISS");
@@ -22991,9 +23007,9 @@ int main(int argc, char** argv) {
                     const char* v = pipe_dbg_env("STRATA_PIPELINE_AGREE");
                     return v == nullptr || std::atoi(v) != 0;
                 }();
-                const bool async_l1_on = pl_overlap && [] {
+                const bool async_l1_on = pl_overlap && [&] {
                     const char* v = std::getenv("STRATA_PIPELINE_ASYNC_L1");
-                    return v != nullptr && std::atoi(v) != 0;
+                    return (v != nullptr && v[0] != '\0') ? std::atoi(v) != 0 : o.spec_pipe;
                 }();
                 struct AsyncL1 {
                     std::mutex mu;
