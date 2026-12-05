@@ -448,6 +448,10 @@ public:
     /// Pinned host mirror of `final_R_all()` populated asynchronously after pipelined launches when enabled.
     const float* final_R_host() const { return pl_R_pin_; }
     void set_copy_final_R_host(bool on) { pl_R_copy_ = on; }
+    /// Enable 2-chunk capture on front stage (STRATA_OSP_EARLY_ABORT=1): skip Chunk 1 if doomed early.
+    void set_pl_early_abort(bool on) { pl_early_abort_ = on; }
+    void pl_abort() { if (fl_active_ && fl_chunk_ == 0) fl_aborted_ = true; }
+    bool pl_commit_is_noop(int n_keep) const;
     /// DFlash2 (before init): keep the tensor of these target layers for every row of each window in a device buffer,
     /// tap_dev() = [max_t][n_taps][n_embd] floats, valid until the next window.  `block_input`: each id names the block input of the layer
     /// after it (after the hyper-connection mix and per-stream norm, before attention: the RadixArk/Qwen4 tap) instead of the layer's own
@@ -618,11 +622,16 @@ private:
     AdaptGate* adapt_gate_ = nullptr;     ///< 0.1.43: STRATA_ADAPT_OVERLAP's gate (null: off)
     void pl_stage(int T, const int32_t* tokens, int64_t pos0, const int32_t ple_prev[2]);
     cudaEvent_t ev_done_ = nullptr, ev_commit_ = nullptr;
+    cudaEvent_t ev_r_fork_ = nullptr, ev_r_join_ = nullptr;
     unsigned long long* prof_pin_ = nullptr;   ///< pinned host copy of the stamps (pipelined windows)
     float* pl_R_pin_ = nullptr;                ///< pinned host mirror of final_R_all() for non-P2P cross-GPU MTP
     bool pl_R_copy_ = false;
+    bool pl_R_in_graph_[2][strata::kernels::kVerifyLongT + 1] = {};
+    bool pl_early_abort_ = false;
     bool fl_active_ = false, fl_prof_ = false, fl_ple_ = false, commit_live_ = false, pl_prestaged_ = false, pl_self_commit_ = false;
-    int fl_T_ = 0;
+    bool fl_aborted_ = false;
+    int fl_T_ = 0, fl_chunk_ = -1, fl_sl_ = 0;
+    int64_t chunk_mid_ = 0;
     int64_t fl_k_ = 0, fl_total_ = 0;
     double fl_since_ms_ = 0, fl_flush_ms_ = 0, fl_launch_ms_ = 0;
     int32_t pl_prev_[2] = {-1, -1};
@@ -729,7 +738,9 @@ private:
     bool staged_ = false;
     bool copy_used_ = false;
     bool capture_commit(std::string& err);
-    bool record_window(int T, cudaStream_t cs, std::string& err);
+    bool capture_chunk(int T, int chunk, int64_t l_begin, int64_t l_end, std::string& err);
+    bool record_window(int T, cudaStream_t cs, std::string& err, int64_t l_begin = -1, int64_t l_end = -1,
+                       bool do_entry = true, bool do_tail = true);
     // #649: STRATA_VERIFY_TRACE=1 - a host event ring (trace_ev) and GPU breadcrumbs: the profiler's stamp points,
     // per layer and token group, written to mapped memory (null when the trace is off)
     void trace_ev(const char* what, int64_t step, int64_t layer, int64_t aux) const;
@@ -776,6 +787,8 @@ private:
     // scores; see run()); without it only [0] is ever captured
     // (per window size T = 1..kVerifyLongT: a solo window is at most 8 rows (16 with --lookup-max-t), but a merge window of a wide batch is not)
     cudaGraphExec_t exec_[2][strata::kernels::kVerifyLongT + 1] = {};
+    cudaGraphExec_t exec_c0_[2][strata::kernels::kVerifyLongT + 1] = {};
+    cudaGraphExec_t exec_c1_[2][strata::kernels::kVerifyLongT + 1] = {};
     cudaGraphExec_t exec_nr_[2][strata::kernels::kVerifyLongT + 1] = {};   // #871: the doorbell variant of a stage that is all-resident otherwise
     bool launched_[2][strata::kernels::kVerifyLongT + 1] = {}, launched_nr_[2][strata::kernels::kVerifyLongT + 1] = {};   ///< this graph has been launched once (early_ple_flag: a cold first launch raises the PLE flag first)
     int sel_long_ = 0;

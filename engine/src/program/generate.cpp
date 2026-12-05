@@ -4528,6 +4528,7 @@ int main(int argc, char** argv) {
 #if defined(_WIN32) && defined(STRATA_USE_HIP)
         set_default_env("STRATA_VERIFY_ASYNC_LAUNCH", "1");
 #endif
+        set_default_env("STRATA_OSP_MAPPED_R", "1");
     }
     {   // --ram-keep-gib W (or STRATA_RAM_KEEP_GIB, for a program that cannot pass the flag; the flag wins): the RAM to leave free.  It also
         // raises the headroom of the explicit RAM modes (--resident-budget-gib, --resident-experts) to at least W, unless
@@ -14448,6 +14449,14 @@ int main(int argc, char** argv) {
             PV[1][0]->set_copy_final_R_host(true);
             PV[1][1]->set_copy_final_R_host(true);
         }
+        static const bool osp_early_abort = [] {
+            const char* v = pipe_dbg_env("STRATA_OSP_EARLY_ABORT");
+            return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+        }();
+        if (pl_overlap && n_stages == 2 && osp_early_abort) {
+            ver.set_pl_early_abort(true);
+            ver_b.set_pl_early_abort(true);
+        }
         SplitDrive* PSD[2] = {&split_drive, &split_drive_b};
         cudaEvent_t pl_mtp_ev[2] = {nullptr, nullptr};
         bool pl_mtp_live[2] = {false, false};
@@ -22762,6 +22771,7 @@ int main(int argc, char** argv) {
                     bool lk = false;       // its drafts are a lookup's (the suffix drafter's), though it was made as a B
                     bool sfx = false;      // a lookup window (the suffix drafter's drafts)
                     int sfx_match = 0;
+                    int a_keep = -1;       // STRATA_OSP_PREFIX_BRANCH: predicted accept index (-1 = full window A.T - 1)
                 };
                 // front stage `st`'s verifier of w's parity, and the last stage's
                 auto VF = [&](int st, const PW& w) -> strata::core::Verifier& { return stage_ver_p(st, w.seq & 1); };
@@ -22790,6 +22800,10 @@ int main(int argc, char** argv) {
                     return pl_cal.on[row] >= (double) hit_min * pl_cal.n[row];
                 };
                 static const bool pl_log = pipe_dbg_env("STRATA_PIPELINE_LOG") != nullptr;
+                static const bool osp_prefix_branch = [] {
+                    const char* v = pipe_dbg_env("STRATA_OSP_PREFIX_BRANCH");
+                    return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+                }();
                 const bool snap_no_flush = [&] {
                     const char* v = std::getenv("STRATA_SNAP_NO_FLUSH");
                     return (v != nullptr && v[0] != '\0') ? std::atoi(v) != 0 : o.spec_pipe;
@@ -23245,6 +23259,19 @@ int main(int argc, char** argv) {
                         bool more = false;   // the chain goes on: another step was asked for
                         if (!b_done && (chain_kind == 1 || early_used)) {
                             const int base = A.T - 1;                    // B's row 0: the guess of A's bonus
+                            int prefix_k = -1;
+                            float prefix_p = 0.0f;
+                            if (osp_prefix_branch && !A.sfx && chain_kind == 1 && pl_agree && A.T >= 2) {
+                                float p_pre = 1.0f;
+                                for (int i = 0; i < A.T - 1 && i < k; ++i) {
+                                    if (oc[i] != A.tok[i + 1]) {
+                                        prefix_k = i;
+                                        prefix_p = p_pre * op[i] * std::max(0.05f, 1.0f - A.prob[i]);
+                                        break;
+                                    }
+                                    p_pre *= op[i];
+                                }
+                            }
                             // the estimate that A is accepted whole (-1: the forced chain disagrees with A's drafts)
                             auto a_whole = [&]() {
                                 float pa = 1.0f;
@@ -23265,7 +23292,9 @@ int main(int argc, char** argv) {
                             };
                             const int chain_cap = strata::kernels::kVerifyNarrowT - 1;   // the outputs a chain has graphs for
                             bool decided = false;
-                            if (!lazy) {
+                            if (prefix_k >= 0) {
+                                decided = true;
+                            } else if (!lazy) {
                                 decided = r == 1 || k >= base + S_mtp;
                                 if (!decided && k > base + 1 && req_spec_min_p > 0.0)
                                     for (int j = base + 1; j < k; ++j)
@@ -23284,23 +23313,44 @@ int main(int argc, char** argv) {
                                 // chance can still pass the gate
                                 decided = chain_n >= chain_cap || !gate_pass(std::max(0.0f, a_whole()), false);
                             }
-                            if (lazy && !decided && r == 1) {   // every output asked for has landed: the next one
-                                if (!mtp.chain_extend(chain_n + 1, err)) return die(err);
-                                ++chain_n;
-                                ++pl_steps;
+                            if (lazy && !decided && r == 1) {   // every output asked for has landed: batch extend remaining steps
+                                const int next_n = k > base ? std::min(chain_cap, std::max(chain_n + 1, base + S_mtp))
+                                                            : std::min(chain_cap, std::max(chain_n + 1, base + 1));
+                                if (!mtp.chain_extend(next_n, err)) return die(err);
+                                pl_steps += (next_n - chain_n);
+                                chain_n = next_n;
                                 more = true;
                             }
                             if (decided) {
-                                float pa = a_whole();
-                                if (pa < 0.0f) { pa = 0.0f; ++pl_disagree; }
-                                if (!A.sfx) make_b(oc, op, base, k, pa);   // a lookup window's bonus is not the chain's
+                                if (prefix_k >= 0) {
+                                    B = PW{};
+                                    B.seq = A.seq + 1;
+                                    B.p = A.p + prefix_k + 1;
+                                    B.T = 1;
+                                    B.tok[0] = oc[prefix_k];
+                                    B.p_on = prefix_p;
+                                    B.row = cal_row(B.p_on, false);
+                                    B.go = gate_pass(B.p_on, false);
+                                    B.a_keep = prefix_k;
+                                    if (force_miss > 0 && ++pl_fm % force_miss == 0) B.tok[0] = B.tok[0] == 0 ? 1 : 0;
+                                    B.ready = true;
+                                    B.made = true;
+                                } else {
+                                    float pa = a_whole();
+                                    if (pa < 0.0f) { pa = 0.0f; ++pl_disagree; }
+                                    if (!A.sfx) make_b(oc, op, base, k, pa);   // a lookup window's bonus is not the chain's
+                                }
                                 // stage B now (its PLE rows from the tokens before it as they will be once A is
-                                // committed whole), so its launch behind A is only the graph launch (never while a
+                                // committed), so its launch behind A is only the graph launch (never while a
                                 // rollback is pending: B's verifier is the one the undo commit reads)
-                                if (B.ready && B.go && pl_prestage && !VF(0, B).in_flight() && !doomed) {
+                                if (B.ready && B.go && pl_prestage && !doomed) {
                                     int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
-                                    for (int i = 0; i < A.T; ++i) { prev[0] = prev[1]; prev[1] = A.tok[i]; }
-                                    if (!VF(0, B).prestage(B.T, B.tok, B.p, prev, err)) return die(err);
+                                    const int a_n = B.a_keep >= 0 ? (B.a_keep + 1) : A.T;
+                                    for (int i = 0; i < a_n; ++i) { prev[0] = prev[1]; prev[1] = A.tok[i]; }
+                                    if (!VF(0, B).in_flight() && !VF(0, B).prestage(B.T, B.tok, B.p, prev, err))
+                                        return die(err);
+                                    if (pl_overlap && !V1(B).in_flight() && !V1(B).prestage(B.T, B.tok, B.p, prev, err))
+                                        return die(err);
                                 }
                                 b_done = true;
                                 tre("CD", A.seq, chain_kind, (int) (1000.0f * B.p_on));
@@ -23354,7 +23404,7 @@ int main(int argc, char** argv) {
                                 undo_ple[0] = ss.ple_prev[0];
                                 undo_ple[1] = ss.ple_prev[1];
                             }
-                            if (!VF(st, A).pl_commit_async(A.T, err) || !snap_take(st, B.seq) ||
+                            if (!VF(st, A).pl_commit_async(B.a_keep >= 0 ? B.a_keep + 1 : A.T, err) || !snap_take(st, B.seq) ||
                                 !VF(st, B).pl_launch(B.T, B.tok, B.p, err))
                                 return die(err.empty() ? std::string("the GDN snapshot failed") : err);
                             A.com |= 1u << st;
@@ -23406,6 +23456,7 @@ int main(int argc, char** argv) {
                             if (B.launched) {
                                 doomed = true;
                                 D = B;
+                                if (D.fl && D.fr == 0) VF(0, D).pl_abort();
                                 undo_w = A;
                                 undo_keep = 0;
                             }
@@ -23439,9 +23490,10 @@ int main(int argc, char** argv) {
                     else if (stop_req.load()) finish = "cancel";
                     const bool last = nf || eos || produced_n >= cap_now() || stop_req.load();
                     if (!async_l1_on || last) std::fflush(stdout);
-                    const bool on = !nf && B.launched && a == A.T - 1 && B.tok[0] == outp[(size_t) A.T - 1];
+                    const int want_a = B.a_keep >= 0 ? B.a_keep : (A.T - 1);
+                    const bool on = !nf && B.launched && a == want_a && B.tok[0] == outp[(size_t) want_a];
                     if (B.made) {   // the gate's calibration: would B have been on the path, by its estimate p_on
-                        const bool would = a == A.T - 1 && B.tok[0] == outp[(size_t) A.T - 1];
+                        const bool would = a == want_a && B.tok[0] == outp[(size_t) want_a];
                         const int bin = std::min(9, std::max(0, (int) (B.p_on * 10.0f)));
                         cal_n[bin] += 1;
                         cal_on[bin] += would ? 1 : 0;
@@ -23541,7 +23593,7 @@ int main(int argc, char** argv) {
                             const bool ch_ok = launch_chain1();
                             std::fflush(stdout);
                             for (int st = 0; st < pl_nf; ++st)
-                                if ((A.com & (1u << st)) == 0 && !VF(st, A).pl_commit_async(A.T, err)) {
+                                if ((A.com & (1u << st)) == 0 && !VF(st, A).pl_commit_async(a + 1, err)) {
                                     std::string ign;
                                     (void) async_l1.wait(ign);
                                     return die(err);
@@ -23562,18 +23614,23 @@ int main(int argc, char** argv) {
                             if (!launch_chain1()) return die(err);
                         }
                         early_used = false;
-                        // A accepted whole: its commit on the front stages B has not reached yet (B, now A, runs there
-                        // after it)
+                        // A accepted: commit any front stages B did not run on yet (with B.a_keep == a, a + 1 == B.a_keep + 1)
                         if (!front_done) {
                             for (int st = 0; st < pl_nf; ++st)
-                                if ((A.com & (1u << st)) == 0 && !VF(st, A).pl_commit_async(A.T, err)) return die(err);
+                                if ((A.com & (1u << st)) == 0 && !VF(st, A).pl_commit_async(a + 1, err)) return die(err);
                         }
                         A = B;
                         B = nB;
                     } else {
                         if (!last && async_l1_on) {
-                            async_l1.start(&V1(A), a + 1, nullptr, 0, nullptr, 0);
+                            const bool l1_noop = V1(A).pl_commit_is_noop(a + 1);
+                            if (l1_noop) {
+                                if (!V1(A).pl_commit_async(a + 1, err)) return die(err);
+                            } else {
+                                async_l1.start(&V1(A), a + 1, nullptr, 0, nullptr, 0);
+                            }
                             auto wait_l1_on_err = [&] {
+                                if (l1_noop) return;
                                 std::string ign;
                                 (void) async_l1.wait(ign);
                             };
@@ -23587,6 +23644,7 @@ int main(int argc, char** argv) {
                             if (B.launched) {   // a wrong guess (or the end): undo once it has stopped
                                 doomed = true;
                                 D = B;
+                                if (D.fl && D.fr == 0) VF(0, D).pl_abort();
                                 undo_w = A;
                                 undo_keep = a + 1;
                             }
@@ -23612,8 +23670,10 @@ int main(int argc, char** argv) {
                                 nA.tok[0] = outp[(size_t) a];
                                 A = nA;
                             }
-                            std::string l1_err;
-                            if (!async_l1.wait(l1_err)) return die(l1_err);
+                            if (!l1_noop) {
+                                std::string l1_err;
+                                if (!async_l1.wait(l1_err)) return die(l1_err);
+                            }
                             if (!ch_ok) return die(err);
                         } else {
                             if (async_l1_on && !V1(A).pl_commit_async(a + 1, err)) return die(err);
@@ -23624,6 +23684,7 @@ int main(int argc, char** argv) {
                             if (B.launched) {   // a wrong guess (or the end): undo once it has stopped
                                 doomed = true;
                                 D = B;
+                                if (D.fl && D.fr == 0) VF(0, D).pl_abort();
                                 undo_w = A;
                                 undo_keep = a + 1;
                             }

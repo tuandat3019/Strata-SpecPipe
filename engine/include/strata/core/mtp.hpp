@@ -339,6 +339,12 @@ private:
     bool force_on_ = false, chain_live_ = false;
     const float* src_R_ = nullptr;
     const float* src_R_host_ = nullptr;
+    const float** h_src_R_cell_ = nullptr;
+    const float** m_src_R_cell_ = nullptr;
+    const float* mapped_src_host_[2] = {};
+    const float* mapped_src_dev_[2] = {};
+    bool mapped_src_tried_[2] = {};
+    std::chrono::steady_clock::time_point chain_flush_t0_{};
     int src_R_dev_ = -1;
     void* xfer_pinned_ = nullptr;
     size_t xfer_pinned_bytes_ = 0;
