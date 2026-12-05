@@ -500,7 +500,7 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
         for (int cc = 0; cc < HC; ++cc) s += g[k][cc][col];
         m.a[k].mixed[bx * UC + col] = s / (float) HC;
     }
-    if (m.a[0].q8_mixed != nullptr) q8_tail<T>(m, bx * UC);
+    if (m.a[0].q8_mixed != nullptr && m.a[0].q8_cnt != nullptr) q8_tail<T>(m, bx * UC);
 }
 
 template <int T, bool Q8 = false, bool A8 = false>

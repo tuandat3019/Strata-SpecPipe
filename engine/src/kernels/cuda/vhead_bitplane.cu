@@ -319,7 +319,7 @@ __global__ void repack_q6_k_tiled_kernel(const uint8_t* __restrict__ src, uint32
                 const int v = decode_q6k_elem(blk, sub, tig * 4 + j);
                 p0 |= (uint16_t) (((v >> 2) & 0xF) << (4 * j));
                 const int c = (v & 3) - 2;
-                const double e = (double) d_q * (double) c + d_err * (double) abs(v);
+                const double e = fabs((double) d_q * (double) c) + d_err * (double) abs(v);
                 err_sq0 += e * e;
             }
         } else if (tig == 0) {
@@ -340,7 +340,7 @@ __global__ void repack_q6_k_tiled_kernel(const uint8_t* __restrict__ src, uint32
                 const int v = decode_q6k_elem(blk, sub, tig * 4 + j);
                 p1 |= (uint16_t) (((v >> 2) & 0xF) << (4 * j));
                 const int c = (v & 3) - 2;
-                const double e = (double) d_q * (double) c + d_err * (double) abs(v);
+                const double e = fabs((double) d_q * (double) c) + d_err * (double) abs(v);
                 err_sq1 += e * e;
             }
         } else if (tig == 0) {

@@ -348,6 +348,8 @@ private:
     int src_R_dev_ = -1;
     void* xfer_pinned_ = nullptr;
     size_t xfer_pinned_bytes_ = 0;
+    cudaEvent_t ev_xfer_ = nullptr;
+    bool xfer_live_ = false;
     bool copy_from_src_R(void* dst, const void* src, size_t bytes, cudaStream_t cs, bool sync_after);
     int32_t *h_force_ = nullptr, *m_force_ = nullptr;   ///< the forced tokens (mapped), -1 = the step's own pick
     cudaEvent_t ev_chain_ = nullptr;
@@ -370,6 +372,7 @@ private:
     struct Tensor { std::string name, kind; int64_t rows = 0, cols = 0; uint64_t off = 0, bytes = 0; };
     std::vector<Tensor> tensors_;
     uint8_t* dense_ = nullptr;
+    uint64_t dense_bytes_ = 0;
     uint8_t* experts_ = nullptr;
     bool native_experts_ = false;
     strata::kernels::NativeExpertLayout expert_layout_{};

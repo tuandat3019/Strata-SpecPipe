@@ -1539,6 +1539,19 @@ __global__ void handoff_publish_f4_kernel(float* dst, const float4* __restrict__
 
 __global__ void handoff_unpack_f4_kernel(float4* __restrict__ R4, float4* __restrict__ bo4, float4* __restrict__ inj4,
                                          const float4* __restrict__ hin4, int64_t nr4, int64_t nb4, int64_t ni4) {
+#if defined(__HIPCC__)
+    const int64_t nr = nr4 * 4, nb = nb4 * 4, n = (nr4 + nb4 + ni4) * 4;
+    const volatile float* __restrict__ hin = reinterpret_cast<const volatile float*>(hin4);
+    float* __restrict__ R = reinterpret_cast<float*>(R4);
+    float* __restrict__ bo = reinterpret_cast<float*>(bo4);
+    float* __restrict__ inj = reinterpret_cast<float*>(inj4);
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
+        const float v = hin[i];
+        if (i < nr) R[i] = v;
+        else if (i < nr + nb) bo[i - nr] = v;
+        else inj[i - nr - nb] = v;
+    }
+#else
     const int64_t n4 = nr4 + nb4 + ni4;
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (int64_t) gridDim.x * blockDim.x) {
         const float4 v = hin4[i];
@@ -1546,6 +1559,7 @@ __global__ void handoff_unpack_f4_kernel(float4* __restrict__ R4, float4* __rest
         else if (i < nr4 + nb4) bo4[i - nr4] = v;
         else inj4[i - nr4 - nb4] = v;
     }
+#endif
 }
 
 __global__ void handoff_unpack_scalar_kernel(float* __restrict__ R, float* __restrict__ bo, float* __restrict__ inj2,
@@ -1574,6 +1588,13 @@ __global__ void copy_f32_indirect_f4_kernel(float4* __restrict__ dst4, const flo
     const uintptr_t raw = src_ptr_cell != nullptr ? *(const volatile uintptr_t*) src_ptr_cell : 0u;
     const float* const src = raw != 0u ? reinterpret_cast<const float*>(raw) : fallback;
     if (src == nullptr || src == reinterpret_cast<const float*>(dst4)) return;
+#if defined(__HIPCC__)
+    float* __restrict__ d = reinterpret_cast<float*>(dst4);
+    const volatile float* __restrict__ sv = reinterpret_cast<const volatile float*>(src);
+    const int64_t n = n4 * 4;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
+        d[i] = sv[i];
+#else
     if (((uintptr_t) src & 15u) == 0u) {
         const float4* __restrict__ s4 = reinterpret_cast<const float4*>(src);
         for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (int64_t) gridDim.x * blockDim.x)
@@ -1584,6 +1605,7 @@ __global__ void copy_f32_indirect_f4_kernel(float4* __restrict__ dst4, const flo
         for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
             d[i] = src[i];
     }
+#endif
 }
 
 __global__ void copy_f32_indirect_scalar_kernel(float* __restrict__ dst, const float* const* src_ptr_cell,

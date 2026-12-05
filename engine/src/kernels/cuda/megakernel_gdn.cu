@@ -90,10 +90,19 @@ __device__ __forceinline__ float warp_max(float x) {
 #endif
 }
 __device__ __forceinline__ int load_int_b2(const void* ptr, int i32) {
+#if defined(__HIPCC__) && defined(__GFX10__)
+    int o0 = 2 * i32;
+    int o1 = o0 + 1;
+    asm("" : "+v"(o0));
+    asm("" : "+v"(o1));
+    const auto* x = static_cast<const uint16_t*>(ptr);
+    return static_cast<int>(static_cast<uint32_t>(x[o0]) | (static_cast<uint32_t>(x[o1]) << 16));
+#else
     const auto* x = static_cast<const uint16_t*>(ptr);
     int value = x[2 * i32] << 0;
     value |= x[2 * i32 + 1] << 16;
     return value;
+#endif
 }
 
 __device__ __forceinline__ void quant_body(const float* __restrict__ x, Q81Block* __restrict__ y, int n_in, int vb, int vtid) {

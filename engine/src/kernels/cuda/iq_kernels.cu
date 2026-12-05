@@ -52,10 +52,19 @@ void check(const char* what) {
 
 // ---------------------------------------------------------------- llama.cpp helpers (vecdotq.cuh)
 __device__ __forceinline__ int get_int_b2(const void* x, const int& i32) {
+#if defined(__HIPCC__) && defined(__GFX10__)
+    int o0 = 2 * i32;
+    int o1 = o0 + 1;
+    asm("" : "+v"(o0));
+    asm("" : "+v"(o1));
+    const uint16_t* x16 = static_cast<const uint16_t*>(x);
+    return static_cast<int>(static_cast<uint32_t>(x16[o0]) | (static_cast<uint32_t>(x16[o1]) << 16));
+#else
     const uint16_t* x16 = (const uint16_t*) x;
     int x32 = x16[2 * i32 + 0] << 0;
     x32 |= x16[2 * i32 + 1] << 16;
     return x32;
+#endif
 }
 __device__ __forceinline__ int get_int_b4(const void* x, const int& i32) { return ((const int*) x)[i32]; }
 __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
@@ -6395,7 +6404,7 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
     using GT = typename GridOf<TG>::T;
     using F = Fmt<TG>;
     __shared__ GT sgrid[GridOf<TG>::N];
-    extern __shared__ int sx_raw[];   // LDS_NT tokens x xb blocks of q8_1 (36 bytes = 9 ints each)
+    extern __shared__ __align__(16) int sx_raw[];   // LDS_NT tokens x xb blocks of q8_1 (36 bytes = 9 ints each)
     const int g = blockIdx.y;
     if (g >= *n_groups) return;       // uniform over the block
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -6491,11 +6500,11 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
     static_assert(NT == 256 || (NT == 512 && (TD == 8 || TD == 12 || TD == 13 || TD == 14)), "native_down_lds_kernel: NT = 512 is for the K-quant and Q8_0 formats");
     constexpr int kWarps = NT / 32;
     constexpr bool kStageSplit = (TD == 18 || TD == 21);
-    constexpr int kGridN = (TD == 21) ? 1024 : (TD == 18) ? 512 : 1;
+    constexpr int kGridN = (TD == 21) ? 1024 : (TD == 18) ? 512 : 4;
     __shared__ uint32_t sgrid[kGridN];
-    constexpr int kDownQsumN = (TD == 12 || TD == 13) ? (LDS_NT * 32 * 4) : 1;
+    constexpr int kDownQsumN = (TD == 12 || TD == 13) ? (LDS_NT * 32 * 4) : 4;
     __shared__ int sh_qsum[kDownQsumN];
-    extern __shared__ int sh_raw[];   // LDS_NT entries x hb blocks of q8_1
+    extern __shared__ __align__(16) int sh_raw[];   // LDS_NT entries x hb blocks of q8_1
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
@@ -6527,7 +6536,7 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
         {
             const int* src = (const int*) (hq + (size_t) c0 * hb);   // the chunk's entries are contiguous
             const int tot = cn * hb * 9;
-            if (((uintptr_t) src & 15u) == 0u) {
+            if ((((uintptr_t) src | (uintptr_t) sh_raw) & 15u) == 0u) {
                 const int n4 = tot >> 2;
                 const int4* s4 = (const int4*) src;
                 int4* d4 = (int4*) sh_raw;
@@ -6807,7 +6816,7 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
     __shared__ float res[LDS_NT][64];
     constexpr int kGuQsumN = (TG == 12 || TG == 13) ? (LDS_NT * 64 * 4) : 1;
     __shared__ int sh_qsum[kGuQsumN];
-    extern __shared__ int sx_raw[];
+    extern __shared__ __align__(16) int sx_raw[];
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
     const int e0 = grp_start[g], e1 = grp_start[g + 1];

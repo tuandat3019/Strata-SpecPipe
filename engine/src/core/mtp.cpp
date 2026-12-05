@@ -107,7 +107,12 @@ bool mtp_catchup_all() {
 bool osp_mapped_r_enabled() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_OSP_MAPPED_R");
-        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+        if (v != nullptr && v[0] != '\0') return std::atoi(v) != 0;
+#if defined(STRATA_USE_HIP)
+        return false;
+#else
+        return true;
+#endif
     }();
     return on;
 }
@@ -251,12 +256,21 @@ MtpDrafter::~MtpDrafter() {
     if (sh_join_) cudaEventDestroy(sh_join_);
     if (owns_weights_ && dense_) {
         for (const auto& t : tensors_)   // the STRATA_MTP_Q8_SM60 registrations first (a no-op for the rest)
-            if (t.kind == "q8_0") strata::kernels::native_q8_0_sm60_release(dense_ + t.off);
+            if (t.kind == "q8_0" && (dense_bytes_ == 0 || t.off + t.bytes <= dense_bytes_))
+                strata::kernels::native_q8_0_sm60_release(dense_ + t.off);
         cudaFree(dense_);
     }
     if (owns_weights_ && experts_) cudaFree(experts_);
     if (experts_host_) cudaFreeHost(experts_host_);   // the prompt room's host snapshot (the device copy never left)
-    if (xfer_pinned_) cudaFreeHost(xfer_pinned_);
+    if (xfer_pinned_) {
+        if (xfer_live_ && ev_xfer_) {
+            const OnDevice on_dst(device_);
+            (void) cudaEventSynchronize(ev_xfer_);
+            xfer_live_ = false;
+        }
+        cudaFreeHost(xfer_pinned_);
+    }
+    if (ev_xfer_) cudaEventDestroy(ev_xfer_);
     if (state_arena_) cudaFree(state_arena_);
     if (arena_) cudaFree(arena_);
     if (head_logits_) cudaFree(head_logits_);
@@ -300,6 +314,8 @@ bool MtpDrafter::make_q4_dense(const std::vector<uint8_t>& blob, std::string& er
     std::vector<std::pair<const Tensor*, uint64_t>> plan;
     for (const auto& t : tensors_) {
         if (t.kind != "q8_0" || t.cols % 32 != 0) continue;
+        if (t.name == "token_embd.weight" || t.name == "output.weight") continue;
+        if (dense_bytes_ > 0 && t.off + t.bytes > dense_bytes_) continue;
         plan.push_back({&t, total});
         total += ((uint64_t) t.rows * (uint64_t) (t.cols / 32) * 18 + 255) & ~255ull;
     }
@@ -377,6 +393,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             return false;
         }
         dense_ = shared->dense_;
+        dense_bytes_ = shared->dense_bytes_;
         experts_ = shared->experts_;
         native_experts_ = shared->native_experts_;
         expert_layout_ = shared->expert_layout_;
@@ -390,6 +407,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     const auto t_files = std::chrono::steady_clock::now();
     // ---- the index and the dense weights
     if (shared == nullptr) {
+        uint64_t upload_bytes = 0;
         std::ifstream idx(rt_dir + "/dense.txt");
         if (!idx) { err = "mtp: cannot open " + rt_dir + "/dense.txt (run tools/mtp_rt.py)"; return false; }
         std::string line;
@@ -399,19 +417,33 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             Tensor t;
             is >> t.name >> t.kind >> t.rows >> t.cols >> t.off >> t.bytes;
             if (!is) { err = "mtp: malformed dense.txt line: " + line; return false; }
+            if (t.name != "token_embd.weight" && t.name != "output.weight") {
+                const uint64_t end_off = t.off + t.bytes;
+                if (end_off > upload_bytes) upload_bytes = end_off;
+            }
             tensors_.push_back(t);
         }
-        std::vector<uint8_t> blob;
-        if (!read_file(rt_dir + "/dense.bin", blob)) { err = "mtp: cannot read dense.bin"; return false; }
+        std::ifstream bin_f(rt_dir + "/dense.bin", std::ios::binary | std::ios::ate);
+        if (!bin_f) { err = "mtp: cannot read dense.bin"; return false; }
+        const uint64_t bin_size = (uint64_t) bin_f.tellg();
+        if (upload_bytes == 0 || upload_bytes > bin_size) upload_bytes = bin_size;
+        std::vector<uint8_t> blob((size_t) upload_bytes);
+        bin_f.seekg(0, std::ios::beg);
+        if (!bin_f.read(reinterpret_cast<char*>(blob.data()), (std::streamsize) upload_bytes)) {
+            err = "mtp: cannot read dense.bin";
+            return false;
+        }
         const cudaError_t alloc = cudaMalloc((void**) &dense_, blob.size());
         if (alloc != cudaSuccess) {
             size_t free_bytes = 0, total_bytes = 0;
             const cudaError_t info = cudaMemGetInfo(&free_bytes, &total_bytes);
             err = "mtp: dense weights allocation failed (" + std::string(cudaGetErrorString(alloc)) +
-                  "), requested " + std::to_string(blob.size() >> 20) + " MiB, CUDA0 free " +
+                  "), requested " + std::to_string(blob.size() >> 20) + " MiB, CUDA" +
+                  std::to_string(device_) + " free " +
                   (info == cudaSuccess ? std::to_string(free_bytes >> 20) + " MiB" : "unknown");
             return false;
         }
+        dense_bytes_ = blob.size();
         cudaMemcpy(dense_, blob.data(), blob.size(), cudaMemcpyHostToDevice);
         vram_ += blob.size();
         if (q4_ && !make_q4_dense(blob, err)) return false;
@@ -686,6 +718,10 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         }
     }
 #endif
+    if (cudaEventCreateWithFlags(&ev_xfer_, cudaEventDisableTiming) != cudaSuccess) {
+        err = "mtp: events";
+        return false;
+    }
     const double files_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_files).count();
     if (shared != nullptr) {
         std::fprintf(stderr, "strata mtp: shared draft weights, %.0f MiB of private state and buffers\n",
@@ -695,10 +731,11 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         const std::string fmt_desc = native_experts_
             ? std::string("native ") + mtp_ggml_type_name(expert_layout_.gu_type) + "/" + mtp_ggml_type_name(expert_layout_.d_type)
             : std::string("Q2_0 S2");
+        const double dense_mb = (double) dense_bytes_ / 1048576.0;
         std::fprintf(stderr, "strata mtp: draft layer loaded (%s), %.0f MiB of VRAM (experts %.0f, dense %.0f), files read in %.2f s (%.0f MiB/s)\n",
                      fmt_desc.c_str(), (double) vram_ / 1048576.0, exp_bytes_d / 1048576.0,
-                     (double) tensors_.back().off / 1048576.0, files_s,
-                     files_s > 0 ? (exp_bytes_d + (double) tensors_.back().off) / 1048576.0 / files_s : 0.0);
+                     dense_mb, files_s,
+                     files_s > 0 ? (exp_bytes_d + (double) dense_bytes_) / 1048576.0 / files_s : 0.0);
     }
     return true;
 }
@@ -2123,6 +2160,10 @@ bool MtpDrafter::copy_from_src_R(void* dst, const void* src, size_t bytes, cudaS
     bool using_pinned = false;
     if (xfer_pinned_ == nullptr || bytes > xfer_pinned_bytes_) {
         if (xfer_pinned_ != nullptr) {
+            if (xfer_live_ && ev_xfer_ != nullptr) {
+                (void) cudaEventSynchronize(ev_xfer_);
+                xfer_live_ = false;
+            }
             (void) cudaStreamSynchronize(cs);
             (void) cudaFreeHost(xfer_pinned_);
             xfer_pinned_ = nullptr;
@@ -2137,6 +2178,11 @@ bool MtpDrafter::copy_from_src_R(void* dst, const void* src, size_t bytes, cudaS
         }
     }
     if (xfer_pinned_ != nullptr) {
+        if (xfer_live_) {
+            if (ev_xfer_ != nullptr) (void) cudaEventSynchronize(ev_xfer_);
+            else (void) cudaStreamSynchronize(cs);
+            xfer_live_ = false;
+        }
         bounce = xfer_pinned_;
         using_pinned = true;
     } else {
@@ -2150,6 +2196,12 @@ bool MtpDrafter::copy_from_src_R(void* dst, const void* src, size_t bytes, cudaS
     if (cudaMemcpyAsync(dst, bounce, bytes, cudaMemcpyHostToDevice, cs) != cudaSuccess) return false;
     if (sync_after || !using_pinned) {
         if (cudaStreamSynchronize(cs) != cudaSuccess) return false;
+        xfer_live_ = false;
+    } else if (ev_xfer_ != nullptr && cudaEventRecord(ev_xfer_, cs) == cudaSuccess) {
+        xfer_live_ = true;
+    } else {
+        if (cudaStreamSynchronize(cs) != cudaSuccess) return false;
+        xfer_live_ = false;
     }
     return true;
 }

@@ -2222,6 +2222,21 @@ __device__ __forceinline__ uint32_t q8_ld16(const uint8_t* p) { return *(const u
 __device__ __forceinline__ uint32_t q8_ld16(const uint8_t* p) { return __ldg(reinterpret_cast<const uint16_t*>(p)); }
 #endif
 __device__ __forceinline__ uint32_t q8_smem_ld16(const uint8_t* p) { return *reinterpret_cast<const uint16_t*>(p); }
+__device__ __forceinline__ uint32_t q8_ld32(const uint8_t* p) {
+#if defined(__HIPCC__) && defined(__GFX10__)
+    const uint16_t* p16 = reinterpret_cast<const uint16_t*>(p);
+    int o0 = 0;
+    int o1 = 1;
+    asm("" : "+v"(o0));
+    asm("" : "+v"(o1));
+    return static_cast<uint32_t>(p16[o0]) | (static_cast<uint32_t>(p16[o1]) << 16);
+#elif defined(__HIPCC__)
+    return q8_ld16(p) | (q8_ld16(p + 2) << 16);
+#else
+    return (uint32_t) __ldg(reinterpret_cast<const uint16_t*>(p)) |
+           ((uint32_t) __ldg(reinterpret_cast<const uint16_t*>(p + 2)) << 16);
+#endif
+}
 __device__ __forceinline__ float q8_half(uint32_t h) { return __half2float(__ushort_as_half((unsigned short) h)); }
 __device__ __forceinline__ float4 q8_four(uint32_t q, float d) {
     return make_float4(d * (float) (int8_t) (q & 255u), d * (float) (int8_t) ((q >> 8) & 255u),
@@ -2252,7 +2267,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_kernel(GrMulti m, float* _
         for (int s = 0; s < Q8_SPB; ++s) {
             const uint8_t* blk = row + (4 * s + bl) * Q8B;
             dq[r][s] = q8_half(q8_ld16(blk));
-            q[r][s] = q8_ld16(blk + 2 + 4 * sub) | q8_ld16(blk + 4 + 4 * sub) << 16;
+            q[r][s] = q8_ld32(blk + 2 + 4 * sub);
         }
     }
     float ssp[T];
@@ -2368,7 +2383,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_kernel(GrMulti m, const floa
             const int v = 4 * lane + 128 * s;
             if (v < LR) {
                 const uint8_t* blk = row + (v >> 5) * Q8B;
-                w[s] = q8_four(q8_ld16(blk + 2 + (v & 31)) | q8_ld16(blk + 4 + (v & 31)) << 16, q8_half(q8_ld16(blk)));
+                w[s] = q8_four(q8_ld32(blk + 2 + (v & 31)), q8_half(q8_ld16(blk)));
             } else {
                 w[s] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             }
@@ -2450,7 +2465,7 @@ __global__ void __launch_bounds__(Q32_THREADS) gr_up_q8_q32_kernel(GrMulti m, co
                 const int v = 4 * lane + 128 * s;
                 if (v < LR) {
                     const uint8_t* blk = row + (v >> 5) * Q8B;
-                    w[bf][gg][s] = q8_four(q8_ld16(blk + 2 + (v & 31)) | q8_ld16(blk + 4 + (v & 31)) << 16, q8_half(q8_ld16(blk)));
+                    w[bf][gg][s] = q8_four(q8_ld32(blk + 2 + (v & 31)), q8_half(q8_ld16(blk)));
                 } else {
                     w[bf][gg][s] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                 }
@@ -2592,7 +2607,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, flo
         for (int s = 0; s < Q8_SPB; ++s) {
             const uint8_t* blk = row + (4 * s + bl) * Q8B;
             dq[r][s] = q8_half(q8_ld16(blk));
-            q[r][s] = q8_ld16(blk + 2 + 4 * sub) | q8_ld16(blk + 4 + 4 * sub) << 16;
+            q[r][s] = q8_ld32(blk + 2 + 4 * sub);
         }
     }
     float ssp[P];
@@ -2719,7 +2734,7 @@ __global__ void __launch_bounds__(THREADS, 2) gr_down_q8_sm70_kernel(GrMulti m, 
             for (int s = 0; s < Q8_SPB; ++s) {
                 const uint8_t* blk = row + (4 * s + bl) * Q8B;
                 dq_pre[r][s] = q8_half(q8_ld16(blk));
-                q_pre[r][s] = q8_ld16(blk + 2 + 4 * sub) | q8_ld16(blk + 4 + 4 * sub) << 16;
+                q_pre[r][s] = q8_ld32(blk + 2 + 4 * sub);
             }
         }
     }
@@ -2766,7 +2781,7 @@ __global__ void __launch_bounds__(THREADS, 2) gr_down_q8_sm70_kernel(GrMulti m, 
                 for (int s = 0; s < Q8_SPB; ++s) {
                     const uint8_t* blk = row + (4 * s + bl) * Q8B;
                     dqs[s] = q8_half(q8_ld16(blk));
-                    qs[s] = q8_ld16(blk + 2 + 4 * sub) | q8_ld16(blk + 4 + 4 * sub) << 16;
+                    qs[s] = q8_ld32(blk + 2 + 4 * sub);
                 }
             }
         }
@@ -2825,7 +2840,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_fast_kernel(GrMulti m, const
                 const int v = 4 * lane + 128 * s;
                 if (v < LR) {
                     const uint8_t* blk = row + (v >> 5) * Q8B;
-                    pq[qq][s] = q8_ld16(blk + 2 + (v & 31)) | q8_ld16(blk + 4 + (v & 31)) << 16;
+                    pq[qq][s] = q8_ld32(blk + 2 + (v & 31));
                     pd[qq][s] = q8_half(q8_ld16(blk));
                 } else {
                     pq[qq][s] = 0u; pd[qq][s] = 0.0f;
@@ -2875,7 +2890,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_fast_kernel(GrMulti m, const
                 w[s] = v < LR ? q8_four(pq[PF ? qq : 0][s], pd[PF ? qq : 0][s]) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             } else if (v < LR) {
                 const uint8_t* blk = row + (v >> 5) * Q8B;
-                w[s] = q8_four(q8_ld16(blk + 2 + (v & 31)) | q8_ld16(blk + 4 + (v & 31)) << 16, q8_half(q8_ld16(blk)));
+                w[s] = q8_four(q8_ld32(blk + 2 + (v & 31)), q8_half(q8_ld16(blk)));
             } else {
                 w[s] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             }
@@ -2990,7 +3005,7 @@ __global__ void __launch_bounds__(THREADS, (T <= 4) ? 4 : ((UCOLS >= 16 && T >= 
             const int v = 4 * lane + 128 * s;
             if (v < LR) {
                 const uint8_t* blk = row + (v >> 5) * Q8B;
-                w[s] = q8_four(q8_ld16(blk + 2 + (v & 31)) | q8_ld16(blk + 4 + (v & 31)) << 16, q8_half(q8_ld16(blk)));
+                w[s] = q8_four(q8_ld32(blk + 2 + (v & 31)), q8_half(q8_ld16(blk)));
             } else {
                 w[s] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             }
@@ -3203,7 +3218,7 @@ __global__ void __launch_bounds__(THREADS, (T <= 4) ? 4 : 3) gr_up_q8_split_v2_k
                 if (v < LR) {
                     const uint8_t* blk = row + (v >> 5) * Q8B;
                     dqs[s] = q8_half(q8_ld16(blk));
-                    qs[s] = q8_ld16(blk + 2 + (v & 31)) | q8_ld16(blk + 4 + (v & 31)) << 16;
+                    qs[s] = q8_ld32(blk + 2 + (v & 31));
                 } else {
                     dqs[s] = 0.0f;
                     qs[s] = 0u;
@@ -3416,8 +3431,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_bf16tc_kernel(GrMulti m, f
             const uint8_t* src = base_w + (size_t) (r_base + lr) * row_stride;
             for (int u = lane; u < ROW_U32; u += 32) {
                 const uint8_t* p = src + u * 4;
-                s_w[lr][u] = (uint32_t) __ldg(reinterpret_cast<const uint16_t*>(p)) |
-                             ((uint32_t) __ldg(reinterpret_cast<const uint16_t*>(p + 2)) << 16);
+                s_w[lr][u] = q8_ld32(p);
             }
         }
         __syncthreads();
@@ -3525,8 +3539,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_bf16tc_kernel(GrMulti m, con
         const uint8_t* src = m.a[0].q8_up + (size_t) (c * N + d0) * NB_UP * Q8B;
         for (int u = kh * 32 + lane; u < STREAM_U32; u += 64) {
             const uint8_t* p = src + u * 4;
-            s_w[c][u] = (uint32_t) __ldg(reinterpret_cast<const uint16_t*>(p)) |
-                        ((uint32_t) __ldg(reinterpret_cast<const uint16_t*>(p + 2)) << 16);
+            s_w[c][u] = q8_ld32(p);
         }
     }
     __syncthreads();
@@ -4302,10 +4315,11 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
             std::exit(1);
         }
     }
+    const bool use_rdna_gr = rdna_gr_enabled();
     // S26 STRATA_QFUSE: every token needs its q8_1 destination; gr_up_q32_kernel / gr_up_q8_q32_kernel own whole 32-col
-    // groups and need no atomic counter buffer (q8_cnt is only used when STRATA_QFUSE_HC_LOCAL=0 or STRATA_HC_REQ8)
+    // groups and need no atomic counter buffer (q8_cnt is only used when STRATA_QFUSE_HC_LOCAL=0, STRATA_HC_REQ8, or rdna_gr)
 #if !STRATA_GR_FAST_BUILD
-    const bool q32_no_cnt = qfuse_hc_local() && a[0].s_down == nullptr;
+    const bool q32_no_cnt = !use_rdna_gr && qfuse_hc_local() && a[0].s_down == nullptr;
 #else
     const bool q32_no_cnt = false;
 #endif
@@ -4325,7 +4339,7 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
         }
         return q8;
     }
-    if (rdna_gr_enabled()) {
+    if (use_rdna_gr) {
         rdna_gr_read_multi(m.a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0);
         const cudaError_t er = cudaGetLastError();
         if (er != cudaSuccess) {

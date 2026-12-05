@@ -376,6 +376,13 @@ __device__ __forceinline__ int load_int_b2(const void* ptr, int i32) {
     int value;
     __builtin_memcpy(&value, static_cast<const uint16_t*>(ptr) + 2 * i32, sizeof(int));
     return value;
+#elif defined(__HIPCC__) && defined(__GFX10__)
+    int o0 = 2 * i32;
+    int o1 = o0 + 1;
+    asm("" : "+v"(o0));
+    asm("" : "+v"(o1));
+    const auto* x = static_cast<const uint16_t*>(ptr);
+    return static_cast<int>(static_cast<uint32_t>(x[o0]) | (static_cast<uint32_t>(x[o1]) << 16));
 #else
     const auto* x = static_cast<const uint16_t*>(ptr);
     int value = x[2 * i32] << 0;
@@ -694,8 +701,12 @@ __device__ __forceinline__ int ldg_nc_s8(const void* p) { int v; asm volatile("l
 __device__ __forceinline__ int ldg_nc_u8(const void* p) { unsigned v; asm volatile("ld.global.nc.u8 %0, [%1];" : "=r"(v) : "l"(p)); return int(v); }
 __device__ __forceinline__ int ldg_nc_s32(const void* p) { int v; asm volatile("ld.global.nc.s32 %0, [%1];" : "=r"(v) : "l"(p)); return v; }
 __device__ __forceinline__ int ldg_nc_b2(const void* p, int i32) {   // load_int_b2 pinned: two u16, little-endian
+#if defined(__HIPCC__) && defined(__GFX10__)
+    return load_int_b2(p, i32);
+#else
     const auto* x = static_cast<const uint16_t*>(p) + 2 * i32;
     return ldg_nc_u16(x) | (ldg_nc_u16(x + 1) << 16);
+#endif
 }
 // P1: base + k * stride as one IMAD.WIDE.U32 (an asm so the front end does not share k * stride between pointers and
 // turn each into a 64-bit add pair)

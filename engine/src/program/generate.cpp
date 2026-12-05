@@ -4528,7 +4528,9 @@ int main(int argc, char** argv) {
 #if defined(_WIN32) && defined(STRATA_USE_HIP)
         set_default_env("STRATA_VERIFY_ASYNC_LAUNCH", "1");
 #endif
-        set_default_env("STRATA_OSP_MAPPED_R", "1");
+    #if !defined(STRATA_USE_HIP)
+    set_default_env("STRATA_OSP_MAPPED_R", "1");
+#endif
     }
     {   // --ram-keep-gib W (or STRATA_RAM_KEEP_GIB, for a program that cannot pass the flag; the flag wins): the RAM to leave free.  It also
         // raises the headroom of the explicit RAM modes (--resident-budget-gib, --resident-experts) to at least W, unless
@@ -5221,8 +5223,8 @@ int main(int argc, char** argv) {
         }
         std::string devs;
         for (const int d : split_devs) devs += (devs.empty() ? "" : ",") + std::to_string(d);
-        std::fprintf(stderr, "strata generate: layer split across %zu GPUs: CUDA0, then CUDA%s (split %s)\n",
-                     split_devs.size() + 1, devs.c_str(), o.layer_split.c_str());
+        std::fprintf(stderr, "strata generate: layer split across %zu GPUs: CUDA%d, then CUDA%s (split %s)\n",
+                     split_devs.size() + 1, primary_device, devs.c_str(), o.layer_split.c_str());
     }
 #if defined(STRATA_USE_HIP)
     {
@@ -14139,8 +14141,8 @@ int main(int argc, char** argv) {
             peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
             if (peer.valid()) ver_b.set_peer(&peer, 1);
             if (!ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
-                std::fprintf(stderr, "strata serve: --pipeline-windows: the second verifier on CUDA0 (the first card): "
-                                     "%s (raise --vram-reserve-mib by ~200, or --pipeline-windows 0)\n", err.c_str());
+                std::fprintf(stderr, "strata serve: --pipeline-windows: the second verifier on CUDA%d (the first card): "
+                                     "%s (raise --vram-reserve-mib by ~200, or --pipeline-windows 0)\n", primary_device, err.c_str());
                 return 1;
             }
             // the setters reach the later stages; the pipeline never chains run/commit
@@ -14407,7 +14409,14 @@ int main(int argc, char** argv) {
         bool pl_snap_ok = false, pl_snap_overlap = false;
         if (pipe && o.pipeline_windows >= 2) {
             pl_snap_ok = true;
-            pl_snap_overlap = [] { const char* v = pipe_dbg_env("STRATA_PIPELINE_SNAP_OVERLAP"); return v == nullptr || std::atoi(v) != 0; }();
+            pl_snap_overlap = [] {
+                const char* v = std::getenv("STRATA_PIPELINE_SNAP_OVERLAP");
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+                return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+#else
+                return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+#endif
+            }();
             for (int st = 0; st < pl_nf && pl_snap_ok; ++st) {
                 PlSnap& sn = pl_snaps[(size_t) st];
                 strata::core::SessionState& sst = st == 0 ? ss : stages[(size_t) st - 1]->ss;
@@ -14449,9 +14458,18 @@ int main(int argc, char** argv) {
             PV[1][0]->set_copy_final_R_host(true);
             PV[1][1]->set_copy_final_R_host(true);
         }
-        static const bool osp_early_abort = [] {
-            const char* v = pipe_dbg_env("STRATA_OSP_EARLY_ABORT");
+        static const bool osp_prefix_branch_req = [] {
+            const char* v = std::getenv("STRATA_OSP_PREFIX_BRANCH");
             return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+        }();
+        static const bool osp_early_abort = [&] {
+            const char* v = std::getenv("STRATA_OSP_EARLY_ABORT");
+            const bool req = v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+            if (req && osp_prefix_branch_req) {
+                std::fprintf(stderr, "strata osp: disabling STRATA_OSP_EARLY_ABORT because STRATA_OSP_PREFIX_BRANCH is active\n");
+                return false;
+            }
+            return req;
         }();
         if (pl_overlap && n_stages == 2 && osp_early_abort) {
             ver.set_pl_early_abort(true);
@@ -14502,7 +14520,9 @@ int main(int argc, char** argv) {
             }
             for (int st = 0; st < n_stages && pipe; ++st) {
                 const strata::core::OnDevice on(stage_ver_p(st, 0).device());
-                cudaStreamSynchronize(stage_ver_p(st, 0).stream());
+                (void) cudaStreamSynchronize(stage_ver_p(st, 0).stream());
+                if (stage_ver_p(st, 1).stream() != nullptr) (void) cudaStreamSynchronize(stage_ver_p(st, 1).stream());
+                if (pl_snap_ok && pl_snaps[(size_t) st].side != nullptr) (void) cudaStreamSynchronize(pl_snaps[(size_t) st].side);
             }
             const strata::core::OnDevice on(mtp.device());
             cudaStreamSynchronize(mtp.stream());
@@ -22801,12 +22821,16 @@ int main(int argc, char** argv) {
                 };
                 static const bool pl_log = pipe_dbg_env("STRATA_PIPELINE_LOG") != nullptr;
                 static const bool osp_prefix_branch = [] {
-                    const char* v = pipe_dbg_env("STRATA_OSP_PREFIX_BRANCH");
+                    const char* v = std::getenv("STRATA_OSP_PREFIX_BRANCH");
                     return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
                 }();
                 const bool snap_no_flush = [&] {
                     const char* v = std::getenv("STRATA_SNAP_NO_FLUSH");
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+                    return (v != nullptr && v[0] != '\0') && std::atoi(v) != 0;
+#else
                     return (v != nullptr && v[0] != '\0') ? std::atoi(v) != 0 : o.spec_pipe;
+#endif
                 }();
                 // the snapshot of the GDN state window `seq` reads on front stage `st` (overlapped: before its launch
                 // there, on the stage's side stream)
@@ -23193,6 +23217,9 @@ int main(int argc, char** argv) {
                             PlSnap& sn = pl_snaps[(size_t) st];
                             {
                                 const strata::core::OnDevice on(sn.dev);
+                                if (pl_snap_overlap && sn.ev[D.seq & 1] != nullptr) {
+                                    (void) cudaStreamWaitEvent(pl_stream[(size_t) st], sn.ev[D.seq & 1], 0);
+                                }
                                 if (cudaMemcpyAsync(sn.state, sn.buf[pl_snap_overlap ? (undo_w.seq & 1) : 0], sn.bytes,
                                                     cudaMemcpyDeviceToDevice, pl_stream[(size_t) st]) != cudaSuccess)
                                     return die("restoring the GDN snapshot failed");

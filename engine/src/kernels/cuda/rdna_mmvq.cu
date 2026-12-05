@@ -79,6 +79,21 @@ __device__ __forceinline__ uint32_t ld32u(const uint8_t* p) {
     return v;
 }
 
+__device__ __forceinline__ uint2 ld64_b2(const uint8_t* p) {
+#if defined(__HIPCC__) && defined(__GFX10__)
+    if ((reinterpret_cast<std::uintptr_t>(p) & 2u) == 0u) {
+        const auto* p4 = reinterpret_cast<const uint32_t*>(p);
+        return make_uint2(p4[0], p4[1]);
+    }
+    const auto* p4 = reinterpret_cast<const uint32_t*>(p - 2);
+    const uint32_t d0 = p4[0], d1 = p4[1], d2 = p4[2];
+    return make_uint2(__builtin_amdgcn_alignbyte(d1, d0, 2),
+                      __builtin_amdgcn_alignbyte(d2, d1, 2));
+#else
+    return make_uint2(ld32u(p), ld32u(p + 4));
+#endif
+}
+
 __device__ __forceinline__ int dot4_s8(int w, int a, int acc) {
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
@@ -120,8 +135,10 @@ __global__ void __launch_bounds__(256) rdna_q6k_kernel(const uint8_t* __restrict
 #pragma unroll UNR
     for (int sb = 0; sb < nsb; ++sb) {
         const uint8_t* b = wr + (size_t) sb * BB_Q6K;
-        const uint32_t l0 = ld32u(b + ql_off), l1 = ld32u(b + ql_off + 4);
-        const uint32_t h0 = ld32u(b + qh_off), h1 = ld32u(b + qh_off + 4);
+        const uint2 lv = ld64_b2(b + ql_off);
+        const uint2 hv = ld64_b2(b + qh_off);
+        const uint32_t l0 = lv.x, l1 = lv.y;
+        const uint32_t h0 = hv.x, h1 = hv.y;
         const int sc = (int) (int8_t) b[sc_off];
         const float d = __half2float(*reinterpret_cast<const __half*>(b + 208));
         const uint32_t lo0 = (l0 >> ns) & 0x0f0f0f0fu, lo1 = (l1 >> ns) & 0x0f0f0f0fu;
@@ -392,6 +409,14 @@ bool arch_is_gfx11_wmma() {
     return ok[dev] == 2;
 }
 
+bool rdna_kq_all_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_RDNA_KQ_ALL");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
 }  // namespace
 
 bool rdna_q6k_enabled() {
@@ -425,11 +450,11 @@ bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, 
         float* y2c = y2 ? (y2 + (size_t) c0 * n_out2) : nullptr;
         switch (type) {
             case 12:
-                if (ncols < 4 && std::getenv("STRATA_RDNA_KQ_ALL") == nullptr) return false;
+                if (ncols < 4 && !rdna_kq_all_enabled()) return false;
                 kq_launch_slice<12>(wb, xc, yc, n_in, n_out, nc, s, w2, y2c, n_out2);
                 break;
             case 13:
-                if (ncols < 4 && std::getenv("STRATA_RDNA_KQ_ALL") == nullptr) return false;
+                if (ncols < 4 && !rdna_kq_all_enabled()) return false;
                 kq_launch_slice<13>(wb, xc, yc, n_in, n_out, nc, s, w2, y2c, n_out2);
                 break;
             case 23:
@@ -512,5 +537,13 @@ bool rdna_kq_mmvq2(int, const void*, const void*, float*, int, int, int, void*, 
 bool rdna_q80_wmma_mmvq(const void*, const void*, float*, int, int, int, void*) { return false; }
 
 #endif
+
+bool rdna_kq_all_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_RDNA_KQ_ALL");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return on;
+}
 
 }  // namespace strata::kernels

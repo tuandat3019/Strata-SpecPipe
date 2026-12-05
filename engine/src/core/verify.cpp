@@ -1664,7 +1664,12 @@ void Verifier::set_loop_cd_in_thinking(bool in_thinking) {
 static bool osp_mapped_r_enabled() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_OSP_MAPPED_R");
-        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+        if (v != nullptr && v[0] != '\0') return std::atoi(v) != 0;
+#if defined(STRATA_USE_HIP)
+        return false;
+#else
+        return true;
+#endif
     }();
     return on;
 }
@@ -5946,6 +5951,7 @@ bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
     cudaGraphExecDestroy(e);
     e = nullptr;
     (ar_off_ ? launched_nr_ : launched_)[sel_long_][victim] = false;   // the next graph of that size is a cold first launch again
+    if (!ar_off_) pl_R_in_graph_[sel_long_][victim] = false;
     evicted = true;
     return true;
 }
@@ -6951,7 +6957,7 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     const cudaError_t le = cudaGraphLaunch(launch_exec, cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { fl_chunk_ = -1; if (peer_autonomous_) (void) release_gpu_waits(1000); err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
-    if (fl_prof_) cudaMemcpyAsync(prof_pin_, prof_, prof_h_.size() * 8, cudaMemcpyDeviceToHost, cs_);
+    if (fl_prof_ && !use_chunked) cudaMemcpyAsync(prof_pin_, prof_, prof_h_.size() * 8, cudaMemcpyDeviceToHost, cs_);
     if (pl_R_copy_ && pl_R_pin_ != nullptr && le_ == g_->n_layers && !pl_R_in_graph_[sl][T])
         cudaMemcpyAsync(pl_R_pin_, final_R_all(), (size_t) T * (size_t) (g_->hc * g_->n_embd) * sizeof(float),
                         cudaMemcpyDeviceToHost, cs_);
@@ -7113,7 +7119,9 @@ bool Verifier::done(std::string& err) {
     if (fl_chunk_ == 0) {
         if (fl_aborted_) return true;
         const cudaError_t le = cudaGraphLaunch(exec_c1_[fl_sl_][fl_T_], cs_);
-        if (le != cudaSuccess || cudaEventRecord(ev_done_, cs_) != cudaSuccess) {
+        if (le != cudaSuccess ||
+            (fl_prof_ && cudaMemcpyAsync(prof_pin_, prof_, prof_h_.size() * 8, cudaMemcpyDeviceToHost, cs_) != cudaSuccess) ||
+            cudaEventRecord(ev_done_, cs_) != cudaSuccess) {
             err = std::string("verify: chunk 1 launch: ") + cudaGetErrorString(le != cudaSuccess ? le : cudaGetLastError());
             return false;
         }

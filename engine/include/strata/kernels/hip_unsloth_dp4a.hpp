@@ -117,6 +117,13 @@ __device__ __forceinline__ int hip_ld_b2(const void* ptr, int i32) {
     int v;
     __builtin_memcpy(&v, static_cast<const uint16_t*>(ptr) + 2 * i32, sizeof(int));
     return v;
+#elif defined(__GFX10__)
+    int o0 = 2 * i32;
+    int o1 = o0 + 1;
+    asm("" : "+v"(o0));
+    asm("" : "+v"(o1));
+    const uint16_t* p = static_cast<const uint16_t*>(ptr);
+    return static_cast<int>(static_cast<uint32_t>(p[o0]) | (static_cast<uint32_t>(p[o1]) << 16));
 #else
     const uint16_t* p = static_cast<const uint16_t*>(ptr);
     return static_cast<int>(static_cast<uint32_t>(p[2 * i32]) |
