@@ -25,7 +25,7 @@ __device__ __forceinline__ int dp4a(int a, int b, int c) {
     // both packed operands signed to preserve CUDA __dp4a semantics; keep the
     // portable path for other HIP compilers/targets.
     return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
-#elif (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__)) && __has_builtin(__builtin_amdgcn_sdot4)
+#elif (defined(__gfx906__) || defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__)) && __has_builtin(__builtin_amdgcn_sdot4)
     // RDNA2 has no sudot4 (that is gfx11+), but it has the plain signed v_dot4_i32_i8 (dot1-insts): the same
     // signed x signed byte products accumulated modulo 2^32, no clamp.
     return __builtin_amdgcn_sdot4(a, b, c, false);
@@ -133,7 +133,20 @@ __device__ __forceinline__ T shfl_sync(uint32_t mask, T value, int source_lane, 
 
 __device__ __forceinline__ unsigned ballot_sync(uint32_t mask, int predicate) {
     require_full_wave_mask(mask);
+#if defined(__GFX9__) || defined(__gfx906__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 64)
+    const unsigned long long b = __ballot(predicate);
+    return static_cast<unsigned>((__builtin_amdgcn_mbcnt_lo(~0u, 0u) >= 32u) ? (b >> 32) : b);
+#else
     return static_cast<unsigned>(__ballot(predicate));
+#endif
+}
+
+__device__ __forceinline__ int any_sync(uint32_t mask, int predicate) {
+    return ballot_sync(mask, predicate) != 0u ? 1 : 0;
+}
+
+__device__ __forceinline__ int all_sync(uint32_t mask, int predicate) {
+    return ballot_sync(mask, predicate) == 0xffffffffu ? 1 : 0;
 }
 
 }  // namespace strata::hip_compat
@@ -148,6 +161,8 @@ __device__ __forceinline__ unsigned ballot_sync(uint32_t mask, int predicate) {
 #define __shfl_up_sync(...) (::strata::hip_compat::shfl_up_sync(__VA_ARGS__))
 #define __shfl_sync(...) (::strata::hip_compat::shfl_sync(__VA_ARGS__))
 #define __ballot_sync(mask, predicate) (::strata::hip_compat::ballot_sync((mask), (predicate)))
+#define __any_sync(mask, predicate) (::strata::hip_compat::any_sync((mask), (predicate)))
+#define __all_sync(mask, predicate) (::strata::hip_compat::all_sync((mask), (predicate)))
 #if HIP_VERSION_MAJOR < 7
 #define __syncwarp(...) (::strata::hip_compat::syncwarp(__VA_ARGS__))
 #endif

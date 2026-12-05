@@ -58,8 +58,8 @@ std::string arch_problem(const cudaDeviceProp& p, int ordinal) {
                "); compile it for this card (./setup.sh --backend hip, or -DCMAKE_HIP_ARCHITECTURES=" + arch +
                ", docs/AMD_HIP.md) or choose another GPU with HIP_VISIBLE_DEVICES";
     }
-    if (p.warpSize != 32) {
-        return card + " runs wave" + std::to_string(p.warpSize) + "; Strata's HIP kernels need wave32";
+    if (p.warpSize != 32 && !(arch == "gfx906" && p.warpSize == 64)) {
+        return card + " runs wave" + std::to_string(p.warpSize) + "; Strata's HIP kernels need wave32 (or gfx906 wave64)";
     }
     return "";
 }
@@ -141,6 +141,7 @@ bool device_summary(int ordinal, std::string& name, std::string& detail) {
 namespace strata::hip_compat {
 namespace {
 IDXGIAdapter3* budget_adapter(int device) {
+#if !defined(STRATA_USE_HIP) || (defined(HIP_VERSION_MAJOR) && HIP_VERSION_MAJOR >= 6)
     constexpr int kMaxDevices = 16;
     static std::mutex mu;
     static IDXGIAdapter3* adapters[kMaxDevices] = {};
@@ -166,6 +167,10 @@ IDXGIAdapter3* budget_adapter(int device) {
     factory->Release();
     adapters[device] = adapter;
     return adapter;
+#else
+    (void) device;
+    return nullptr;
+#endif
 }
 }  // namespace
 

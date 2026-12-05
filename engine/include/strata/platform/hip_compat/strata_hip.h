@@ -248,29 +248,27 @@ static __device__ __forceinline__ unsigned int strata_dp4a(unsigned int a, unsig
 }
 #define __dp4a strata_dp4a
 
-// SIMD-in-a-word byte ops (CUDA semantics: __vsub4 wraps per byte, __vsubss4 saturates, __vcmp*4 give 0xff)
-typedef int8_t strata_i8x4 __attribute__((ext_vector_type(4)));
-typedef uint8_t strata_u8x4 __attribute__((ext_vector_type(4)));
+// SIMD-in-a-word byte ops (SWAR Hacker's Delight 2-18: avoids slow scalar ext_vector_type/SDWA expansion)
+static constexpr unsigned int kStrataByteHighBit = 0x80808080u;
 static __device__ __forceinline__ unsigned int strata_vsub4(unsigned int a, unsigned int b) {
-    const strata_u8x4 va = __builtin_bit_cast(strata_u8x4, a);
-    const strata_u8x4 vb = __builtin_bit_cast(strata_u8x4, b);
-    return __builtin_bit_cast(unsigned int, (strata_u8x4) (va - vb));
+    return ((a | kStrataByteHighBit) - (b & ~kStrataByteHighBit)) ^ ((a ^ ~b) & kStrataByteHighBit);
 }
 static __device__ __forceinline__ int strata_vsubss4(int a, int b) {
-    const strata_i8x4 va = __builtin_bit_cast(strata_i8x4, a);
-    const strata_i8x4 vb = __builtin_bit_cast(strata_i8x4, b);
-    return __builtin_bit_cast(int, (strata_i8x4) __builtin_elementwise_sub_sat(va, vb));
-}
-static __device__ __forceinline__ unsigned int strata_vcmpeq4(unsigned int a, unsigned int b) {
-    const strata_u8x4 va = __builtin_bit_cast(strata_u8x4, a);
-    const strata_u8x4 vb = __builtin_bit_cast(strata_u8x4, b);
-    strata_u8x4 c;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) c[i] = va[i] == vb[i] ? 0xff : 0x00;
-    return __builtin_bit_cast(unsigned int, c);
+    const unsigned int ua = static_cast<unsigned int>(a);
+    const unsigned int ub = static_cast<unsigned int>(b);
+    const unsigned int d = strata_vsub4(ua, ub);
+    const unsigned int overflow = (ua ^ ub) & (ua ^ d) & kStrataByteHighBit;
+    const unsigned int mask = (overflow >> 7) * 0xffu;
+    const unsigned int bound = 0x7f7f7f7fu + ((ua & kStrataByteHighBit) >> 7);
+    return static_cast<int>((d & ~mask) | (bound & mask));
 }
 static __device__ __forceinline__ unsigned int strata_vcmpne4(unsigned int a, unsigned int b) {
-    return ~strata_vcmpeq4(a, b);
+    const unsigned int t = a ^ b;
+    const unsigned int nonzero = (((t & ~kStrataByteHighBit) + ~kStrataByteHighBit) | t) & kStrataByteHighBit;
+    return (nonzero >> 7) * 0xffu;
+}
+static __device__ __forceinline__ unsigned int strata_vcmpeq4(unsigned int a, unsigned int b) {
+    return ~strata_vcmpne4(a, b);
 }
 #define __vsub4(a, b) ((int) strata_vsub4((unsigned int) (a), (unsigned int) (b)))
 #define __vsubss4(a, b) strata_vsubss4((int) (a), (int) (b))

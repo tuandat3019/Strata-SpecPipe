@@ -622,7 +622,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         prio = cudaStreamCreateWithPriority(&cs_, cudaStreamNonBlocking, prio_hi) == cudaSuccess;
     cudaGetLastError();
 #endif
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
     // engine-latency, STRATA_MTP_HIP_PRIO (default on gfx1200/gfx1201, =1 elsewhere opt-in, =0 off): the draft stream at the
     // highest priority.  ROCm hands out hardware queues per priority (GPU_MAX_HW_QUEUES per level), so the drafter gets a
     // queue of its own: its round no longer waits behind the commit graph that the verifier's stream launched just before
@@ -640,8 +640,13 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                   return cudaGetDeviceProperties(&prop, d) == cudaSuccess && strata::kernels::gfx_arch_is_gfx12(prop.gcnArchName);
               });
         int lo = 0, hi = 0;
+#if defined(STRATA_USE_HIP)
         if (hip_prio && hipDeviceGetStreamPriorityRange(&lo, &hi) == hipSuccess)
             prio = hipStreamCreateWithPriority(&cs_, hipStreamNonBlocking, hi) == hipSuccess;
+#else
+        if (hip_prio && cudaDeviceGetStreamPriorityRange(&lo, &hi) == cudaSuccess)
+            prio = cudaStreamCreateWithPriority(&cs_, cudaStreamNonBlocking, hi) == cudaSuccess;
+#endif
         (void) cudaGetLastError();
     }
 #endif

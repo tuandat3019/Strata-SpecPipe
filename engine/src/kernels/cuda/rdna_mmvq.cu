@@ -50,6 +50,7 @@ constexpr int QK = 256;
 constexpr int BB_Q6K = 210;
 
 __device__ __forceinline__ float wsum32(float v) {
+#if !defined(__gfx906__)
 #define STRATA_DPP6(val, c) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), c, 0xf, 0xf, false))
     v += STRATA_DPP6(v, 0x161);
     v += STRATA_DPP6(v, 0x162);
@@ -57,6 +58,10 @@ __device__ __forceinline__ float wsum32(float v) {
     v += STRATA_DPP6(v, 0x168);
     v += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
 #undef STRATA_DPP6
+#else
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+#endif
     return v;
 }
 
@@ -349,6 +354,17 @@ __global__ void __launch_bounds__(128) rdna_q80_wmma_t8_kernel(const Q80* __rest
 #endif
 }
 
+bool dev_is_wave32() {
+    static int w[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (w[dev] == 0) {
+        cudaDeviceProp p{};
+        w[dev] = (cudaGetDeviceProperties(&p, dev) == cudaSuccess && p.warpSize == 32) ? 2 : 1;
+    }
+    return w[dev] == 2;
+}
+
 bool arch_is_rdna3_or_4() {
     static int ok[64] = {};
     int dev = 0;
@@ -375,6 +391,7 @@ bool arch_is_gfx11_wmma() {
 }  // namespace
 
 bool rdna_q6k_enabled() {
+    if (!dev_is_wave32()) return false;
     static const int env = [] {
         if (const char* v = std::getenv("STRATA_RDNA_Q6K")) return v[0] == '1' ? 1 : 0;
         if (const char* f = std::getenv("STRATA_HIP_FAST_DEC")) return f[0] == '1' ? 2 : 0;

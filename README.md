@@ -34,6 +34,7 @@
 > - **Sequential Layer Split** (`--layer-split K --pipeline-windows 0`): `66.23 t/s`
 > - **Host-Synced Speculative Pipeline** (`--layer-split K --pipeline-windows 2`): `87.6–87.9 t/s`
 > - **SpecPipe** (`--spec-pipe K`): **`94.35–95.40 t/s`** (`95.10 t/s` clean peak on 2-GPU non-P2P MI50 + RX 6800)
+> - **Heterogeneous HIP COv5 + Reversed Split**: [`tools/build_hetero_hip57.cmd`](tools/build_hetero_hip57.cmd) builds native wave64 (`gfx906`) + wave32 (`gfx1030`) in one COv5 fatbin against HIP 5.7, with `STRATA_PRIMARY_DEVICE` layer splits, HIP `STRATA_Q4_OPT` (`route_and_plan_256x8`), HIP bit-plane LM head (`STRATA_VHEAD_BITPLANE=1`), Stage-1 `T=1` self-commit, and `STRATA_SNAP_NO_FLUSH`.
 >
 > Distributed under the same upstream [MIT License](LICENSE).
 

@@ -1132,9 +1132,9 @@ bool Gemm::rdna2_sgemm(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
         const int64_t n = std::min<int64_t>(rows, T - t0);
         rdna2_widen(X + t0 * K, xf, n * K, bf16, (cudaStream_t) stream_);
         // every slice is a disjoint block of Y, so each gets the caller's beta
-        ck(hipblasSgemm((hipblasHandle_t) handle_, HIPBLAS_OP_T, HIPBLAS_OP_N, (int) N, (int) n, (int) K, &alpha, wf,
+        ck(cublasSgemm((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) n, (int) K, &alpha, wf,
                         (int) K, xf, (int) K, &beta, Y + t0 * ldy, (int) ldy),
-           "hipblasSgemm (RDNA2)");
+           "cublasSgemm (RDNA2)");
     }
     return true;
 }

@@ -34,6 +34,7 @@ strata --serve ... \
 |---|---|---|
 | `--layer-split <K\|auto>` | — | Layer split cut between Stage 0 and Stage 1 |
 | `--pipeline-windows 2` | `--pipeline-windows 2` | Dual even/odd verifier pipeline across prompt short reads and decode (`--pipeline-windows 0\|1` overrides) |
+| `--spec-pipe <K\|auto>` | Sets the remaining defaults below only when explicitly unset |
 | `STRATA_MTP_STAGE0=1` | `1` | Places MTP drafter on Stage 0 (`mtp_first`) so drafting runs on Stage 0 while Stage 1 verifies |
 | `STRATA_SPLIT_OVERLAP=1` | `1` | Enables 2-parity GPU-flag hand-off overlap between Stage 0 and Stage 1 |
 | `STRATA_PIPELINE_ASYNC_L1=1` | `1` | Runs Stage-1 `pl_commit_async` + next-window `pl_launch` on dedicated worker thread `strata-l1` concurrently with Stage-0 MTP `chain_launch` |
@@ -41,8 +42,40 @@ strata --serve ... \
 | `STRATA_PIPELINE_LAZY_CHAIN=1` | `1` | Runs MTP chain steps lazily via `chain_extend` |
 | `STRATA_PIPELINE_LOOKUP_RUN=1` | `1` | Keeps lookup-matched windows on the lookup continuation run |
 | `STRATA_PIPELINE_HIT_MIN=0.30` | `0.30` | Speculative launch threshold based on rolling measured hit share (overridden if `STRATA_PIPELINE_THETA` or `STRATA_PIPELINE_HIT_MIN` is explicitly set) |
+| `STRATA_ONE_TOKEN_COMMIT=1` | `1` | Self-commits `T=1` windows; under `--spec-pipe`, Stage 1 (`pl_self_commit_`) skips `commit_exec_` on non-rolling `T=1` windows as well |
+| `STRATA_MTP_HIP_PRIO=1` | `1` | Enables high-priority stream creation for the HIP MTP drafter (`hipStreamCreateWithPriority`) |
+| `STRATA_HEAD_MIX_MULTI=1` | `1` | Keeps the multi-token hyper-connection head mixer enabled on `--spec-pipe` |
+| `STRATA_FUSE_HITS=1` | `1` | Fuses resident hit updates across decode kernels on `--spec-pipe` |
+| `STRATA_SNAP_NO_FLUSH=1` | `1` | Skips redundant `cudaStreamQuery(sn.side)` doorbell flushes after side-stream GDN snapshot copies (`STRATA_SNAP_NO_FLUSH=0` restores flush) |
 
 All settings and switches are listed in [SETTINGS.md](SETTINGS.md).
+
+---
+
+## Reversed Split & Asymmetric Wave-Size Heterogeneous HIP Build
+
+SpecPipe includes several optimizations specifically targeting heterogeneous or bandwidth-asymmetric AMD multi-GPU configurations (such as Vega20 `gfx906` wave64 + RDNA2 `gfx1030` wave32):
+
+- **Reversed Device Placement (`STRATA_PRIMARY_DEVICE`)**: `--layer-split` and `--spec-pipe` now honor `STRATA_PRIMARY_DEVICE`. For example, placing a faster wave32 RDNA2 card as Stage 0 (`CUDA1`) and a Vega20 card as Stage 1 (`CUDA0`) at `K=24`:
+
+  ```bash
+  STRATA_PRIMARY_DEVICE=1 strata --serve ... \
+    --spec-pipe 24 --split-device 0 \
+    --mtp /path/to/mtp-rt-iq4nl --mtp-q4 all --spec 2 --spec-min-p 0.5
+  ```
+
+- **Heterogeneous COv5 HIP Build (`tools/build_hetero_hip57.cmd`)**: Uses a modern ROCm Clang compiler (`ROCM_CLANG_ROOT`, wave64 for `gfx906` + native wave32 for `gfx1030` in one `-mcode-object-version=5` fatbin) compiled against and linked with the Windows HIP 5.7 SDK (`HIP57_SDK_ROOT`) so `hipDeviceProp_t` ABI and runtime DLLs stay aligned while unlocking `rdna_mmvq`, `rdna_gr`, `qsa_decode_attn`, and `megakernel_gdn` native wave32 paths on `gfx1030`.
+- **HIP `STRATA_Q4_OPT` & Bit-Plane LM Head**:
+  - `route_and_plan_256x8_{t1,m4,m8}_kernel` and `resident_plan_warp_kernel` in `verify_kernels.cu` now compile on HIP via a warp-shuffle `match_any_warp32` path when building `STRATA_GEOMETRY=q4_lite`.
+  - Two-stage bit-plane LM head (`STRATA_VHEAD_BITPLANE=1`) now supports HIP (`gfx906` + wave32 RDNA) via `vhead_stage1_hip_kernel` using `STRATA_DP4A`.
+- **MTP `IQ4_NL` Repack (`--mtp-q4 all`)**: Re-quantizing the MTP draft experts to `iq4_nl` trims draft read bandwidth by ~2x on PCIe/HBM cards:
+
+  ```bash
+  python terminal/tools/qwen4_mtp_rt.py \
+    --gguf mtp-Qwen4-35B-A3B-Q8_0.gguf \
+    --out  mtp-rt-iq4nl \
+    --experts iq4_nl
+  ```
 
 ---
 
