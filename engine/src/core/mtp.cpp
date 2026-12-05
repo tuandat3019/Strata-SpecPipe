@@ -7,6 +7,7 @@
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/spec_prob.hpp"
 #include "strata/core/on_device.hpp"
+#include "strata/core/wddm_flush.hpp"
 #include "strata/core/progress.hpp"
 
 #include "strata/core/native_head.hpp"
@@ -2363,15 +2364,16 @@ bool MtpDrafter::chain_extend(int n_out, std::string& err) {
 
 int MtpDrafter::chain_outputs_ready(std::string& err) {
     if (!chain_live_) return chain_n_;
+    const double flush_ms = wddm_flush_ms();
     if (steps_seen_ < chain_early_ && ((volatile int32_t*) h_out_)[steps_seen_] == -1) {
-        if (ms_since(chain_flush_t0_) <= 2.0) return steps_seen_;
+        if (ms_since(chain_flush_t0_) <= flush_ms) return steps_seen_;
     }
     const OnDevice on_device(device_);
     while (steps_seen_ < chain_early_) {
-        if (((volatile int32_t*) h_out_)[steps_seen_] == -1 && ms_since(chain_flush_t0_) <= 2.0) break;
+        if (((volatile int32_t*) h_out_)[steps_seen_] == -1 && ms_since(chain_flush_t0_) <= flush_ms) break;
         const cudaError_t q = cudaEventQuery(ev_step_[steps_seen_]);
         if (q == cudaErrorNotReady) {
-            if (ms_since(chain_flush_t0_) > 2.0) {
+            if (ms_since(chain_flush_t0_) > flush_ms) {
                 chain_flush_t0_ = Clock::now();
                 (void) cudaStreamQuery(cs_);
             }
@@ -2387,12 +2389,13 @@ int MtpDrafter::chain_outputs_ready(std::string& err) {
 
 int MtpDrafter::chain_poll(std::string& err) {
     if (!chain_live_) return 1;
-    if (chain_n_ > 0 && ((volatile int32_t*) h_out_)[chain_n_ - 1] == -1 && ms_since(chain_flush_t0_) <= 2.0)
+    const double flush_ms = wddm_flush_ms();
+    if (chain_n_ > 0 && ((volatile int32_t*) h_out_)[chain_n_ - 1] == -1 && ms_since(chain_flush_t0_) <= flush_ms)
         return 0;
     const OnDevice on_device(device_);
     const cudaError_t q = cudaEventQuery(ev_chain_);
     if (q == cudaErrorNotReady) {
-        if (ms_since(chain_flush_t0_) > 2.0) {
+        if (ms_since(chain_flush_t0_) > flush_ms) {
             chain_flush_t0_ = Clock::now();
             (void) cudaStreamQuery(cs_);
         }

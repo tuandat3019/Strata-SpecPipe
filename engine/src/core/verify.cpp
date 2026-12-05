@@ -5,6 +5,7 @@
 #define STRATA_VERIFY_HGL 1
 #endif
 #include "strata/core/batch_rows.hpp"
+#include "strata/core/wddm_flush.hpp"
 #include "strata/core/per_device_flag.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
@@ -6983,14 +6984,15 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
     // and the device switch (OnDevice: cudaGetDevice and two cudaSetDevice) made that a few driver calls each time:
     // 919 million passes before the host stalled inside one of those cudaSetDevice calls with both stages waiting
     // on it (0.1.41, Windows, an RTX 3060 + RTX 5070 Ti split).  The same answer as the loop below gives.
+    const double flush_ms = wddm_flush_ms();
     if (peer_autonomous_) {
         if (!fl_ple_ && *(volatile uint32_t*) h_seq_ < (uint32_t) fl_total_) {
             const double now = now_ms();
-            if (now - fl_flush_ms_ <= 2.0 && now - fl_since_ms_ <= 20000.0) return 0;
+            if (now - fl_flush_ms_ <= flush_ms && now - fl_since_ms_ <= 20000.0) return 0;
         }
     } else if (!ar_on() && *(volatile uint32_t*) h_seq_ < (uint32_t) (fl_k_ + 1)) {
         const double now = now_ms();
-        if (now - fl_flush_ms_ <= 2.0 && now - fl_since_ms_ <= 20000.0) return 0;
+        if (now - fl_flush_ms_ <= flush_ms && now - fl_since_ms_ <= 20000.0) return 0;
     }
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
@@ -7018,7 +7020,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
         if (fl_k_ == 0 && !gather_ple()) return -1;
         if (*(volatile uint32_t*) h_seq_ < (uint32_t) fl_total_) {
             const double now = now_ms();
-            if (now - fl_flush_ms_ > 2.0) {
+            if (now - fl_flush_ms_ > flush_ms) {
                 fl_flush_ms_ = now;
                 (void) cudaStreamQuery(cs_);
             }
@@ -7039,7 +7041,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
         const uint32_t want = (uint32_t) (fl_k_ + 1);
         if (*(volatile uint32_t*) h_seq_ < want) {
             const double now = now_ms();
-            if (now - fl_flush_ms_ > 2.0) {   // flush WDDM and notice a dead graph, as run() does
+            if (now - fl_flush_ms_ > flush_ms) {   // flush WDDM and notice a dead graph, as run() does
                 fl_flush_ms_ = now;
                 const cudaError_t q = cudaEventQuery(ev_done_);
                 if (q != cudaErrorNotReady && *(volatile uint32_t*) h_seq_ < want) {
@@ -7095,12 +7097,13 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
 
 bool Verifier::done(std::string& err) {
     if (!fl_active_ || fl_k_ < fl_total_) return false;
+    const double flush_ms = wddm_flush_ms();
     const bool wait_flag_out = fl_chunk_ != 0 && hflag_out_h_ != nullptr && *(volatile uint32_t*) hflag_out_h_ == 0u;
     const bool wait_flag_in = hflag_in_h_ != nullptr && *(volatile uint32_t*) hflag_in_h_ == 0u &&
                               (herr_h_ == nullptr || *(volatile uint32_t*) herr_h_ == 0u);
     if (wait_flag_out || wait_flag_in) {
         const double now = now_ms();
-        if (now - fl_flush_ms_ <= 2.0 && now - fl_since_ms_ <= 20000.0) {
+        if (now - fl_flush_ms_ <= flush_ms && now - fl_since_ms_ <= 20000.0) {
             strata_cpu_pause();
             return false;
         }
@@ -7109,7 +7112,7 @@ bool Verifier::done(std::string& err) {
     const cudaError_t q = cudaEventQuery(ev_done_);
     if (q == cudaErrorNotReady) {
         const double now = now_ms();
-        if (now - fl_flush_ms_ > 2.0) { fl_flush_ms_ = now; (void) cudaStreamQuery(cs_); }
+        if (now - fl_flush_ms_ > flush_ms) { fl_flush_ms_ = now; (void) cudaStreamQuery(cs_); }
         if (now - fl_since_ms_ > 20000.0) {   // every layer served, and the graph still runs: #267 as above
             err = "verify: the window never finished" + released_note(release_gpu_waits(5000));
         }

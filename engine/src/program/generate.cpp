@@ -4501,7 +4501,9 @@ int main(int argc, char** argv) {
         set_default_env("STRATA_MTP_HIP_PRIO", "1");
         set_default_env("STRATA_HEAD_MIX_MULTI", "1");
         set_default_env("STRATA_FUSE_HITS", "1");
+#if !defined(STRATA_USE_HIP)
         set_default_env("STRATA_EXP_MODE", "8");
+#endif
         set_default_env("STRATA_GU_NT512", "1");
         set_default_env("STRATA_EXPERT_V2", "1");
         set_default_env("STRATA_EXPERT_V2K", "1");
