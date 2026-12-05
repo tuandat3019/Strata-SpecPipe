@@ -78,7 +78,13 @@ __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x
 #define STRATA_GR_DPP(v, ctrl) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), ctrl, 0xf, 0xf, false))
 
 __device__ __forceinline__ float wsum(float v) {
-#if !defined(__gfx906__)
+#if defined(__gfx906__)
+    v += STRATA_GR_DPP(v, 0xB1);
+    v += STRATA_GR_DPP(v, 0x4E);
+    v += STRATA_GR_DPP(v, 0x141);
+    v += STRATA_GR_DPP(v, 0x140);
+    v += __shfl_xor_sync(0xffffffffu, v, 16);
+#elif !defined(__gfx906__)
     v += STRATA_GR_DPP(v, 0xB1);
     v += STRATA_GR_DPP(v, 0x4E);
     v += STRATA_GR_DPP(v, 0x141);
@@ -92,7 +98,11 @@ __device__ __forceinline__ float wsum(float v) {
 }
 
 __device__ __forceinline__ float max8(float v) {
-#if !defined(__gfx906__)
+#if defined(__gfx906__)
+    v = fmaxf(v, STRATA_GR_DPP(v, 0xB1));
+    v = fmaxf(v, STRATA_GR_DPP(v, 0x4E));
+    v = fmaxf(v, STRATA_GR_DPP(v, 0x141));
+#elif !defined(__gfx906__)
     v = fmaxf(v, STRATA_GR_DPP(v, 0x161));
     v = fmaxf(v, STRATA_GR_DPP(v, 0x162));
     v = fmaxf(v, STRATA_GR_DPP(v, 0x164));
@@ -466,8 +476,8 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
             else if constexpr (Q8) a = dot8q(w8[u], d8[u], *reinterpret_cast<const float4*>(&lo[k][j]), *reinterpret_cast<const float4*>(&lo[k][j + 4]), a);
             else a = dot8(w[u], *reinterpret_cast<const float4*>(&lo[k][j]), *reinterpret_cast<const float4*>(&lo[k][j + 4]), a);
         }
-        a += __shfl_xor_sync(0xffffffffu, a, 1);
-        a += __shfl_xor_sync(0xffffffffu, a, 2);
+        a += STRATA_GR_DPP(a, 0xB1);
+        a += STRATA_GR_DPP(a, 0x4E);
         acc[k] = a;
     }
     if (q == 0) {
@@ -596,7 +606,7 @@ bool rdna_gr_enabled() {
     static int w32[64] = {};
     if (w32[dev] == 0) {
         cudaDeviceProp p{};
-        w32[dev] = (cudaGetDeviceProperties(&p, dev) == cudaSuccess && p.warpSize == 32) ? 2 : 1;
+        w32[dev] = (cudaGetDeviceProperties(&p, dev) == cudaSuccess && (p.warpSize == 32 || p.warpSize == 64)) ? 2 : 1;
     }
     if (w32[dev] != 2) return false;
     if (env == 1) return true;

@@ -50,7 +50,15 @@ constexpr int QK = 256;
 constexpr int BB_Q6K = 210;
 
 __device__ __forceinline__ float wsum32(float v) {
-#if !defined(__gfx906__)
+#if defined(__gfx906__)
+#define STRATA_DPP9(val, c) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), c, 0xf, 0xf, false))
+    v += STRATA_DPP9(v, 0xB1);
+    v += STRATA_DPP9(v, 0x4E);
+    v += STRATA_DPP9(v, 0x141);
+    v += STRATA_DPP9(v, 0x140);
+#undef STRATA_DPP9
+    v += __shfl_xor_sync(0xffffffffu, v, 16);
+#elif defined(__HIPCC__)
 #define STRATA_DPP6(val, c) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), c, 0xf, 0xf, false))
     v += STRATA_DPP6(v, 0x161);
     v += STRATA_DPP6(v, 0x162);
@@ -66,7 +74,9 @@ __device__ __forceinline__ float wsum32(float v) {
 }
 
 __device__ __forceinline__ uint32_t ld32u(const uint8_t* p) {
-    return *reinterpret_cast<const uint32_t*>(p);
+    uint32_t v;
+    __builtin_memcpy(&v, p, sizeof(v));
+    return v;
 }
 
 __device__ __forceinline__ int dot4_s8(int w, int a, int acc) {
@@ -116,8 +126,8 @@ __global__ void __launch_bounds__(256) rdna_q6k_kernel(const uint8_t* __restrict
         const float d = __half2float(*reinterpret_cast<const __half*>(b + 208));
         const uint32_t lo0 = (l0 >> ns) & 0x0f0f0f0fu, lo1 = (l1 >> ns) & 0x0f0f0f0fu;
         const uint32_t hi0 = ((h0 >> hs) & 0x03030303u) << 4, hi1 = ((h1 >> hs) & 0x03030303u) << 4;
-        const int w0 = (int) ((((lo0 | hi0) | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
-        const int w1 = (int) ((((lo1 | hi1) | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+        const int w0 = (int) (((lo0 | hi0) + 0x60606060u) ^ 0x80808080u);
+        const int w1 = (int) (((lo1 | hi1) + 0x60606060u) ^ 0x80808080u);
         const float ds = d * (float) sc;
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
@@ -145,15 +155,9 @@ __device__ __forceinline__ uint32_t iq4_lut4(uint32_t idx) {
 
 __device__ __forceinline__ int neg_by_signbits4(uint32_t g, uint32_t mask4) {
     // mask4 bits 0..3 negate bytes 0..3 of g (each byte in g is small positive magnitude 1..15)
-    const uint32_t m0 = (mask4 & 1u) ? 0x000000FFu : 0u;
-    const uint32_t m1 = (mask4 & 2u) ? 0x0000FF00u : 0u;
-    const uint32_t m2 = (mask4 & 4u) ? 0x00FF0000u : 0u;
-    const uint32_t m3 = (mask4 & 8u) ? 0xFF000000u : 0u;
-    const uint32_t sg = m0 | m1 | m2 | m3;
-    // two's complement per byte without cross-byte borrow (no byte is 0x80)
-    const uint32_t a = g ^ sg;
-    const uint32_t b = (sg & 0x01010101u);
-    return (int) (a + b);
+    const uint32_t b = __umul24(mask4 & 0xFu, 0x204081u) & 0x01010101u;
+    const uint32_t sg = (b << 8) - b;
+    return (int) ((g ^ sg) + b);
 }
 
 template <int FMT> struct KFmt;
@@ -354,13 +358,13 @@ __global__ void __launch_bounds__(128) rdna_q80_wmma_t8_kernel(const Q80* __rest
 #endif
 }
 
-bool dev_is_wave32() {
+bool dev_is_wave32_or_64() {
     static int w[64] = {};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
     if (w[dev] == 0) {
         cudaDeviceProp p{};
-        w[dev] = (cudaGetDeviceProperties(&p, dev) == cudaSuccess && p.warpSize == 32) ? 2 : 1;
+        w[dev] = (cudaGetDeviceProperties(&p, dev) == cudaSuccess && (p.warpSize == 32 || p.warpSize == 64)) ? 2 : 1;
     }
     return w[dev] == 2;
 }
@@ -391,7 +395,7 @@ bool arch_is_gfx11_wmma() {
 }  // namespace
 
 bool rdna_q6k_enabled() {
-    if (!dev_is_wave32()) return false;
+    if (!dev_is_wave32_or_64()) return false;
     static const int env = [] {
         if (const char* v = std::getenv("STRATA_RDNA_Q6K")) return v[0] == '1' ? 1 : 0;
         if (const char* f = std::getenv("STRATA_HIP_FAST_DEC")) return f[0] == '1' ? 2 : 0;

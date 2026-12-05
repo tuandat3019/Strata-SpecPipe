@@ -4501,6 +4501,33 @@ int main(int argc, char** argv) {
         set_default_env("STRATA_MTP_HIP_PRIO", "1");
         set_default_env("STRATA_HEAD_MIX_MULTI", "1");
         set_default_env("STRATA_FUSE_HITS", "1");
+        set_default_env("STRATA_EXP_MODE", "8");
+        set_default_env("STRATA_GU_NT512", "1");
+        set_default_env("STRATA_EXPERT_V2", "1");
+        set_default_env("STRATA_EXPERT_V2K", "1");
+        set_default_env("STRATA_EXPDEC", "1");
+        set_default_env("STRATA_QFUSE", "1");
+        set_default_env("STRATA_QFUSE_HC", "1");
+        set_default_env("STRATA_LFUSE", "1");
+        set_default_env("STRATA_FUSE_HEAD_GR", "1");
+        set_default_env("STRATA_TSUM", "1");
+        set_default_env("STRATA_SMALL_UNR", "3");
+        set_default_env("STRATA_MMVF_ROWS", "1");
+        set_default_env("STRATA_B6_MMVQ_ROWS", "1");
+        set_default_env("STRATA_ATTN_MERGE_V2", "1");
+        set_default_env("STRATA_QSA_ROWS", "1");
+        set_default_env("STRATA_SCORES_HALVE", "1");
+        set_default_env("STRATA_GDN_SPLIT", "1");
+        set_default_env("STRATA_GR_NORM_FAST", "1");
+        set_default_env("STRATA_PLE_BATCH", "1");
+#if defined(STRATA_USE_HIP)
+        set_default_env("STRATA_RDNA_Q6K", "1");
+        set_default_env("STRATA_RDNA_KQ_ALL", "1");
+        set_default_env("STRATA_GR_RDNA", "1");
+#endif
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+        set_default_env("STRATA_VERIFY_ASYNC_LAUNCH", "1");
+#endif
     }
     {   // --ram-keep-gib W (or STRATA_RAM_KEEP_GIB, for a program that cannot pass the flag; the flag wins): the RAM to leave free.  It also
         // raises the headroom of the explicit RAM modes (--resident-budget-gib, --resident-experts) to at least W, unless

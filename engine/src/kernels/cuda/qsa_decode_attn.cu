@@ -5,9 +5,7 @@
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_q4.hpp"
-#if defined(STRATA_HIP_GFX906)
 #include "strata/kernels/gfx_arch.hpp"
-#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -527,6 +525,13 @@ template <bool DPP, int M> __device__ __forceinline__ float shfl_x(float v) {
         if constexpr (M == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210, 0xfedcba98, false, false));
         else return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | M, 0xF, 0xF, false));   // row_xmask:M
     }
+#elif defined(__HIPCC__) && defined(__gfx906__)
+    if constexpr (DPP) {
+        const int x = __float_as_int(v);
+        if constexpr (M == 1) return __int_as_float(__builtin_amdgcn_update_dpp(0, x, 0xB1, 0xF, 0xF, false));
+        else if constexpr (M == 2) return __int_as_float(__builtin_amdgcn_update_dpp(0, x, 0x4E, 0xF, 0xF, false));
+        else if constexpr (M == 8) return __int_as_float(__builtin_amdgcn_update_dpp(0, x, 0x128, 0xF, 0xF, false));
+    }
 #endif
     return __shfl_xor_sync(0xffffffffu, v, M);
 }
@@ -564,6 +569,24 @@ template <bool DPP> __device__ __forceinline__ float reduce12(const float (&part
     }
     const bool hi2 = (lane & 2) != 0;
     const float r1 = (hi2 ? r2[1] : r2[0]) + shfl_x<DPP, 2>(hi2 ? r2[0] : r2[1]);
+    return r1 + shfl_x<DPP, 1>(r1);
+}
+template <bool DPP> __device__ __forceinline__ float reduce8(const float (&part)[8], int lane) {
+    float r4[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const bool hi = (lane & 16) != 0;
+        r4[i] = (hi ? part[i + 4] : part[i]) + shfl_x<DPP, 16>(hi ? part[i] : part[i + 4]);
+    }
+    float r2[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const bool hi = (lane & 8) != 0;
+        r2[i] = (hi ? r4[i + 2] : r4[i]) + shfl_x<DPP, 8>(hi ? r4[i] : r4[i + 2]);
+    }
+    const bool hi4 = (lane & 4) != 0;
+    float r1 = (hi4 ? r2[1] : r2[0]) + shfl_x<DPP, 4>(hi4 ? r2[0] : r2[1]);
+    r1 += shfl_x<DPP, 2>(r1);
     return r1 + shfl_x<DPP, 1>(r1);
 }
 __device__ __forceinline__ int head_of_lane(int lane) {
@@ -641,7 +664,8 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
     // that bounds this phase (24 x 16 B per lane per cell, against the FMAs) by NC; every dot product is the same
     // expression as for a single cell, so the scores are unchanged.
     constexpr int NC = NC_;   // CUDA 2 (4 measured slower on a V100: the registers cost occupancy); HIP gfx103x 8
-    const int hd = head_of_lane(lane);
+    constexpr int kRedN = (G <= 8) ? 8 : 16;
+    const int hd = (G <= 8) ? (lane >> 2) : head_of_lane(lane);
     for (int i = 0; i < CHUNK / WARPS; i += NC) {
         int cc[NC];
         bool all_ok = true;
@@ -654,7 +678,7 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
             float kk[NC][8];
 #pragma unroll
             for (int j = 0; j < NC; ++j) load8<KV_MODE>(p, false, srow[cc[j]], lane * 8, kk[j]);
-            float pp[NC][16];
+            float pp[NC][kRedN];
 #pragma unroll
             for (int h = 0; h < G; ++h) {
                 const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8]);
@@ -667,9 +691,14 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
 #pragma unroll
             for (int j = 0; j < NC; ++j) {
 #pragma unroll
-                for (int h = G; h < 16; ++h) pp[j][h] = 0.0f;
-                const float sj = reduce12<DPP_>(pp[j], lane);
-                if ((lane & 1) == 0 && hd < G) sp[hd][cc[j]] = sj * scale;
+                for (int h = G; h < kRedN; ++h) pp[j][h] = 0.0f;
+                if constexpr (G <= 8) {
+                    const float sj = reduce8<DPP_>(pp[j], lane);
+                    if ((lane & 3) == 0 && hd < G) sp[hd][cc[j]] = sj * scale;
+                } else {
+                    const float sj = reduce12<DPP_>(pp[j], lane);
+                    if ((lane & 1) == 0 && hd < G) sp[hd][cc[j]] = sj * scale;
+                }
             }
         } else {
             for (int k = 0; k < NC; ++k) {   // a masked or out-of-range cell in the group: one cell at a time
@@ -680,7 +709,7 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
                 }
                 float k8[8];
                 load8<KV_MODE>(p, false, srow[c], lane * 8, k8);
-                float part[16];
+                float part[kRedN];
 #pragma unroll
                 for (int h = 0; h < G; ++h) {
                     const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8]);
@@ -689,9 +718,14 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
                               k8[4] * qb.x + k8[5] * qb.y + k8[6] * qb.z + k8[7] * qb.w;
                 }
 #pragma unroll
-                for (int h = G; h < 16; ++h) part[h] = 0.0f;
-                const float s = reduce12<DPP_>(part, lane);
-                if ((lane & 1) == 0 && hd < G) sp[hd][c] = s * scale;
+                for (int h = G; h < kRedN; ++h) part[h] = 0.0f;
+                if constexpr (G <= 8) {
+                    const float s = reduce8<DPP_>(part, lane);
+                    if ((lane & 3) == 0 && hd < G) sp[hd][c] = s * scale;
+                } else {
+                    const float s = reduce12<DPP_>(part, lane);
+                    if ((lane & 1) == 0 && hd < G) sp[hd][c] = s * scale;
+                }
             }
         }
     }
@@ -956,11 +990,17 @@ bool pre75_attn() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
 #if defined(__HIPCC__)
-    if (cc[dev] == 0) {   // 2: gfx103x wave32, 1: another card (never gfx906 wave64)
+    if (cc[dev] == 0) {   // 2: gfx103x wave32 or gfx906 wave64, 1: another wave32/64 card, -1: unsupported warp size
         hipDeviceProp_t prop{};
         if (hipGetDeviceProperties(&prop, dev) != hipSuccess) { (void) hipGetLastError(); return false; }
-        cc[dev] = (prop.warpSize == 32 && std::strncmp(prop.gcnArchName, "gfx103", 6) == 0) ? 2 : 1;
-        if (prop.warpSize != 32) cc[dev] = -1;
+        if (prop.warpSize != 32 && prop.warpSize != 64) {
+            cc[dev] = -1;
+        } else if ((prop.warpSize == 32 && std::strncmp(prop.gcnArchName, "gfx103", 6) == 0) ||
+                   (prop.warpSize == 64 && strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx906"))) {
+            cc[dev] = 2;
+        } else {
+            cc[dev] = 1;
+        }
     }
     if (cc[dev] < 0) return false;
     return env == 1 || cc[dev] == 2;
