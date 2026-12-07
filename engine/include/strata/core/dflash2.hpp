@@ -178,9 +178,12 @@ public:
     bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err);
     /// Non-blocking poll for an in-flight draft_launch(): 0 = still running, 1 = complete (ready for draft_finish), -1 = error (`err`).
     int draft_poll(std::string& err);
-    bool draft_finish(int32_t* drafts, float* probs, std::string& err);
+    bool draft_finish(int32_t* drafts, float* probs, std::string& err,
+                      int32_t* alt_drafts = nullptr, float* alt_probs = nullptr);
     bool select_rewalk(int row0, int n_steps, int32_t anchor,
                        int32_t* out_tok, float* out_prob, std::string& err);
+    bool cpu_rewalk_enabled() const noexcept { return cpu_rewalk_; }
+    bool audit_topk_at(int row, int32_t anchor, int k_out, int32_t* out_toks, float* out_probs) const;
     bool hsel_dbuf_enabled() const noexcept { return hsel_dbuf_; }
     int active_hsel_slot() const noexcept { return active_hsel_slot_; }
     void set_hsel_write_slot(int slot) noexcept;
@@ -216,7 +219,9 @@ private:
     /// planar Q8 matrices (1..3 of them, same input width) times the planar activations in xqp_ / xdp_ (ncols columns)
     void gemm(std::initializer_list<const char*> names, std::initializer_list<float*> outs, int ncols, cudaStream_t cs, const uint8_t* xq, const float* xd, bool xd_pair = false);
     bool record_context(const float* taps, int n, cudaStream_t cs, std::string& err, bool rope = true);
-    bool record_block(cudaStream_t cs, std::string& err, bool rope = true, int hsel_slot = -1);
+    bool record_block(cudaStream_t cs, std::string& err, bool rope = true, int hsel_slot = -1, bool allow_sentinel_fuse = false, bool* sent_folded = nullptr);
+    bool run_v411_selftests(std::string& err);
+    bool cpu_rewalk_run(int rslot, int row0, int n_steps, int32_t anchor, int32_t* out_tok, float* out_prob, std::string& err) const;
     bool capture(int n, const float* taps, std::string& err);
     bool capture_slot(int slot, int n, const float* taps, std::string& err);
     bool capture_ctx(int n, const float* taps, std::string& err);
@@ -268,14 +273,19 @@ private:
     bool head_q4_ = head_q4_env();
     bool head_off_ = head_off_env();
     bool head_repack_active() const { return ((head_q_ != nullptr && head_dm_ != nullptr) || head_qdm_ != nullptr) && N_ == 2048 && ndraft_ >= 1 && ndraft_ <= kDrafts; }
-    static bool hsel_dbuf_env() { const char* e = std::getenv("STRATA_DF2_HSEL_DBUF"); return e != nullptr && e[0] != '\0' && std::atoi(e) != 0; }
+    static bool early_l36_env() { const char* e = std::getenv("STRATA_DF2_EARLY_L36"); return e != nullptr && e[0] != '\0' && std::atoi(e) != 0; }
+    static bool hsel_dbuf_env() { const char* e = std::getenv("STRATA_DF2_HSEL_DBUF"); return early_l36_env() && e != nullptr && e[0] != '\0' && std::atoi(e) != 0; }
+    static bool cpu_rewalk_env() { const char* e = std::getenv("STRATA_DF2_CPU_REWALK"); return e != nullptr && e[0] != '\0' && std::atoi(e) != 0; }
+    static bool alt_export_env() { const char* e = std::getenv("STRATA_OSP_ALT_ROOTS"); return e != nullptr && e[0] != '\0' && std::atoi(e) > 0; }
 
     // device buffers
     int32_t* d_meta_ = nullptr;     ///< [0..7] context positions, [8..15] block positions, [16] anchor token, [17] anchor position, [24..31] block tokens
     int32_t* h_meta_ = nullptr;     ///< host staging of d_meta_ (mapped; m_meta_ is its device alias)
     int32_t* m_meta_ = nullptr;
-    int32_t* h_out_ = nullptr;      ///< pinned: 7 draft tokens then 7 probabilities
+    int32_t* h_out_ = nullptr;      ///< pinned: 7 draft tokens, 7 probs, +32: 7x3 alt tokens, +64: 7x3 alt probs
     float* hp_out_ = nullptr;
+    int32_t* h_alt_tok_ = nullptr;
+    float* h_alt_prob_ = nullptr;
     int32_t* h_sent_ = nullptr;     ///< mapped host sentinel (64 B): set to 1 by df2_write_sentinel after graph writes complete
     int32_t* m_sent_ = nullptr;     ///< device alias of h_sent_
     float *kring_[kMaxLayers] = {}, *vring_[kMaxLayers] = {};
@@ -309,11 +319,23 @@ private:
     bool q4_repack_v3_kv_ = false;
     float *h_ = nullptr, *xn_ = nullptr, *xc_ = nullptr, *dyn_ = nullptr, *q_ = nullptr, *qn_ = nullptr, *k_ = nullptr, *v_ = nullptr, *kblk_ = nullptr;
     float *ao_ = nullptr, *o_ = nullptr, *gate_ = nullptr, *up_ = nullptr, *mlp_ = nullptr, *part_ = nullptr, *fn_ = nullptr;
-    float *logits_ = nullptr, *topval_ = nullptr, *hsel_ = nullptr, *out_prob_ = nullptr;
-    int32_t *toptok_ = nullptr, *out_tok_ = nullptr;
+    float *logits_ = nullptr, *topval_ = nullptr, *hsel_ = nullptr, *out_prob_ = nullptr, *out_alt_prob_ = nullptr;
+    int32_t *toptok_ = nullptr, *out_tok_ = nullptr, *out_alt_tok_ = nullptr;
     float *topval_buf_[2] = {}, *hsel_buf_[2] = {};
     int32_t* toptok_buf_[2] = {};
     bool hsel_dbuf_ = hsel_dbuf_env();
+    bool cpu_rewalk_ = cpu_rewalk_env();
+    bool alt_export_on_ = alt_export_env();
+    bool pred_cb_q4_ = false;
+    std::shared_ptr<std::vector<uint8_t>> pred_cb_host_;
+    std::shared_ptr<std::vector<uint8_t>> succ_cb_host_;
+    uint8_t* h_rw_buf_[2] = {};
+    float* h_rw_hsel_[2] = {};
+    float* m_rw_hsel_[2] = {};
+    float* h_rw_topval_[2] = {};
+    float* m_rw_topval_[2] = {};
+    int32_t* h_rw_toptok_[2] = {};
+    int32_t* m_rw_toptok_[2] = {};
     int active_hsel_slot_ = 0;
     int write_hsel_slot_ = 0;
     cudaStream_t cs_rw_ = nullptr;

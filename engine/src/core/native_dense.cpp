@@ -641,6 +641,12 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         weights_.reserve(pending.size());
         uint64_t packed_bytes = 0, inplace_bytes = 0;
         size_t packed_count = 0, inplace_count = 0;
+        int rdna_cur_dev = 0;
+        const bool rdna_dense_w32 = strata::kernels::rdna_dense_repack_w32_enabled();
+        if (rdna_dense_w32) {
+            if (cudaGetDevice(&rdna_cur_dev) != cudaSuccess) { (void) cudaGetLastError(); rdna_cur_dev = 0; }
+            (void) strata::kernels::rdna_dense_repack_w32_selftest(rdna_cur_dev, nullptr);
+        }
         for (auto& item : pending) {
             item.ref->native_data = item.data.get();
             item.ref->native_type = item.type;
@@ -667,6 +673,10 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 }
             } else if (item.type == 12) {
                 strata::kernels::register_q4k_repack_w64(item.data.get(), (int) item.ref->ne0, (int) item.ref->ne1);
+            }
+            if (rdna_dense_w32 && (item.type == 12 || item.type == 14)) {
+                strata::kernels::rdna_dense_repack_w32_register(
+                    rdna_cur_dev, item.data.get(), item.type, (int) item.ref->ne1, (int) item.ref->ne0, nullptr);
             }
             weights_.push_back(item.data.release());
         }

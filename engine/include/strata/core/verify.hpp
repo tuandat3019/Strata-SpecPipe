@@ -426,11 +426,13 @@ public:
     int device() const { return device_; }
     /// Capture every window size and the commit graph now (a capture syncs the stream: never with a window in flight).
     bool capture_all(std::string& err);
-    bool pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string& err);
+    bool pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string& err, bool spec_window = false,
+                   int t_main = 0);
     /// Stage a window ahead of its launch (positions, and the PLE rows from `ple_prev` = the two tokens before the
     /// window as they WILL be, their pages prefetched).  A later `pl_launch` of the same window (T, pos0, tokens, and
     /// `ss.ple_prev` equal to `ple_prev` by then) skips the staging; anything else stages again.
-    bool prestage(int T, const int32_t* tokens, int64_t pos0, const int32_t ple_prev[2], std::string& err);
+    bool prestage(int T, const int32_t* tokens, int64_t pos0, const int32_t ple_prev[2], std::string& err,
+                  int t_main = 0);
     /// 1: every layer served; 0: the GPU has not reached the next layer yet; -1: an error (`err`).
     int service(PoolMultiFn pool, void* user, std::string& err);
     bool in_flight() const { return fl_active_; }
@@ -440,9 +442,21 @@ public:
     bool pl_finish(int32_t* out, std::string& err);
     /// Stage-1 in `--pipeline-windows` never rolls back a `T == 1` window, so it can self-commit inside the graph.
     void set_pl_self_commit(bool on) { pl_self_commit_ = on; }
+    /// Double-buffered GDN bank flip (`STRATA_GDN_BANK_FLIP=1`) on pipelined front stages.
+    bool set_gdn_bank_b1(float* state_b1);
+    void set_gdn_launch_bank(int in_bank) { gdn_launch_bank_ = in_bank; }
+    void set_gdn_commit_banks(int in_bank, int out_bank) { gdn_commit_in_bank_ = in_bank; gdn_commit_out_bank_ = out_bank; }
+    void reset_gdn_banks();
+    /// Enable Wave 4.12 multi-root speculation metadata buffers (must be called after init() and before capture_all()).
+    bool set_alt_roots_enabled(bool on);
+    bool has_retained_qsa_kv() const { return kcur_L_ != nullptr && vcur_L_ != nullptr; }
+    /// Select a slice `[row_off, row_off + T)` out of a `src_T`-row planar handoff buffer on Stage 1 (`src_T <= 0` = contiguous).
+    void set_handoff_slice(int src_T, int row_off) { pl_handoff_src_T_ = src_T; pl_handoff_row_off_ = row_off; }
     /// The commit without a host sync; `ss.ple_prev` advances now (host side).  A second call for the same window
     /// (after its state was restored) replays it with another count.
-    bool pl_commit_async(int n_keep, std::string& err, bool flush = true);
+    bool pl_commit_async(int n_keep, std::string& err, bool flush = true, int row0 = 0);
+    /// Commit single QSA KV row `src_row` (saved in `kcur_L_/vcur_L_`) at physical cell `step_[0].kStepPos` on `cs_`.
+    bool pl_commit_kv_row(int src_row, std::string& err);
     /// Re-append QSA KV cache rows [from_row, keep_rows) from the retained per-layer kcur_L_/vcur_L_ of the last
     /// window on this stage (used on prefix-branch rollback when a later branch overwrote tail cells).
     bool pl_restore_kv(int from_row, int keep_rows, std::string& err);
@@ -466,8 +480,9 @@ public:
     /// Pinned host mirror of `final_R_all()` populated asynchronously after pipelined launches when enabled.
     const float* final_R_host() const { return pl_R_pin_; }
     void set_copy_final_R_host(bool on) { pl_R_copy_ = on; }
-    /// Enable 2-chunk capture on front stage (STRATA_OSP_EARLY_ABORT=1): skip Chunk 1 if doomed early.
-    void set_pl_early_abort(bool on) { pl_early_abort_ = on; }
+    /// Enable 2-chunk capture on front stage (STRATA_OSP_EARLY_ABORT=1/2): skip Chunk 1 if doomed early.
+    void set_pl_early_abort(bool on) { pl_early_abort_mode_ = on ? 1 : 0; }
+    void set_pl_early_abort_mode(int mode) { pl_early_abort_mode_ = mode; }
     void pl_abort() { if (fl_active_ && fl_chunk_ == 0) fl_aborted_ = true; }
     bool pl_commit_is_noop(int n_keep) const;
     /// DFlash2 (before init): keep the tensor of these target layers for every row of each window in a device buffer,
@@ -493,7 +508,8 @@ public:
     /// on landing_device) then waits on an event of each, so the host does not block.  Bytes are copied as they are (no conversion).
     /// The same into pinned HOST memory ([rows][tap_total()][n_embd] floats at `dst`): the rows are final when this returns (the stages' tap streams are synchronised).
     bool gather_taps_host(float* dst, int row0, int rows, std::string& err);
-    bool gather_taps(float* landing, int landing_device, int row0, int rows, int dst_row0, cudaStream_t wait_stream, std::string& err);
+    bool gather_taps(float* landing, int landing_device, int row0, int rows, int dst_row0, cudaStream_t wait_stream, std::string& err,
+                     int stage0_row0 = -1);
     bool tap_uses_bounce(int landing_device) const;
     /// Launch an asynchronous D2H copy of this stage's `[0, n_rows)` taps into `tap_bounce_h_` on `tap_cs_`
     /// after `done_event()`, without synchronizing the host (opt-in via `STRATA_DF2_TAP_ASYNC=1`).
@@ -502,6 +518,7 @@ public:
     /// layer finishes inside the pipelined Stage 1 graph, signaling `tap_ready_h_`.
     bool tap_early_d2h_enabled() const;
     bool tap_early_d2h_ready() const;
+    bool tap_wt_enabled() const { return tap_wt_on_; }
     uint32_t* tap_bounce_ready_reset();
     /// Zero-copy tap bypass (`STRATA_DF2_TAP_DEV`, default 1): when a single stage holds ALL requested taps
     /// (e.g. Qwen4 cut <= 20 where all taps live on CUDA1) and resides on `target_device`, returns its
@@ -655,14 +672,15 @@ private:
     bool always_publish_ = false;
     bool adapt_gate_wait(int32_t layer, std::string& err);
     AdaptGate* adapt_gate_ = nullptr;     ///< 0.1.43: STRATA_ADAPT_OVERLAP's gate (null: off)
-    void pl_stage(int T, const int32_t* tokens, int64_t pos0, const int32_t ple_prev[2], bool reset_handoff = true);
+    void pl_stage(int T, const int32_t* tokens, int64_t pos0, const int32_t ple_prev[2], bool reset_handoff = true,
+                  int t_main = 0);
     cudaEvent_t ev_done_ = nullptr, ev_commit_ = nullptr;
     cudaEvent_t ev_r_fork_ = nullptr, ev_r_join_ = nullptr;
     unsigned long long* prof_pin_ = nullptr;   ///< pinned host copy of the stamps (pipelined windows)
     float* pl_R_pin_ = nullptr;                ///< pinned host mirror of final_R_all() for non-P2P cross-GPU MTP
     bool pl_R_copy_ = false;
     bool pl_R_in_graph_[2][strata::kernels::kVerifyLongT + 1] = {};
-    bool pl_early_abort_ = false;
+    int pl_early_abort_mode_ = 0;
     bool fl_active_ = false, fl_prof_ = false, fl_ple_ = false, commit_live_ = false, commit_covered_ = false,
          pl_prestaged_ = false, pl_self_commit_ = false;
     bool fl_aborted_ = false, sentinel_armed_ = false;
@@ -792,7 +810,7 @@ private:
     float* m_cd_omega_ = nullptr;
 #endif
     bool ple_stage() const { return lb_ <= 1 && 1 < le_; }   ///< holds layer 1, where the PLE block runs
-    void stage_inputs(int T, const int32_t* tokens, int64_t pos0, bool reset_handoff = true);
+    void stage_inputs(int T, const int32_t* tokens, int64_t pos0, bool reset_handoff = true, int t_main = 0);
     bool staged_ = false;
     bool copy_used_ = false;
     bool capture_commit(std::string& err);
@@ -883,6 +901,10 @@ private:
     cudaEvent_t tap_ev_ = nullptr;
     float* tap_bounce_h_ = nullptr;               ///< gather_taps: portable pinned bounce buffer when peer access is off
     size_t tap_bounce_bytes_ = 0;
+    float* m_tap_bounce_d_ = nullptr;             ///< mapped device alias of tap_bounce_h_ for STRATA_DF2_TAP_WT=1
+    bool tap_wt_on_ = false;
+    bool hc_v6_prepared_ = false;
+    void prepare_hc_v6(cudaStream_t cs);
     cudaEvent_t tap_bounce_ev_ = nullptr;         ///< completion of the last H2D bounce copy on landing_device
     int tap_bounce_ev_dev_ = -1;
     int tap_peer_dev_ = -1;                       ///< cached peer-access target device (-1 = unprobed)
@@ -974,6 +996,10 @@ private:
     float *qkv_L_ = nullptr, *h_L_ = nullptr, *gate_L_ = nullptr, *beta_L_ = nullptr;   // per GDN layer
     float *z_ = nullptr, *y_ = nullptr, *y_dummy_ = nullptr;
     int* gdn_done_ = nullptr;                                 // pre-zeroed completion counter [32] for gdn_step_norm_multi
+    float* gdn_state_b1_ = nullptr;                           // bank 1 (PlSnap::buf[0]) for STRATA_GDN_BANK_FLIP=1
+    int32_t *h_gdn_bank_ = nullptr, *m_gdn_bank_ = nullptr, *d_gdn_bank_ = nullptr;
+    int32_t *h_gdn_cbank_ = nullptr, *m_gdn_cbank_ = nullptr, *d_gdn_cbank_ = nullptr;
+    int gdn_launch_bank_ = 0, gdn_commit_in_bank_ = 0, gdn_commit_out_bank_ = 0;
     uint32_t* router_done_ = nullptr;                         // pre-zeroed completion counters [n_layers] for bf16_router_fused_plan_256x8
     float *qfull_ = nullptr, *qcur_ = nullptr, *kcur_ = nullptr, *vcur_ = nullptr, *idx_raw_L_ = nullptr;
     float *kcur_L_ = nullptr, *vcur_L_ = nullptr;   ///< per-QSA-layer K/V retention on pipelined front stages
@@ -1003,6 +1029,14 @@ private:
     int32_t* one_ = nullptr;           ///< device {1}: the n_keep of a one-token window, which commits itself
     float *sh_gate_ = nullptr, *sh_up_ = nullptr, *sh_g_ = nullptr;
     float* hist_snap_ = nullptr;                              // T * NG_HIST * NG_HC_DIM
+    bool alt_roots_enabled_ = false;
+    int last_t_main_ = 0;
+    int pl_handoff_src_T_ = 0;
+    int pl_handoff_row_off_ = 0;
+    int32_t *h_t_main_ = nullptr, *m_t_main_ = nullptr, *d_t_main_ = nullptr;
+    int32_t *h_hoff_sel_ = nullptr, *m_hoff_sel_ = nullptr, *d_hoff_sel_ = nullptr;
+    int32_t *h_commit_row0_ = nullptr, *m_commit_row0_ = nullptr, *d_commit_row0_ = nullptr;
+    float* idx_alt_pooled_ = nullptr;
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
 };
 

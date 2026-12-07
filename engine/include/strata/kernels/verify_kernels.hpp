@@ -35,14 +35,27 @@ inline constexpr int kVerifyLongT = kVerifyMaxT > kVerifyNarrowT ? kVerifyMaxT :
 /// `fused_gdn_conv_l2` per token.
 void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels,
                        int qk_heads, float eps, int n_tok, void* stream, int t_begin = 0, bool commit = false);
+/// Double-buffered bank overload of gdn_conv_l2_multi (`bank_sel_d[0]` selects `history` vs `conv_b1`).
+void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels,
+                       int qk_heads, float eps, int n_tok, void* stream, int t_begin, bool commit,
+                       void* conv_b1, const int32_t* bank_sel_d = nullptr, const int32_t* t_main_d = nullptr);
 /// history <- the last 3 entries of [history | qkv_0 .. qkv_{n-1}], n = *n_keep (0 leaves it as it was).
 void gdn_conv_commit(float* history, const float* qkv, int channels, const int32_t* n_keep, void* stream);
+/// Double-buffered bank overload of gdn_conv_commit (`bank_sel_d[0]` src, `bank_sel_d[1]` dst).
+void gdn_conv_commit(float* history, const float* qkv, int channels, const int32_t* n_keep, void* stream,
+                     void* conv_b1, const int32_t* bank_sel_d = nullptr);
 /// alpha/beta for T columns of x (T, n_embd): gate (T, h_v), beta (T, h_v).  Bitwise `fused_gdn_ab` per column.
 /// gdn_conv_l2_multi and gdn_ab_multi in one launch (143-amdk)
 void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels, int qk_heads,
                        float eps, int n_tok, int t_begin, bool commit, const float* x, const uint16_t* w_alpha,
                        const uint16_t* w_beta, const float* dt, const float* ssm_a, float* gate, float* beta, int n_embd,
                        int h_v, void* stream);
+/// Double-buffered bank overload of gdn_conv_ab_multi (`bank_sel_d[0]` selects `history` vs `conv_b1`).
+void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels, int qk_heads,
+                       float eps, int n_tok, int t_begin, bool commit, const float* x, const uint16_t* w_alpha,
+                       const uint16_t* w_beta, const float* dt, const float* ssm_a, float* gate, float* beta, int n_embd,
+                       int h_v, void* stream, void* conv_b1, const int32_t* bank_sel_d = nullptr,
+                       const int32_t* t_main_d = nullptr);
 void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
                   float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream);
 /// The recurrence + output norm for T tokens (h = (T, conv_channels) as q|k|v, gate/beta (T, h_v), z/y
@@ -66,6 +79,11 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
                          const int32_t* n_keep, void* stream, int t_out_begin = 0, void* xq_out = nullptr,
                          int* gdn_done = nullptr);
+/// Double-buffered bank overload of gdn_step_norm_multi (`bank_sel_d[0]` selects `state` vs `state_b1`).
+void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
+                         const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
+                         const int32_t* n_keep, void* stream, int t_out_begin, void* xq_out, int* gdn_done,
+                         void* state_b1, const int32_t* bank_sel_d = nullptr, const int32_t* t_main_d = nullptr);
 /// The commit of `n_layers` GDN layers in two launches (engine-latency): layer i's conv history is
 /// `state + i * state_stride + conv_off` and its qkv rows `qkv + i * qkv_stride`, as gdn_conv_commit; its recurrence
 /// state `state + i * state_stride` over the first *n_keep rows of `h + i * h_stride` / `gate|beta + i * gb_stride`, as
@@ -75,6 +93,12 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
 bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
                        const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
                        int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream);
+/// Double-buffered bank overload of gdn_commit_layers (`bank_sel_d[0]` src bank, `bank_sel_d[1]` dst bank, optional `row0` offset).
+bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
+                       const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
+                       int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep,
+                       void* stream, void* state_b1, const int32_t* bank_sel_d = nullptr, int row0 = 0,
+                       const int32_t* row0_d = nullptr);
 /// (xq_out, S26 STRATA_QFUSE: also write the q8_1 image of output rows [t_out_begin, n_tok) there - the bytes
 /// native_quantize_q8_1(y + t_out_begin * value_dim, xq_out, value_dim, n_tok - t_out_begin) would write.)
 /// Spin until *flag >= value (a mapped host flag).  The value is fixed at capture, so several rings can be
@@ -82,6 +106,10 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
 void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream);
 /// Signal a mapped/device readiness word after flushing prior stores to system scope.
 void tap_ready_signal(uint32_t* flag_dev, void* stream);
+/// Non-temporal float4 write-through copy of tap rows from device memory to mapped host memory.
+void df2_tap_publish_wt(float* dst_mapped_d, const float* src_dev, int rows, int hidden_dim, void* stream);
+/// Pre-capture 0-ULP parity self-test on the active device for opt-in V3/64BLK/CONVAB_1D/Router/banked kernels.
+bool verify_kernels_selftest(bool quiet = false);
 /// BW-5 (STRATA_L2_PF=1): device ranges to pull into the L2 cache.  `l2_prefetch_ranges` issues a prefetch hint for every
 /// byte of them (`cp.async.bulk.prefetch.L2` on sm_90+, `prefetch.global.L2` below); it reads and writes nothing, so every
 /// value the window computes is unchanged.  A no-op on HIP.
@@ -123,7 +151,8 @@ void handoff_publish_gen(float* dst, const float* a, int64_t na, const float* b,
                          const uint32_t* drop = nullptr);
 /// Single-launch float4 unpack of the layer-split handoff buffer [R (nr) | bo (nb) | inj2 (ni)].
 void handoff_unpack(float* R, float* bo, float* inj2, const float* hin, int64_t nr, int64_t nb, int64_t ni,
-                    void* stream);
+                    void* stream, int64_t r_row = 0, int64_t b_row = 0, int64_t i_row = 0,
+                    const int32_t* hoff_sel_d = nullptr);
 /// 16-byte vectorized float copy helper (falls back to scalar when unaligned or not a multiple of 4).
 void copy_f32_f4(float* dst, const float* src, int64_t n, void* stream);
 /// Graph-capturable indirect float copy: reads *src_ptr_cell (device-visible mapped pointer, or fallback when null)

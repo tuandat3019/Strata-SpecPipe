@@ -47,7 +47,8 @@ void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_p
                                      int pos_stride, int n_steps, int32_t pos_base,
                                      const float* gamma, float epsilon,
                                      const QsaIndexerBuffers& buffers, const QsaShapes& shapes,
-                                     int64_t max_cells, const RopeScaling& scaling, void* stream);
+                                     int64_t max_cells, const RopeScaling& scaling, void* stream,
+                                     const int32_t* t_main_d = nullptr, float* alt_pooled = nullptr);
 
 // engine-latency: the commit's append of the same window rows into several QSA layers in one launch.  Layer i reads
 // raw0 + i * raw_stride and its own gamma/buffers; with tail_src[i] set its tail is first restored from there (the

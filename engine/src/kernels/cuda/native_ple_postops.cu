@@ -158,15 +158,19 @@ __global__ void broadcast_batch_kernel(const float* value, const float* gate, fl
 }
 // the dilated conv (taps 9, 6, 3 tokens back and this one) and the residual; a tap before the chunk reads the history
 __global__ void conv_residual_batch_kernel(const float* history, const float* normalized, const uint16_t* weights,
-                                           float* hidden, const float* gated, int T) {
+                                           float* hidden, const float* gated, int T,
+                                           const int32_t* __restrict__ t_main_d = nullptr) {
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= size_t(T) * D) return;
     const int t = int(i / D), c = int(i % D);
+    const int tm = (t_main_d != nullptr) ? (*t_main_d < T ? (*t_main_d > 0 ? *t_main_d : 0) : T) : T;
+    const int t_eff = (t >= tm) ? 0 : t;
     float sum = 0;
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
-        const int p = t - 9 + 3 * k;             // the token this tap reads (k == 3: this one)
-        const float x = p >= 0 ? normalized[size_t(p) * D + c] : history[size_t(c) * HISTORY + (9 + p)];
+        const int p = t_eff - 9 + 3 * k;             // the token this tap reads (k == 3: this one)
+        const float x = (k == 3) ? normalized[size_t(t) * D + c]
+                                 : (p >= 0 ? normalized[size_t(p) * D + c] : history[size_t(c) * HISTORY + (9 + p)]);
         const float wk = __half2float(__ushort_as_half(weights[c * 4 + k]));
         const float term = __fmul_rn(x, wk);
         sum = k == 0 ? term : __fadd_rn(sum, term);
@@ -216,13 +220,15 @@ __device__ __forceinline__ void ple_store_hist9_coalesced(
 // history_batch_kernel that also writes the history after each of the T tokens (`snap`, T x 9 x 10240): pure copies,
 // the values T history advances (ple_history_advance) leave
 template <bool COALESCE_SNAP>
-__global__ void __launch_bounds__(256) history_batch_snap_kernel(float* history, const float* normalized, int T, float* snap) {
+__global__ void __launch_bounds__(256) history_batch_snap_kernel(float* history, const float* normalized, int T, float* snap,
+                                                                   const int32_t* __restrict__ t_main_d = nullptr) {
     __shared__ std::conditional_t<COALESCE_SNAP, PleSnapLds, PleEmptyLds> s_lds;
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if constexpr (!COALESCE_SNAP) {
         (void) s_lds;
         if (c >= D) return;
     }
+    const int tm = (t_main_d != nullptr) ? (*t_main_d < T ? (*t_main_d > 0 ? *t_main_d : 0) : T) : T;
     const int warp = int(threadIdx.x) >> 5;
     const int lane = int(threadIdx.x) & 31;
     const int warp_c0 = int(blockIdx.x) * 256 + warp * 32;
@@ -232,22 +238,35 @@ __global__ void __launch_bounds__(256) history_batch_snap_kernel(float* history,
         for (int r = 0; r < HISTORY; ++r) h0[r] = history[size_t(c) * HISTORY + r];
     }
     for (int t = 0; t < T; ++t) {
+        const bool is_alt = (t >= tm);
         if constexpr (COALESCE_SNAP) {
             float h_snap[HISTORY];
             if (c < D) {
+                if (is_alt) {
 #pragma unroll
-                for (int r = 0; r < HISTORY; ++r) {
-                    const int p = r + t + 1 - HISTORY;      // after t + 1 advances row r holds token p, or an older row
-                    h_snap[r] = p >= 0 ? normalized[size_t(p) * D + c] : h0[r + t + 1];
+                    for (int r = 0; r < HISTORY - 1; ++r) h_snap[r] = h0[r + 1];
+                    h_snap[HISTORY - 1] = normalized[size_t(t) * D + c];
+                } else {
+#pragma unroll
+                    for (int r = 0; r < HISTORY; ++r) {
+                        const int p = r + t + 1 - HISTORY;      // after t + 1 advances row r holds token p, or an older row
+                        h_snap[r] = p >= 0 ? normalized[size_t(p) * D + c] : h0[r + t + 1];
+                    }
                 }
             }
             ple_store_hist9_coalesced(s_lds.buf, warp, lane, warp_c0, c, h_snap, snap + size_t(t) * HISTORY * D, true);
         } else {
             float* out = snap + size_t(t) * HISTORY * D + size_t(c) * HISTORY;
+            if (is_alt) {
 #pragma unroll
-            for (int r = 0; r < HISTORY; ++r) {
-                const int p = r + t + 1 - HISTORY;      // after t + 1 advances row r holds token p, or an older row
-                out[r] = p >= 0 ? normalized[size_t(p) * D + c] : h0[r + t + 1];
+                for (int r = 0; r < HISTORY - 1; ++r) out[r] = h0[r + 1];
+                out[HISTORY - 1] = normalized[size_t(t) * D + c];
+            } else {
+#pragma unroll
+                for (int r = 0; r < HISTORY; ++r) {
+                    const int p = r + t + 1 - HISTORY;      // after t + 1 advances row r holds token p, or an older row
+                    out[r] = p >= 0 ? normalized[size_t(p) * D + c] : h0[r + t + 1];
+                }
             }
         }
     }
@@ -256,16 +275,16 @@ __global__ void __launch_bounds__(256) history_batch_snap_kernel(float* history,
         if (c < D) {
 #pragma unroll
             for (int r = 0; r < HISTORY; ++r) {
-                const int p = r + T - HISTORY;
-                h_fin[r] = p >= 0 ? normalized[size_t(p) * D + c] : h0[r + T];
+                const int p = r + tm - HISTORY;
+                h_fin[r] = p >= 0 ? normalized[size_t(p) * D + c] : h0[r + tm];
             }
         }
         ple_store_hist9_coalesced(s_lds.buf, warp, lane, warp_c0, c, h_fin, history, false);
     } else {
 #pragma unroll
         for (int r = 0; r < HISTORY; ++r) {
-            const int p = r + T - HISTORY;
-            history[size_t(c) * HISTORY + r] = p >= 0 ? normalized[size_t(p) * D + c] : h0[r + T];
+            const int p = r + tm - HISTORY;
+            history[size_t(c) * HISTORY + r] = p >= 0 ? normalized[size_t(p) * D + c] : h0[r + tm];
         }
     }
 }
@@ -353,13 +372,16 @@ __global__ void __launch_bounds__(256) conv_residual_history_snap_batch_kernel(f
                                                                                const uint16_t* __restrict__ weights,
                                                                                float* __restrict__ hidden,
                                                                                const float* __restrict__ gated,
-                                                                               int T, float* __restrict__ snap) {
+                                                                               int T, float* __restrict__ snap,
+                                                                               const int32_t* __restrict__ t_main_d = nullptr) {
     __shared__ std::conditional_t<COALESCE_SNAP, PleSnapLds, PleEmptyLds> s_lds;
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if constexpr (!COALESCE_SNAP) {
         (void) s_lds;
         if (c >= D) return;
     }
+    const int tm = (t_main_d != nullptr) ? (*t_main_d < T ? (*t_main_d > 0 ? *t_main_d : 0) : T) : T;
+    const int n_alt = T - tm;
     const int warp = int(threadIdx.x) >> 5;
     const int lane = int(threadIdx.x) & 31;
     const int warp_c0 = int(blockIdx.x) * 256 + warp * 32;
@@ -371,7 +393,10 @@ __global__ void __launch_bounds__(256) conv_residual_history_snap_batch_kernel(f
 #pragma unroll
         for (int k = 0; k < 4; ++k) wk[k] = __half2float(__ushort_as_half(weights[c * 4 + k]));
     }
-    for (int t = 0; t < T; ++t) {
+    for (int step = 0; step < T; ++step) {
+        const bool is_alt = (step < n_alt);
+        const int t = is_alt ? (tm + step) : (step - n_alt);
+        float snap_h[HISTORY];
         if (c < D) {
             const size_t idx = size_t(t) * D + c;
             const float norm_t = normalized[idx];
@@ -381,16 +406,24 @@ __global__ void __launch_bounds__(256) conv_residual_history_snap_batch_kernel(f
             sum = __fadd_rn(sum, __fmul_rn(norm_t, wk[3]));
             const float activation = sum / (1.0f + expf(-sum));
             hidden[idx] = __fadd_rn(hidden[idx], __fadd_rn(gated[idx], activation));
+            if (is_alt) {
 #pragma unroll
-            for (int r = 0; r < HISTORY - 1; ++r) hist[r] = hist[r + 1];
-            hist[HISTORY - 1] = norm_t;
+                for (int r = 0; r < HISTORY - 1; ++r) snap_h[r] = hist[r + 1];
+                snap_h[HISTORY - 1] = norm_t;
+            } else {
+#pragma unroll
+                for (int r = 0; r < HISTORY - 1; ++r) hist[r] = hist[r + 1];
+                hist[HISTORY - 1] = norm_t;
+#pragma unroll
+                for (int r = 0; r < HISTORY; ++r) snap_h[r] = hist[r];
+            }
         }
         if constexpr (COALESCE_SNAP) {
-            ple_store_hist9_coalesced(s_lds.buf, warp, lane, warp_c0, c, hist, snap + size_t(t) * HISTORY * D, true);
+            ple_store_hist9_coalesced(s_lds.buf, warp, lane, warp_c0, c, snap_h, snap + size_t(t) * HISTORY * D, true);
         } else {
             float* out = snap + size_t(t) * HISTORY * D + size_t(c) * HISTORY;
 #pragma unroll
-            for (int r = 0; r < HISTORY; ++r) out[r] = hist[r];
+            for (int r = 0; r < HISTORY; ++r) out[r] = snap_h[r];
         }
     }
     if constexpr (COALESCE_SNAP) {
@@ -605,7 +638,8 @@ bool ple_fuse_v2_on() {
 }
 
 void native_ple_postops_batch_snap(float* key, float* hidden, const float* value, float* history, const PleWeights& w,
-                                   float* query_norm, float* gated, float* gate, int T, float* snap, void* stream) {
+                                   float* query_norm, float* gated, float* gate, int T, float* snap, void* stream,
+                                   const int32_t* t_main_d) {
     if (!stream || T <= 0 || !key || !hidden || !value || !history || !query_norm || !gated || !gate || !snap)
         throw std::invalid_argument("native PLE postops batch (snapshots): null input or empty batch");
     auto st = static_cast<cudaStream_t>(stream);
@@ -615,7 +649,7 @@ void native_ple_postops_batch_snap(float* key, float* hidden, const float* value
             key, w.norm_key, hidden, w.norm_query, value, gate, gated, w.norm_conv, query_norm,
             N, NG_RMS_EPS, 1.0f / std::sqrt(float(N)));
         conv_residual_history_snap_batch_kernel<true><<<unsigned((D + 255) / 256), 256, 0, st>>>(
-            history, query_norm, w.conv1d_f16, hidden, gated, T, snap);
+            history, query_norm, w.conv1d_f16, hidden, gated, T, snap, t_main_d);
         launch_check();
         return;
     }
@@ -632,10 +666,10 @@ void native_ple_postops_batch_snap(float* key, float* hidden, const float* value
         broadcast_rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(value, gate, gated, w.norm_conv, query_norm, N, NG_RMS_EPS);
         if (use_v2) {
             conv_residual_history_snap_batch_kernel<true><<<unsigned((D + 255) / 256), 256, 0, st>>>(
-                history, query_norm, w.conv1d_f16, hidden, gated, T, snap);
+                history, query_norm, w.conv1d_f16, hidden, gated, T, snap, t_main_d);
         } else {
             conv_residual_history_snap_batch_kernel<false><<<unsigned((D + 255) / 256), 256, 0, st>>>(
-                history, query_norm, w.conv1d_f16, hidden, gated, T, snap);
+                history, query_norm, w.conv1d_f16, hidden, gated, T, snap, t_main_d);
         }
         launch_check();
         return;
@@ -646,11 +680,11 @@ void native_ple_postops_batch_snap(float* key, float* hidden, const float* value
     gate_kernel<<<rows, 512, 0, st>>>(key, query_norm, gate, 1.0f / std::sqrt(float(N)));
     broadcast_batch_kernel<<<blocks, 256, 0, st>>>(value, gate, gated, T);
     rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(gated, w.norm_conv, query_norm, N, NG_RMS_EPS);
-    conv_residual_batch_kernel<<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, gated, T);
+    conv_residual_batch_kernel<<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, gated, T, t_main_d);
     if (use_v2) {
-        history_batch_snap_kernel<true><<<D / 256, 256, 0, st>>>(history, query_norm, T, snap);
+        history_batch_snap_kernel<true><<<D / 256, 256, 0, st>>>(history, query_norm, T, snap, t_main_d);
     } else {
-        history_batch_snap_kernel<false><<<D / 256, 256, 0, st>>>(history, query_norm, T, snap);
+        history_batch_snap_kernel<false><<<D / 256, 256, 0, st>>>(history, query_norm, T, snap, t_main_d);
     }
     launch_check();
 }

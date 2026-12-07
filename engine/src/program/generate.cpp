@@ -113,7 +113,7 @@
 #include "strata/core/verify.hpp"
 #if !defined(STRATA_GPU_METAL)
 namespace strata::core {
-bool pl_commit_async_qsa_only(Verifier& v, int n_keep, std::string& err, bool flush = true);
+bool pl_commit_async_qsa_only(Verifier& v, int n_keep, std::string& err, bool flush = true, int row0 = 0);
 } // namespace strata::core
 #endif
 #include "strata/core/mtp.hpp"
@@ -4576,6 +4576,9 @@ int main(int argc, char** argv) {
     #if !defined(STRATA_USE_HIP)
     set_default_env("STRATA_OSP_MAPPED_R", "1");
 #endif
+        if (const char* ar = std::getenv("STRATA_OSP_ALT_ROOTS"); ar != nullptr && ar[0] != '\0' && std::atoi(ar) > 0) {
+            set_default_env("STRATA_GDN_COMMIT_BATCH", "1");
+        }
     }
     {   // --ram-keep-gib W (or STRATA_RAM_KEEP_GIB, for a program that cannot pass the flag; the flag wins): the RAM to leave free.  It also
         // raises the headroom of the explicit RAM modes (--resident-budget-gib, --resident-experts) to at least W, unless
@@ -13899,7 +13902,9 @@ int main(int argc, char** argv) {
             const char* v1 = std::getenv("STRATA_OSP_COHERENT_SYNC");
             if (v1 != nullptr && v1[0] != '\0' && std::atoi(v1) != 0) return true;
             const char* v2 = std::getenv("STRATA_OSP_LAUNCH_ORDER_V2");
-            return v2 != nullptr && v2[0] != '\0' && std::atoi(v2) >= 2;
+            if (v2 != nullptr && v2[0] != '\0' && std::atoi(v2) >= 2) return true;
+            const char* v3 = std::getenv("STRATA_OSP_COHERENT_FLAGS");
+            return v3 != nullptr && v3[0] != '\0' && std::atoi(v3) != 0;
         }();
         std::vector<uint32_t*> hflag_exp_h, hflag_b_exp_h;
         uint32_t hflag_gen[2] = {0u, 0u};
@@ -14838,6 +14843,28 @@ int main(int argc, char** argv) {
         // reaches the middle stages through stage_ver_p) - their pool routing, and the drafter's events (in a pipelined
         // prompt read, a stage-1 window waits until the drafter has read the rows of the same parity's previous window)
         strata::core::Verifier* PV[2][2] = {{&ver, &ver_b}, {pipe ? &stages.back()->ver : nullptr, pipe ? &stages.back()->ver_b : nullptr}};
+        bool gdn_bank_flip = [&] {
+            const char* v = std::getenv("STRATA_GDN_BANK_FLIP");
+            const char* cb = std::getenv("STRATA_COMMIT_BATCH");
+            const bool cb_ok = (cb == nullptr || cb[0] != '0');
+            return v != nullptr && v[0] != '\0' && std::atoi(v) != 0 && pl_snap_ok && !pl_snap_overlap && pl_nf > 0 && cb_ok;
+        }();
+        if (gdn_bank_flip) {
+            for (int st = 0; st < pl_nf; ++st) {
+                if (!stage_ver_p(st, 0).set_gdn_bank_b1((float*) pl_snaps[(size_t) st].buf[0]) ||
+                    !stage_ver_p(st, 1).set_gdn_bank_b1((float*) pl_snaps[(size_t) st].buf[0])) {
+                    gdn_bank_flip = false;
+                    break;
+                }
+            }
+            if (!gdn_bank_flip) {
+                for (int st = 0; st < pl_nf; ++st) {
+                    stage_ver_p(st, 0).set_gdn_bank_b1(nullptr);
+                    stage_ver_p(st, 1).set_gdn_bank_b1(nullptr);
+                }
+                std::fprintf(stderr, "strata osp: disabling STRATA_GDN_BANK_FLIP due to bank selector allocation failure\n");
+            }
+        }
         if (use_mtp && pipe && mtp_non_p2p && PV[1][0] != nullptr && PV[1][1] != nullptr) {
             PV[1][0]->set_copy_final_R_host(true);
             PV[1][1]->set_copy_final_R_host(true);
@@ -14850,19 +14877,95 @@ int main(int argc, char** argv) {
             const char* v = std::getenv("STRATA_OSP_REWALK_FIX");
             return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
         }();
-        static const bool osp_early_abort = [&] {
+        static const int osp_early_abort_mode = [&] {
             const char* v = std::getenv("STRATA_OSP_EARLY_ABORT");
-            const bool req = v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
-            if (req && osp_prefix_branch_req && !osp_rewalk_fix_req) {
-                std::fprintf(stderr, "strata osp: disabling STRATA_OSP_EARLY_ABORT because STRATA_OSP_PREFIX_BRANCH is active\n");
-                return false;
+            const int req = (v != nullptr && v[0] != '\0') ? std::max(0, std::atoi(v)) : 0;
+            if (req == 1 && osp_prefix_branch_req && !osp_rewalk_fix_req) {
+                std::fprintf(stderr, "strata osp: disabling STRATA_OSP_EARLY_ABORT=1 because STRATA_OSP_PREFIX_BRANCH is active\n");
+                return 0;
             }
             return req;
         }();
-        if (pl_overlap && n_stages == 2 && osp_early_abort) {
-            ver.set_pl_early_abort(true);
-            ver_b.set_pl_early_abort(true);
+        if (pl_overlap && n_stages == 2 && osp_early_abort_mode > 0) {
+            ver.set_pl_early_abort_mode(osp_early_abort_mode);
+            ver_b.set_pl_early_abort_mode(osp_early_abort_mode);
         }
+        static const int osp_alt_roots_cfg = [] {
+            const char* v = std::getenv("STRATA_OSP_ALT_ROOTS");
+            return (v != nullptr && v[0] != '\0') ? std::clamp(std::atoi(v), 0, 3) : 0;
+        }();
+        static const float osp_alt_min_p = [] {
+            const char* v = std::getenv("STRATA_OSP_ALT_MIN_P");
+            return (v != nullptr && v[0] != '\0') ? std::max(0.0f, (float) std::atof(v)) : 0.03f;
+        }();
+        static const float osp_alt_eff_p = [] {
+            const char* v = std::getenv("STRATA_OSP_ALT_EFF_P");
+            return (v != nullptr && v[0] != '\0') ? std::max(0.0f, (float) std::atof(v)) : 0.02f;
+        }();
+        static const int osp_alt_max_t = [] {
+            const char* v = std::getenv("STRATA_OSP_ALT_MAX_T");
+            return (v != nullptr && v[0] != '\0') ? std::clamp(std::atoi(v), 2, 8) : 8;
+        }();
+        static const bool osp_alt_gate_rescue = [] {
+            const char* v = std::getenv("STRATA_OSP_ALT_GATE_RESCUE");
+            return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+        }();
+        bool osp_alt_roots_cap = false;
+#if defined(STRATA_HAVE_DFLASH2)
+        if (osp_alt_roots_cfg > 0) {
+            const bool alt_cb_ok = [] {
+                const char* e = std::getenv("STRATA_COMMIT_BATCH");
+                return !e || e[0] != '0';
+            }();
+            const bool alt_per_layer_gdn = [] {
+                const char* sp = std::getenv("STRATA_GDN_SPLIT");
+                const char* cs = std::getenv("STRATA_GDN_COMMIT_SPLIT");
+                const char* cb = std::getenv("STRATA_GDN_COMMIT_BATCH");
+                const char* dbg = std::getenv("STRATA_DBG_GDN");
+                const bool force_batch = cb != nullptr && cb[0] != '\0' && std::atoi(cb) != 0;
+                return (!force_batch && sp && sp[0] == '1') || (cs && cs[0] == '0') || (dbg && dbg[0] == '1');
+            }();
+            const bool alt_sel_long = [] {
+                const char* v = std::getenv("STRATA_SELECT_LONG");
+                return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+            }();
+            const bool alt_no_batch_kv = [] {
+                const char* v = std::getenv("STRATA_NO_BATCH_KV_STEP");
+                return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+            }();
+            const bool alt_dec_batch = [] {
+                const char* v = std::getenv("STRATA_DEC_BATCH");
+                return v == nullptr || std::atoi(v) != 0;
+            }();
+#ifdef STRATA_WITH_LOOP
+            const bool alt_loop_ok = !strata::kernels::loop_adapter().loaded();
+#else
+            const bool alt_loop_ok = true;
+#endif
+            if (pipe && n_stages == 2 && pl_overlap && pl_snap_ok && use_df2 && df2_split_pipe && !o.spec_split &&
+                osp_early_abort_mode == 0 && ver.has_retained_qsa_kv() && ver_b.has_retained_qsa_kv() &&
+                alt_cb_ok && !alt_per_layer_gdn && !alt_sel_long && !alt_no_batch_kv && alt_dec_batch &&
+                !cyc_split && alt_loop_ok) {
+                bool ok_alt = true;
+                for (int st = 0; st < n_stages && ok_alt; ++st)
+                    for (int par = 0; par < 2 && ok_alt; ++par)
+                        ok_alt = stage_ver_p(st, par).set_alt_roots_enabled(true);
+                if (ok_alt) {
+                    osp_alt_roots_cap = true;
+                    std::fprintf(stderr,
+                                 "strata osp: multi-root speculative window B enabled (roots=%d min_p=%.3f eff_p=%.3f max_t=%d rescue=%d)\n",
+                                 osp_alt_roots_cfg, osp_alt_min_p, osp_alt_eff_p, osp_alt_max_t, osp_alt_gate_rescue ? 1 : 0);
+                } else {
+                    for (int st = 0; st < n_stages; ++st)
+                        for (int par = 0; par < 2; ++par)
+                            (void) stage_ver_p(st, par).set_alt_roots_enabled(false);
+                    std::fprintf(stderr, "strata osp: disabling STRATA_OSP_ALT_ROOTS (verifier setup refused)\n");
+                }
+            } else {
+                std::fprintf(stderr, "strata osp: disabling STRATA_OSP_ALT_ROOTS (unsupported runtime configuration)\n");
+            }
+        }
+#endif
         SplitDrive* PSD[2] = {&split_drive, &split_drive_b};
         cudaEvent_t pl_mtp_ev[2] = {nullptr, nullptr};
         bool pl_mtp_live[2] = {false, false};
@@ -23299,6 +23402,7 @@ int main(int argc, char** argv) {
             // (with STRATA_IQ_MT_MIN=1 bit for bit; sampled requests with the same Philox draw per position).
             bool pl_ran = false;
             const bool df2_pipe_req = use_df2 && req_df2 && df2_split_pipe;
+            const bool alt_roots_active = osp_alt_roots_cap && df2_pipe_req && req_temperature <= 0.0f && hist_n == 0;
             const bool pl_want = pipe && pl_pw >= 2 && pl_snap_ok && (!df2_split_pipe || df2_pipe_req);
             const char* pl_serial = !pl_want ? nullptr
                                   : hist_n > 0 ? "repetition penalties (penalty_last_n)"
@@ -23345,10 +23449,26 @@ int main(int argc, char** argv) {
                     int early_hsel_slot = -1; // STRATA_DF2_HSEL_DBUF: standby slot written by early_df2_kind == 1
                     bool eager_t1 = false;    // STRATA_DF2_EAGER_T1: launched eager T=1 fresh A while df2 drafts
                     bool eager_tx = false;    // STRATA_DF2_EAGER_TX: launched eager T=1..4 fresh A while df2 drafts
+                    bool audit_ok = false;
+                    int32_t audit_tok[16] = {};
+                    float audit_prob[16] = {};
+                    int t_main = 0;      // primary tokens [0..t_main-1]; 0 means use T
+                    int alt_n = 0;       // appended alternate roots [t_main..t_main+alt_n-1]
+                    int alt_row = 0;     // verified row in Stage 0 (0=primary, >=t_main=alt hit)
+                    int stage0_T = 0;    // total T launched on Stage 0 (t_main + alt_n)
                 };
+                auto w_main_T = [](const PW& w) -> int { return w.t_main > 0 ? w.t_main : w.T; };
+                auto w_stage0_T = [](const PW& w) -> int { return w.stage0_T > 0 ? w.stage0_T : w.T; };
                 // front stage `st`'s verifier of w's parity, and the last stage's
                 auto VF = [&](int st, const PW& w) -> strata::core::Verifier& { return stage_ver_p(st, w.seq & 1); };
                 auto V1 = [&](const PW& w) -> strata::core::Verifier& { return *PV[1][w.seq & 1]; };
+                auto commit_front_stage = [&](int st, PW& w, int n_keep, bool flush, std::string& e) -> bool {
+                    const int r0 = (st == 0 && w.alt_row > 0) ? w.alt_row : 0;
+                    const int k = r0 > 0 ? 1 : n_keep;
+                    if (!VF(st, w).pl_commit_async(k, e, flush, r0)) return false;
+                    if (r0 > 0 && !VF(st, w).pl_commit_kv_row(r0, e)) return false;
+                    return true;
+                };
                 auto SDf = [&](const PW& w) { return (void*) PSD[w.seq & 1]; };
                 const float theta = pl_theta, hit_min = pl_hit_min;
                 const bool lazy = pl_lazy, lookup_run = pl_run;
@@ -23372,7 +23492,11 @@ int main(int argc, char** argv) {
                     return c;
                 }();
                 static PlCal df2_cal = [sp = o.spec_pipe] {
-                    static const double prior[11] = {0.02, 0.06, 0.11, 0.18, 0.27, 0.38, 0.48, 0.60, 0.75, 0.92, 0.75};
+                    double prior[11] = {0.02, 0.06, 0.11, 0.18, 0.27, 0.38, 0.48, 0.60, 0.75, 0.92, 0.75};
+                    if (const char* lpc = std::getenv("STRATA_DF2_LOWP_CAP2"); lpc != nullptr && lpc[0] != '\0' && std::atoi(lpc) != 0) {
+                        prior[1] = 0.10;
+                        prior[2] = 0.20;
+                    }
                     double w = sp ? 6.0 : 24.0;
                     if (const char* v = std::getenv("STRATA_PIPELINE_CAL_PRIOR"); v != nullptr && v[0] != '\0') {
                         const double p = std::atof(v);
@@ -23408,6 +23532,22 @@ int main(int argc, char** argv) {
                 }();
                 static const bool df2_eager_tx = [] {
                     const char* v = std::getenv("STRATA_DF2_EAGER_TX");
+                    return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+                }();
+                static const int df2_eager_tx_min_t = [] {
+                    const char* v = std::getenv("STRATA_DF2_EAGER_TX_MIN_T");
+                    return (v != nullptr && v[0] != '\0') ? std::max(1, std::atoi(v)) : 1;
+                }();
+                static const bool df2_ev2_w411 = [] {
+                    const char* v = std::getenv("STRATA_DF2_EV2_W411");
+                    return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+                }();
+                static const bool df2_lowp_cap2 = [] {
+                    const char* v = std::getenv("STRATA_DF2_LOWP_CAP2");
+                    return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+                }();
+                static const bool df2_topk_audit = [] {
+                    const char* v = std::getenv("STRATA_DF2_TOPK_AUDIT");
                     return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
                 }();
                 static const bool policy_spec_sep = [] {
@@ -23546,10 +23686,14 @@ int main(int argc, char** argv) {
                 int spec_committed_w_seq = -1;
                 int spec_committed_keep = 0;
                 bool deferred_eager_tx = false;
+                std::vector<int> committed_bank((size_t) pl_nf, 0);
+                std::vector<int> spec_bank((size_t) pl_nf, -1);
                 struct Df2Queue {
                     int64_t pos0 = 0;
                     int32_t d[7] = {};
                     float pr[7] = {};
+                    int32_t alt_d[7 * 3] = {};
+                    float alt_pr[7 * 3] = {};
                     int n = 0;
                     int off = 0;
                     void clear() { n = 0; off = 0; }
@@ -23581,6 +23725,25 @@ int main(int argc, char** argv) {
                 int64_t pl_spec = 0, pl_on = 0, pl_undo = 0, pl_gate = 0, pl_fm = 0;
                 int64_t pl_chains = 0, pl_steps = 0;   // the drafter's chains and the outputs they were asked for
                 int64_t pl_runs = 0;                   // windows taken from a lookup behind its continuation (no chain)
+                int64_t pl_alt_launched = 0, pl_alt_hit = 0, pl_alt_rescued = 0;
+                int64_t pl_alt_hit_r[3] = {};
+                int64_t aud_launched = 0, aud_ok = 0, aud_top1_eq = 0, aud_on = 0, aud_rb = 0;
+                int64_t aud_rb_bonus = 0, aud_rb_partial = 0, aud_rb_first = 0;
+                int64_t aud_hit_top2 = 0, aud_hit_top3 = 0, aud_hit_top4 = 0, aud_hit_top16 = 0;
+                constexpr float kAudThr[4] = {0.08f, 0.12f, 0.18f, 0.25f};
+                int64_t aud_p2_trig[4] = {}, aud_p2_hit[4] = {};
+                int64_t aud_p3_trig[4] = {}, aud_p3_hit[4] = {};
+                auto fill_b_audit = [&](PW& bw, int step, int32_t prev_tok) {
+                    bw.audit_ok = false;
+#if defined(STRATA_HAVE_DFLASH2)
+                    if (df2_topk_audit && use_df2 && df2.cpu_rewalk_enabled()) {
+                        bw.audit_ok = df2.audit_topk_at(step, prev_tok, 16, bw.audit_tok, bw.audit_prob);
+                    }
+#else
+                    (void) step;
+                    (void) prev_tok;
+#endif
+                };
                 std::vector<int32_t> outp(8, 0);
                 bool ending = false;
                 A.T = 1;
@@ -23655,7 +23818,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
                             if (df2_tap_async && df2_pipe_req && st == 0 && !ending && !doomed &&
                                 (&w == &A || &w == &B) && v.tap_uses_bounce(df2.device())) {
-                                if (!v.pl_tap_d2h_async(w.T, err)) return false;
+                                if (!v.pl_tap_d2h_async(w_stage0_T(w), err)) return false;
                             }
 #endif
                             if (pl_overlap && ajob && (&w == &B || &w == &D || !B.ready || !B.go || B.fl_next != st)) a_gap(st);
@@ -23898,7 +24061,7 @@ int main(int argc, char** argv) {
                         if (!df2_tap_async) {
                             for (int st = 0; st < n_stages; ++st) {
                                 strata::core::Verifier& vs = (st == n_stages - 1) ? V1(w) : VF(st, w);
-                                if (!vs.tapping() || vs.tap_early_d2h_ready()) continue;
+                                if (!vs.tapping() || vs.tap_early_d2h_ready() || vs.tap_wt_enabled()) continue;
                                 if (cudaEvent_t done_ev = vs.done_event()) {
                                     const strata::core::OnDevice on_s(vs.device());
                                     if (cudaEventSynchronize(done_ev) != cudaSuccess) {
@@ -23908,7 +24071,8 @@ int main(int argc, char** argv) {
                                 }
                             }
                         }
-                        if (!stage_ver_p(0, par).gather_taps(df2.landing(), df2.device(), 0, n_rows, 0, df2.stream(), e))
+                        if (!stage_ver_p(0, par).gather_taps(df2.landing(), df2.device(), 0, n_rows, 0, df2.stream(), e,
+                                                              w.alt_row > 0 ? w.alt_row : -1))
                             return false;
                     }
                     {
@@ -24001,6 +24165,50 @@ int main(int argc, char** argv) {
                     }
                     return best_t;
                 };
+                auto attach_alt_roots = [&](PW& w, const int32_t* alt_t, const float* alt_p, float p_reach,
+                                            bool allow_rescue, bool fresh_b_flag, bool gate_pass_fn_ok,
+                                            auto&& gate_pass_call) {
+                    w.t_main = w.T;
+                    w.alt_n = 0;
+                    w.alt_row = 0;
+                    w.stage0_T = w.T;
+                    if (!alt_roots_active || !w.made || alt_t == nullptr || alt_p == nullptr) return;
+                    if (w.lk || w.sfx) return;
+                    const int max_tot = std::min<int>({osp_alt_max_t, 8, S, (int) std::max<int64_t>(0, o.max_context - w.p)});
+                    if (!w.go) {
+                        if (!allow_rescue || !osp_alt_gate_rescue || !gate_pass_fn_ok || max_tot < 2 || p_reach <= 0.0f) return;
+                        float sum_p = w.p_on;
+                        int cand = 0;
+                        int32_t seen[3] = {-1, -1, -1};
+                        for (int k = 0; k < 3 && cand < osp_alt_roots_cfg && (1 + cand) < max_tot; ++k) {
+                            const int32_t tok = alt_t[k];
+                            const float pr_k = alt_p[k];
+                            if (tok < 0 || tok >= (int32_t) n_vocab || tok == w.tok[0]) continue;
+                            bool dup = false;
+                            for (int j = 0; j < cand; ++j) if (seen[j] == tok) { dup = true; break; }
+                            if (dup || pr_k < osp_alt_min_p || (p_reach * pr_k) < osp_alt_eff_p) continue;
+                            seen[cand++] = tok;
+                            sum_p += p_reach * pr_k;
+                        }
+                        if (cand <= 0 || !gate_pass_call(std::min(0.99f, sum_p), false, fresh_b_flag)) return;
+                        w.go = true;
+                        w.T = 1;
+                        w.t_main = 1;
+                        ++pl_alt_rescued;
+                    }
+                    for (int k = 0; k < 3 && w.alt_n < osp_alt_roots_cfg && (w.t_main + w.alt_n) < max_tot; ++k) {
+                        const int32_t tok = alt_t[k];
+                        const float pr_k = alt_p[k];
+                        if (tok < 0 || tok >= (int32_t) n_vocab || tok == w.tok[0]) continue;
+                        bool dup = false;
+                        for (int j = 0; j < w.alt_n; ++j) if (w.tok[w.t_main + j] == tok) { dup = true; break; }
+                        if (dup || pr_k < osp_alt_min_p || (p_reach * pr_k) < osp_alt_eff_p) continue;
+                        w.tok[w.t_main + w.alt_n] = tok;
+                        ++w.alt_n;
+                    }
+                    w.T = w.t_main + w.alt_n;
+                    w.stage0_T = w.T;
+                };
                 auto build_df2_ab = [&]() {
                     const int avail = std::max(0, df2_q.n - df2_q.off);
                     const int cap = std::min<int>({S_mtp, 1 + avail, (int) std::max<int64_t>(1, o.max_context - A.p)});
@@ -24058,13 +24266,17 @@ int main(int argc, char** argv) {
                                 p_hit[ev_cap] = cal_prob(p_raw[ev_cap], false);
                             }
                             if (df2_split_ev_mode == 2) {
-                                auto c_fresh = [&](int t) { return ev2_fresh_scale * (6.80f + 3.18f * (float) t); };
-                                auto c_s1 = [&](int t) { return ev2_s1_scale * (3.80f + 1.80f * (float) t); };
+                                auto c_fresh = [&](int t) {
+                                    return ev2_fresh_scale * (df2_ev2_w411 ? (9.80f + 1.80f * (float) t) : (6.80f + 3.18f * (float) t));
+                                };
+                                auto c_s1 = [&](int t) {
+                                    return ev2_s1_scale * (df2_ev2_w411 ? (6.20f + 1.05f * (float) t) : (3.80f + 1.80f * (float) t));
+                                };
                                 auto c_s0 = [&](int t) { return std::max(0.5f * c_fresh(t), c_fresh(t) - c_s1(t)); };
                                 const float q_bar = std::clamp(ev2_q_succ / std::max(1.0f, ev2_q_trials), 0.05f, 0.70f);
                                 const float l_after = q_bar / (1.0f - q_bar);
                                 constexpr float d_stall = 1.2f;
-                                constexpr float d_undo = 1.2f;
+                                const float d_undo = df2_ev2_w411 ? 0.55f : 1.2f;
                                 float best_rate = -1e9f;
                                 for (int t = 1; t <= ev_cap; ++t) {
                                     const float rate_u = e_tok_cal[t] / c_fresh(t);
@@ -24323,6 +24535,7 @@ int main(int argc, char** argv) {
                             B.tok[0] = df2_q.d[df2_q.off];
                             const float b_conf = df2_split_b_conf >= 0.0f ? df2_split_b_conf : (float) o.draft_conf;
                             B.T = (split_tb > 0) ? std::min(split_tb, b_cap) : df2_conf_len(df2_q.off + 1, b_cap, b_conf);
+                            if (df2_lowp_cap2 && cal_prob(split_pon, false) < 0.25f) B.T = std::min(B.T, 2);
                             for (int i = 1; i < B.T; ++i) {
                                 B.tok[i] = df2_q.d[df2_q.off + i];
                                 B.prob[i - 1] = df2_q.pr[df2_q.off + i];
@@ -24331,9 +24544,19 @@ int main(int argc, char** argv) {
                             B.p_on = split_pon;
                             B.row = cal_row(B.p_on, false);
                             B.go = true;
-                            if (force_miss > 0 && ++pl_fm % force_miss == 0) B.tok[0] = B.tok[0] == 0 ? 1 : 0;
+                            const bool fm_hit = force_miss > 0 && ++pl_fm % force_miss == 0;
+                            if (fm_hit) B.tok[0] = B.tok[0] == 0 ? 1 : 0;
+                            fill_b_audit(B, b_off, A.tok[A.T - 1]);
                             B.ready = true;
                             B.made = true;
+                            if (!fm_hit) {
+                                const float p_reach_1 = (split_ta == 1)
+                                    ? 1.0f
+                                    : (df2_q.pr[b_off] > 1e-6f ? std::min(1.0f, split_pon / df2_q.pr[b_off]) : 0.0f);
+                                attach_alt_roots(B, df2_q.alt_d + b_off * 3, df2_q.alt_pr + b_off * 3, p_reach_1, false,
+                                                 !A.spec && D.fl_mask == 0u, false, gate_pass);
+                                df2_q.off = b_off + w_main_T(B);
+                            }
                             made_b = true;
                         }
                     }
@@ -24555,7 +24778,7 @@ int main(int argc, char** argv) {
                             false;
 #endif
                         PlSnap& sn = pl_snaps[(size_t) st];
-                        {
+                        if (!gdn_bank_flip) {
                             const strata::core::OnDevice on(sn.dev);
                             if (pl_snap_overlap && sn.ev[D.seq & 1] != nullptr) {
                                 (void) cudaStreamWaitEvent(pl_stream[(size_t) st], sn.ev[D.seq & 1], 0);
@@ -24573,16 +24796,32 @@ int main(int argc, char** argv) {
                             spec_committed_w_seq = -1;
                             spec_committed_keep = 0;
                         }
+                        if (gdn_bank_flip) {
+                            if (bonus_undo_skip) {
+                                if (spec_bank[(size_t) st] >= 0) {
+                                    committed_bank[(size_t) st] = spec_bank[(size_t) st];
+                                    spec_bank[(size_t) st] = -1;
+                                }
+                            } else {
+                                spec_bank[(size_t) st] = -1;
+                                if (undo_keep > 0) {
+                                    VF(st, undo_w).set_gdn_commit_banks(committed_bank[(size_t) st], committed_bank[(size_t) st]);
+                                }
+                            }
+                        }
+                        const int r0 = (st == 0 && undo_w.alt_row > 0) ? undo_w.alt_row : 0;
+                        const int uk = r0 > 0 ? 1 : undo_keep;
                         if (undo_keep > 0) {
 #if !defined(STRATA_GPU_METAL)
                             if (bonus_undo_skip) {
-                                if (!strata::core::pl_commit_async_qsa_only(VF(st, undo_w), undo_keep, err)) return false;
+                                if (!strata::core::pl_commit_async_qsa_only(VF(st, undo_w), uk, err, true, r0)) return false;
                             } else
 #endif
-                            if (!VF(st, undo_w).pl_commit_async(undo_keep, err)) return false;   // 0: the window was dropped (stop_skip)
+                            if (!VF(st, undo_w).pl_commit_async(uk, err, true, r0)) return false;   // 0: the window was dropped (stop_skip)
+                            if (r0 > 0 && !VF(st, undo_w).pl_commit_kv_row(r0, err)) return false;
                         }
-                        if (undo_clobber_from >= 0 && undo_keep > undo_clobber_from &&
-                            !VF(st, undo_w).pl_restore_kv(undo_clobber_from, undo_keep, err))
+                        if (undo_clobber_from >= 0 && uk > undo_clobber_from &&
+                            !VF(st, undo_w).pl_restore_kv(undo_clobber_from, uk, err))
                             return false;
                         doomed_mask &= ~(1u << st);
                         progressed = true;
@@ -24602,8 +24841,9 @@ int main(int argc, char** argv) {
                         const int st = A.fl_next;
                         if (st == 0 && A.p + A.T > o.max_context) { ending = true; progressed = true; break; }
                         if (ajob && (pl_overlap ? true : st == 0)) a_gap(st);
-                        if (!snap_take(st, A.seq)) { err = "the GDN snapshot failed"; return false; }
+                        if (!gdn_bank_flip && !snap_take(st, A.seq)) { err = "the GDN snapshot failed"; return false; }
                         if (!wait_df2_tap_before_launch(st, A.seq & 1, err)) return false;
+                        if (gdn_bank_flip) VF(st, A).set_gdn_launch_bank(committed_bank[(size_t) st]);
                         if (st == 0) arm_pl_handoff_stage0(A.seq & 1, A.handoff_gen);
                         else if (osp_coherent_sync) VF(st, A).set_expected_handoff_gen(A.handoff_gen, A.handoff_gen);
                         if (!VF(st, A).pl_launch(A.T, A.tok, A.p, err)) return false;
@@ -24622,6 +24862,7 @@ int main(int argc, char** argv) {
                         if (!wait_df2_tap_before_launch(n_stages - 1, A.seq & 1, err)) return false;
                         if (ajob) a_gap(n_stages - 1);
                         if (osp_coherent_sync) V1(A).set_expected_in_gen(A.handoff_gen);
+                        V1(A).set_handoff_slice(0, 0);
                         if (async_l1_defer_on) {
                             async_l1.start(nullptr, 0, &V1(A), A.T, A.tok, A.p);
                             l1_pending = true;
@@ -24753,7 +24994,10 @@ int main(int argc, char** argv) {
                         if (dr == 1) {
                             int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                             float pp[strata::core::Dflash2Drafter::kDrafts];
-                            if (!df2.draft_finish(dd, pp, err)) {
+                            int32_t alt_dd[strata::core::Dflash2Drafter::kDrafts * 3];
+                            float alt_pp[strata::core::Dflash2Drafter::kDrafts * 3];
+                            if (!df2.draft_finish(dd, pp, err, alt_roots_active ? alt_dd : nullptr,
+                                                  alt_roots_active ? alt_pp : nullptr)) {
                                 df2_hsel_valid = false;
                                 df2_hsel_pending_slot = -1;
                                 if (df2.hsel_dbuf_enabled()) df2.set_hsel_write_slot(df2.active_hsel_slot());
@@ -24776,8 +25020,8 @@ int main(int argc, char** argv) {
                                 const int base = A.T - 1;
                                 int prefix_k = -1;
                                 float prefix_p = 0.0f;
+                                float p_pre = 1.0f;
                                 if (osp_prefix_branch && !A.sfx && !A.lk && pl_agree && A.T >= 2) {
-                                    float p_pre = 1.0f;
                                     for (int i = 0; i < A.T - 1 && i < kD; ++i) {
                                         if (dd[i] != A.tok[i + 1]) {
                                             prefix_k = i;
@@ -24817,25 +25061,39 @@ int main(int argc, char** argv) {
                                                   ? df2_bt_lookahead_len(pp, prefix_k + 1, kD, b_cap)
                                                   : df2_conf_len_arr(pp, prefix_k + 1, kD, b_cap, b_conf);
                                         B.p_on = prefix_p;
+                                        if (df2_lowp_cap2 && cal_prob(B.p_on, false) < 0.25f) B.T = std::min(B.T, 2);
                                         B.row = cal_row(B.p_on, false);
                                         B.a_keep = prefix_k;
-                                        B.go = gate_pass(B.p_on, false, !A.spec && D.fl_mask == 0u);
+                                        const bool fresh_b_p = !A.spec && D.fl_mask == 0u;
+                                        B.go = gate_pass(B.p_on, false, fresh_b_p);
                                         if (B.go) cap_b_for_cont_reuse(prefix_k, B.T);
                                         for (int i = 1; i < B.T; ++i) {
                                             B.tok[i] = dd[prefix_k + i];
                                             B.prob[i - 1] = pp[prefix_k + i];
                                         }
-                                        if (force_miss > 0 && ++pl_fm % force_miss == 0) B.tok[0] = B.tok[0] == 0 ? 1 : 0;
+                                        const bool fm_hit = force_miss > 0 && ++pl_fm % force_miss == 0;
+                                        if (fm_hit) B.tok[0] = B.tok[0] == 0 ? 1 : 0;
+                                        fill_b_audit(B, prefix_k, prefix_k == 0 ? A.tok[0] : A.tok[prefix_k]);
                                         B.made = true;
+                                        if (!fm_hit) {
+                                            attach_alt_roots(B, alt_dd + prefix_k * 3, alt_pp + prefix_k * 3, p_pre,
+                                                             true, fresh_b_p, true, gate_pass);
+                                        }
                                         if (B.go) {
                                             B.ready = true;
                                             if (df2_cont_reuse) {
                                                 df2_q.pos0 = A.p + 1;
                                                 df2_q.n = kD;
-                                                df2_q.off = prefix_k + B.T;
+                                                df2_q.off = prefix_k + w_main_T(B);
                                                 for (int i = 0; i < kD; ++i) {
                                                     df2_q.d[i] = dd[i];
                                                     df2_q.pr[i] = pp[i];
+                                                }
+                                                if (alt_roots_active) {
+                                                    for (int i = 0; i < kD * 3; ++i) {
+                                                        df2_q.alt_d[i] = alt_dd[i];
+                                                        df2_q.alt_pr[i] = alt_pp[i];
+                                                    }
                                                 }
                                             }
                                         } else {
@@ -24864,24 +25122,38 @@ int main(int argc, char** argv) {
                                                   ? df2_bt_lookahead_len(pp, base + 1, kD, b_cap)
                                                   : df2_conf_len_arr(pp, base + 1, kD, b_cap, b_conf);
                                         B.p_on = pa * pp[base];
+                                        if (df2_lowp_cap2 && cal_prob(B.p_on, false) < 0.25f) B.T = std::min(B.T, 2);
                                         B.row = cal_row(B.p_on, false);
-                                        B.go = gate_pass(B.p_on, false, !A.spec && D.fl_mask == 0u);
+                                        const bool fresh_b_b = !A.spec && D.fl_mask == 0u;
+                                        B.go = gate_pass(B.p_on, false, fresh_b_b);
                                         if (B.go) cap_b_for_cont_reuse(base, B.T);
                                         for (int i = 1; i < B.T; ++i) {
                                             B.tok[i] = dd[base + i];
                                             B.prob[i - 1] = pp[base + i];
                                         }
-                                        if (force_miss > 0 && ++pl_fm % force_miss == 0) B.tok[0] = B.tok[0] == 0 ? 1 : 0;
+                                        const bool fm_hit = force_miss > 0 && ++pl_fm % force_miss == 0;
+                                        if (fm_hit) B.tok[0] = B.tok[0] == 0 ? 1 : 0;
+                                        fill_b_audit(B, base, base == 0 ? A.tok[0] : A.tok[A.T - 1]);
                                         B.made = true;
+                                        if (!fm_hit) {
+                                            attach_alt_roots(B, alt_dd + base * 3, alt_pp + base * 3, pa,
+                                                             !(pl_agree && !agree), fresh_b_b, true, gate_pass);
+                                        }
                                         if (B.go) {
                                             B.ready = true;
                                             if (df2_cont_reuse) {
                                                 df2_q.pos0 = A.p + 1;
                                                 df2_q.n = kD;
-                                                df2_q.off = base + B.T;
+                                                df2_q.off = base + w_main_T(B);
                                                 for (int i = 0; i < kD; ++i) {
                                                     df2_q.d[i] = dd[i];
                                                     df2_q.pr[i] = pp[i];
+                                                }
+                                                if (alt_roots_active) {
+                                                    for (int i = 0; i < kD * 3; ++i) {
+                                                        df2_q.alt_d[i] = alt_dd[i];
+                                                        df2_q.alt_pr[i] = alt_pp[i];
+                                                    }
                                                 }
                                             }
                                         } else {
@@ -24899,9 +25171,9 @@ int main(int argc, char** argv) {
                                         B_prestage_prev[0] = prev[0];
                                         B_prestage_prev[1] = prev[1];
                                     } else {
-                                        if (!VF(0, B).in_flight() && !VF(0, B).prestage(B.T, B.tok, B.p, prev, err))
+                                        if (!VF(0, B).in_flight() && !VF(0, B).prestage(B.T, B.tok, B.p, prev, err, B.t_main))
                                             return die(err);
-                                        if (pl_overlap && !l1_pending && !V1(B).in_flight() && !V1(B).prestage(B.T, B.tok, B.p, prev, err))
+                                        if (pl_overlap && !l1_pending && !V1(B).in_flight() && !V1(B).prestage(w_main_T(B), B.tok, B.p, prev, err))
                                             return die(err);
                                     }
                                 }
@@ -24919,6 +25191,12 @@ int main(int argc, char** argv) {
                                 for (int i = 0; i < df2_q.n; ++i) {
                                     df2_q.d[i] = dd[i];
                                     df2_q.pr[i] = pp[i];
+                                }
+                                if (alt_roots_active) {
+                                    for (int i = 0; i < df2_q.n * 3; ++i) {
+                                        df2_q.alt_d[i] = alt_dd[i];
+                                        df2_q.alt_pr[i] = alt_pp[i];
+                                    }
                                 }
                                 b_done = false;
                                 chain_kind = 0;
@@ -24939,6 +25217,7 @@ int main(int argc, char** argv) {
                                                   ? df2_bt_lookahead_len(pp, 1, kD, b_cap)
                                                   : df2_conf_len_arr(pp, 1, kD, b_cap, b_conf);
                                         B.p_on = pp[0];
+                                        if (df2_lowp_cap2 && cal_prob(B.p_on, false) < 0.25f) B.T = std::min(B.T, 2);
                                         B.row = cal_row(B.p_on, false);
                                         B.go = gate_pass(B.p_on, false, !A.spec && D.fl_mask == 0u);
                                         if (df2_cont_reuse_mode >= 2 && B.go && df2_chain_c && kD >= 4 && kD - B.T < 2 && B.T > 2) {
@@ -24954,11 +25233,17 @@ int main(int argc, char** argv) {
                                             B.tok[i] = dd[i];
                                             B.prob[i - 1] = pp[i];
                                         }
-                                        if (force_miss > 0 && ++pl_fm % force_miss == 0) B.tok[0] = B.tok[0] == 0 ? 1 : 0;
+                                        const bool fm_hit = force_miss > 0 && ++pl_fm % force_miss == 0;
+                                        if (fm_hit) B.tok[0] = B.tok[0] == 0 ? 1 : 0;
+                                        fill_b_audit(B, 0, A.tok[0]);
                                         B.made = true;
+                                        if (!fm_hit) {
+                                            attach_alt_roots(B, alt_dd, alt_pp, 1.0f, true, !A.spec && D.fl_mask == 0u,
+                                                             true, gate_pass);
+                                        }
                                         if (B.go) {
                                             B.ready = true;
-                                            df2_q.off = B.T;
+                                            df2_q.off = w_main_T(B);
                                         } else {
                                             df2_q.clear();
                                             B.ready = false;
@@ -24996,6 +25281,7 @@ int main(int argc, char** argv) {
                                                       ? df2_bt_lookahead_len(pp, start_idx + 1, kD, b_cap)
                                                       : df2_conf_len_arr(pp, start_idx + 1, kD, b_cap, b_conf);
                                             B.p_on = (prefix_k >= 0) ? prefix_p : (p_pre * pp[start_idx]);
+                                            if (df2_lowp_cap2 && cal_prob(B.p_on, false) < 0.25f) B.T = std::min(B.T, 2);
                                             B.row = cal_row(B.p_on, false);
                                             B.go = gate_pass(B.p_on, false, !A.spec && D.fl_mask == 0u);
                                             if (df2_cont_reuse_mode >= 2 && B.go && df2_chain_c) {
@@ -25014,11 +25300,17 @@ int main(int argc, char** argv) {
                                                 B.tok[i] = dd[start_idx + i];
                                                 B.prob[i - 1] = pp[start_idx + i];
                                             }
-                                            if (force_miss > 0 && ++pl_fm % force_miss == 0) B.tok[0] = B.tok[0] == 0 ? 1 : 0;
+                                            const bool fm_hit = force_miss > 0 && ++pl_fm % force_miss == 0;
+                                            if (fm_hit) B.tok[0] = B.tok[0] == 0 ? 1 : 0;
+                                            fill_b_audit(B, start_idx, start_idx == 0 ? A.tok[0] : A.tok[start_idx]);
                                             B.made = true;
+                                            if (!fm_hit) {
+                                                attach_alt_roots(B, alt_dd + start_idx * 3, alt_pp + start_idx * 3, p_pre,
+                                                                 true, !A.spec && D.fl_mask == 0u, true, gate_pass);
+                                            }
                                             if (B.go) {
                                                 B.ready = true;
-                                                df2_q.off = start_idx + B.T;
+                                                df2_q.off = start_idx + w_main_T(B);
                                             } else {
                                                 df2_q.clear();
                                                 B.ready = false;
@@ -25042,9 +25334,9 @@ int main(int argc, char** argv) {
                                         B_prestage_prev[0] = prev[0];
                                         B_prestage_prev[1] = prev[1];
                                     } else {
-                                        if (!VF(0, B).in_flight() && !VF(0, B).prestage(B.T, B.tok, B.p, prev, err))
+                                        if (!VF(0, B).in_flight() && !VF(0, B).prestage(B.T, B.tok, B.p, prev, err, B.t_main))
                                             return die(err);
-                                        if (pl_overlap && !l1_pending && !V1(B).in_flight() && !V1(B).prestage(B.T, B.tok, B.p, prev, err))
+                                        if (pl_overlap && !l1_pending && !V1(B).in_flight() && !V1(B).prestage(w_main_T(B), B.tok, B.p, prev, err))
                                             return die(err);
                                     }
                                 }
@@ -25244,9 +25536,9 @@ int main(int argc, char** argv) {
                     if (B_need_prestage) {
                         B_need_prestage = false;
                         if (B.ready && B.go && pl_prestage && !doomed) {
-                            if (!VF(0, B).in_flight() && !VF(0, B).prestage(B.T, B.tok, B.p, B_prestage_prev, err))
+                            if (!VF(0, B).in_flight() && !VF(0, B).prestage(B.T, B.tok, B.p, B_prestage_prev, err, B.t_main))
                                 return die(err);
-                            if (pl_overlap && !l1_pending && !V1(B).in_flight() && !V1(B).prestage(B.T, B.tok, B.p, B_prestage_prev, err))
+                            if (pl_overlap && !l1_pending && !V1(B).in_flight() && !V1(B).prestage(w_main_T(B), B.tok, B.p, B_prestage_prev, err))
                                 return die(err);
                         }
                     }
@@ -25270,7 +25562,7 @@ int main(int argc, char** argv) {
                         if (ajob && (pl_overlap ? true : st == 0)) a_gap(st);
                         PlSnap& sn = pl_snaps[(size_t) st];
                         cudaStream_t cs = pl_stream[(size_t) st];
-                        {
+                        if (!gdn_bank_flip) {
                             const strata::core::OnDevice on(sn.dev);
                             if (pl_snap_overlap ? cudaStreamWaitEvent(cs, sn.ev[A.seq & 1], 0) != cudaSuccess
                                                 : cudaMemcpyAsync(sn.buf[0], sn.state, sn.bytes,
@@ -25282,18 +25574,25 @@ int main(int argc, char** argv) {
                             undo_ple[1] = ss.ple_prev[1];
                         }
                         const int a_commit_n = B.a_keep >= 0 ? B.a_keep + 1 : A.T;
+                        if (gdn_bank_flip) {
+                            const int sb = 1 - committed_bank[(size_t) st];
+                            spec_bank[(size_t) st] = sb;
+                            VF(st, A).set_gdn_commit_banks(committed_bank[(size_t) st], sb);
+                        }
                         if (!wait_df2_tap_before_launch(st, B.seq & 1, err) ||
-                            !VF(st, A).pl_commit_async(a_commit_n, err,
-                                                       !pl_overlap || !commit_no_flush) ||
-                            !snap_take(st, B.seq))
+                            !commit_front_stage(st, A, a_commit_n, !pl_overlap || !commit_no_flush, err) ||
+                            (!gdn_bank_flip && !snap_take(st, B.seq)))
                             return die(err.empty() ? std::string("the GDN snapshot failed") : err);
+                        if (gdn_bank_flip) VF(st, B).set_gdn_launch_bank(spec_bank[(size_t) st]);
                         if (st == 0) arm_pl_handoff_stage0(B.seq & 1, B.handoff_gen);
                         else if (osp_coherent_sync) VF(st, B).set_expected_handoff_gen(B.handoff_gen, B.handoff_gen);
-                        if (!VF(st, B).pl_launch(B.T, B.tok, B.p, err))
+                        if (!VF(st, B).pl_launch(B.T, B.tok, B.p, err, true, st == 0 ? B.t_main : 0))
                             return die(err.empty() ? std::string("the GDN snapshot failed") : err);
                         if (st == 0) {
                             spec_committed_w_seq = A.seq;
-                            spec_committed_keep = a_commit_n;
+                            spec_committed_keep = (A.alt_row > 0) ? 1 : a_commit_n;
+                            B.stage0_T = B.T;
+                            if (B.alt_n > 0) ++pl_alt_launched;
                         }
                         A.com |= 1u << st;
                         strata::core::pl_mark_front_launched(B.fl_mask, B.fl_next, st);
@@ -25325,20 +25624,21 @@ int main(int argc, char** argv) {
                             }
                             const int want_a_e = B.a_keep >= 0 ? B.a_keep : (A.T - 1);
                             if (B.launched && B.finished) {
+                                const int bm = w_main_T(B);
                                 bool reuse_c_likely = (lookup_run && B.lk && o.suffix_draft > 0 && pl_lookup_pon > 0.0f);
                                 if (!reuse_c_likely && (!df2_split_cont || df2_cont_reuse) && !B.lk && df2_chain_c &&
-                                    df2_q.off < df2_q.n && df2_q.pos0 + df2_q.off == B.p + B.T &&
-                                    B.p + B.T < o.max_context && df2_q.off - B.T + 1 >= 0) {
+                                    df2_q.off < df2_q.n && df2_q.pos0 + df2_q.off == B.p + bm &&
+                                    B.p + bm < o.max_context && df2_q.off - bm + 1 >= 0) {
                                     float p_on_c = 1.0f;
-                                    for (int j = df2_q.off - B.T + 1; j <= df2_q.off; ++j) p_on_c *= df2_q.pr[j];
+                                    for (int j = df2_q.off - bm + 1; j <= df2_q.off; ++j) p_on_c *= df2_q.pr[j];
                                     reuse_c_likely = df2_split_cont ? (cal_prob(p_on_c, false) >= df2_reuse_thr) : (p_on_c >= df2_hit_min);
                                 }
                                 const bool allow_spec_c = (df2_early_l36 == 2)
                                     ? (cal_prob(B.p_on, B.lk) >= 0.75f && !VF(0, B).in_flight())
                                     : (df2_early_l36 != 3);
                                 const bool want_cont_e = allow_spec_c && df2_split_cont && !reuse_c_likely &&
-                                                         B.T <= strata::core::Dflash2Drafter::kDrafts &&
-                                                         B.p + B.T < o.max_context;
+                                                         bm <= strata::core::Dflash2Drafter::kDrafts &&
+                                                         B.p + bm < o.max_context;
                                 const int rows_e = want_a_e + 1;
                                 if (!pl_df2_stage_taps(A, rows_e, err)) return die(err);
                                 df2.note_rows(A.tok, rows_e, A.p);
@@ -25511,7 +25811,71 @@ int main(int argc, char** argv) {
                     const bool last = nf || eos || produced_n >= cap_now() || stop_req.load();
                     if (!pl_overlap || last) std::fflush(stdout);
                     const int want_a = B.a_keep >= 0 ? B.a_keep : (A.T - 1);
-                    const bool on = !nf && B.launched && a == want_a && B.tok[0] == outp[(size_t) want_a];
+                    const bool match_a = !nf && B.launched && a == want_a;
+                    const int32_t a_bonus = match_a ? outp[(size_t) want_a] : -1;
+                    const bool on_primary = match_a && B.tok[0] == a_bonus;
+                    int hit_alt_r = -1;
+                    int hit_alt_row = 0;
+                    if (match_a && !on_primary && alt_roots_active) {
+                        const int b_tm = w_main_T(B);
+                        for (int r = 0; r < B.alt_n; ++r) {
+                            if (B.tok[b_tm + r] == a_bonus) {
+                                hit_alt_r = r;
+                                hit_alt_row = b_tm + r;
+                                break;
+                            }
+                        }
+                    }
+                    const bool on_alt = hit_alt_row > 0;
+                    const bool on = on_primary || on_alt;
+                    if (on_alt && !last) {
+                        ++pl_alt_hit;
+                        if (hit_alt_r >= 0 && hit_alt_r < 3) ++pl_alt_hit_r[hit_alt_r];
+                    }
+                    if (df2_topk_audit && !nf && B.launched) {
+                        ++aud_launched;
+                        if (B.audit_ok) {
+                            ++aud_ok;
+                            if (B.audit_tok[0] == B.tok[0]) ++aud_top1_eq;
+                            for (int bi = 0; bi < 4; ++bi) {
+                                if (B.audit_prob[1] >= kAudThr[bi]) ++aud_p2_trig[bi];
+                                if (B.audit_prob[2] >= kAudThr[bi]) ++aud_p3_trig[bi];
+                            }
+                        }
+                        if (on) {
+                            ++aud_on;
+                        } else {
+                            ++aud_rb;
+                            if (a == want_a) {
+                                ++aud_rb_bonus;
+                                const int32_t actual = outp[(size_t) want_a];
+                                if (B.audit_ok) {
+                                    int rank = -1;
+                                    for (int ri = 0; ri < 16; ++ri) {
+                                        if (B.audit_tok[ri] == actual) { rank = ri; break; }
+                                    }
+                                    if (rank == 1) {
+                                        ++aud_hit_top2;
+                                        for (int bi = 0; bi < 4; ++bi) {
+                                            if (B.audit_prob[1] >= kAudThr[bi]) ++aud_p2_hit[bi];
+                                        }
+                                    } else if (rank == 2) {
+                                        ++aud_hit_top3;
+                                        for (int bi = 0; bi < 4; ++bi) {
+                                            if (B.audit_prob[2] >= kAudThr[bi]) ++aud_p3_hit[bi];
+                                        }
+                                    } else if (rank == 3) {
+                                        ++aud_hit_top4;
+                                    }
+                                    if (rank >= 1 && rank < 16) ++aud_hit_top16;
+                                }
+                            } else if (a == 0) {
+                                ++aud_rb_first;
+                            } else {
+                                ++aud_rb_partial;
+                            }
+                        }
+                    }
                     if (B.made) {   // the gate's calibration: would B have been on the path, by its estimate p_on
                         const bool would = a == want_a && B.tok[0] == outp[(size_t) want_a];
                         const int bin = std::min(9, std::max(0, (int) (B.p_on * 10.0f)));
@@ -25534,7 +25898,9 @@ int main(int argc, char** argv) {
                         if (A.seq > 0 && !last && (!policy_spec_sep || !A.spec)) policy.observe(A.sfx || A.lk, A.T, a, A.sfx_match, now - last_verdict);
                         const double dt_v = now - last_verdict;
                         if (df2_split_ev_mode == 2 && !ev2_spec_fixed && A.seq > 0 && !last) {
-                            const float b_ref = (c == 0) ? (6.80f + 3.18f * (float) A.T) : (3.80f + 1.80f * (float) A.T);
+                            const float b_ref = (c == 0)
+                                                    ? (df2_ev2_w411 ? (9.80f + 1.80f * (float) A.T) : (6.80f + 3.18f * (float) A.T))
+                                                    : (df2_ev2_w411 ? (6.20f + 1.05f * (float) A.T) : (3.80f + 1.80f * (float) A.T));
                             const float r_inst = std::clamp((float) dt_v / b_ref, 0.35f, 3.0f);
                             if (c == 0) ev2_fresh_scale = 0.90f * ev2_fresh_scale + 0.10f * r_inst;
                             else        ev2_s1_scale    = 0.90f * ev2_s1_scale    + 0.10f * r_inst;
@@ -25592,6 +25958,21 @@ int main(int argc, char** argv) {
                     if (!last && !ajob && !pl_adapt()) return die("an adaptive refill failed");
                     if (on && !last) {
                         ++pl_on;
+                        const bool b_was_alt_hit = on_alt;
+                        const int b_stage0_T = w_stage0_T(B);
+                        if (on_primary) {
+                            B.T = w_main_T(B);
+                            B.alt_n = 0;
+                            B.alt_row = 0;
+                            V1(B).set_handoff_slice(b_stage0_T > B.T ? b_stage0_T : 0, 0);
+                        } else {
+                            B.tok[0] = a_bonus;
+                            B.T = 1;
+                            B.t_main = 1;
+                            B.alt_n = 0;
+                            B.alt_row = hit_alt_row;
+                            V1(B).set_handoff_slice(b_stage0_T, hit_alt_row);
+                        }
                         // A lookup's continuation (B) was on the path: the window behind it comes from the same lookup -
                         // what followed the earlier occurrence, past B's drafts - and waits for no chain, so a copied
                         // stretch runs window behind window, each as long as a lookup window may be.  The drafter only
@@ -25629,9 +26010,9 @@ int main(int argc, char** argv) {
                         if (df2_pipe_req) {
 #if defined(STRATA_HAVE_DFLASH2)
                             if (!A.early_df2_started) df2.note_rows(A.tok, a + 1, A.p);
-                            if (nB.made || (df2_split_cont && !df2_cont_reuse)) df2_q.clear();
-                            if ((!df2_split_cont || df2_cont_reuse) && !nB.made && !B.lk && df2_chain_c && df2_q.off < df2_q.n &&
-                                df2_q.pos0 + df2_q.off == B.p + B.T && B.p + B.T < o.max_context &&
+                            if (b_was_alt_hit || nB.made || (df2_split_cont && !df2_cont_reuse)) df2_q.clear();
+                            if (!b_was_alt_hit && (!df2_split_cont || df2_cont_reuse) && !nB.made && !B.lk && df2_chain_c &&
+                                df2_q.off < df2_q.n && df2_q.pos0 + df2_q.off == B.p + B.T && B.p + B.T < o.max_context &&
                                 df2_q.off - B.T + 1 >= 0) {
                                 float p_on_c = 1.0f;
                                 for (int j = df2_q.off - B.T + 1; j <= df2_q.off; ++j) p_on_c *= df2_q.pr[j];
@@ -25640,22 +26021,31 @@ int main(int argc, char** argv) {
                                     nB.seq = B.seq + 1;
                                     nB.p = B.p + B.T;
                                     const int b_cap_lim = df2_split_b_cap > 0 ? df2_split_b_cap : S_mtp;
-                                    const int c_cap = std::min<int>({S_mtp, b_cap_lim, df2_q.n - df2_q.off, (int) (o.max_context - nB.p)});
+                                    const int nb_row = df2_q.off;
+                                    const int c_cap = std::min<int>({S_mtp, b_cap_lim, df2_q.n - nb_row, (int) (o.max_context - nB.p)});
                                     if (c_cap >= 1) {
-                                        nB.tok[0] = df2_q.d[df2_q.off];
+                                        nB.tok[0] = df2_q.d[nb_row];
                                         const float c_conf = df2_split_b_conf >= 0.0f ? df2_split_b_conf : (float) o.draft_conf;
-                                        nB.T = df2_conf_len(df2_q.off + 1, c_cap, c_conf);
+                                        nB.T = df2_conf_len(nb_row + 1, c_cap, c_conf);
                                         for (int i = 1; i < nB.T; ++i) {
-                                            nB.tok[i] = df2_q.d[df2_q.off + i];
-                                            nB.prob[i - 1] = df2_q.pr[df2_q.off + i];
+                                            nB.tok[i] = df2_q.d[nb_row + i];
+                                            nB.prob[i - 1] = df2_q.pr[nb_row + i];
                                         }
-                                        df2_q.off += nB.T;
                                         nB.p_on = p_on_c;
                                         nB.row = cal_row(nB.p_on, false);
                                         nB.go = true;
-                                        if (force_miss > 0 && ++pl_fm % force_miss == 0) nB.tok[0] = nB.tok[0] == 0 ? 1 : 0;
+                                        const bool fm_hit = force_miss > 0 && ++pl_fm % force_miss == 0;
+                                        if (fm_hit) nB.tok[0] = nB.tok[0] == 0 ? 1 : 0;
                                         nB.ready = true;
                                         nB.made = true;
+                                        if (!fm_hit) {
+                                            const float p_reach_c = df2_q.pr[nb_row] > 1e-6f
+                                                ? std::min(1.0f, p_on_c / df2_q.pr[nb_row])
+                                                : 0.0f;
+                                            attach_alt_roots(nB, df2_q.alt_d + nb_row * 3, df2_q.alt_pr + nb_row * 3,
+                                                             p_reach_c, false, false, false, gate_pass);
+                                        }
+                                        df2_q.off = nb_row + w_main_T(nB);
                                     }
                                 }
                             }
@@ -25665,8 +26055,17 @@ int main(int argc, char** argv) {
                             if (!defer_tap_stage && !A.early_df2_started && !pl_df2_stage_taps(A, a + 1, err))
                                 return die(err);
                             if (!pl_overlap) {
-                                for (int st = 0; st < pl_nf; ++st)
-                                    if ((A.com & (1u << st)) == 0 && !VF(st, A).pl_commit_async(a + 1, err)) return die(err);
+                                for (int st = 0; st < pl_nf; ++st) {
+                                    if ((A.com & (1u << st)) != 0) {
+                                        if (gdn_bank_flip && spec_bank[(size_t) st] >= 0) {
+                                            committed_bank[(size_t) st] = spec_bank[(size_t) st];
+                                            spec_bank[(size_t) st] = -1;
+                                        }
+                                        continue;
+                                    }
+                                    if (gdn_bank_flip) VF(st, A).set_gdn_commit_banks(committed_bank[(size_t) st], committed_bank[(size_t) st]);
+                                    if (!commit_front_stage(st, A, a + 1, true, err)) return die(err);
+                                }
                             } else {
                                 // Parity/stream safety proof for defer_tap_stage (STRATA_OSP_LAUNCH_ORDER_V2=1):
                                 // - V1(A).pl_commit_async writes only GDN/QSA state on pl_stream[n_stages - 1] and never
@@ -25690,14 +26089,23 @@ int main(int argc, char** argv) {
                                     if (need_l1 && !launch_l1_sync()) return die(err);
                                 }
                                 if (need_l1) std::fflush(stdout);
-                                for (int st = 0; st < pl_nf; ++st)
-                                    if ((A.com & (1u << st)) == 0 && !VF(st, A).pl_commit_async(a + 1, err, !commit_no_flush)) {
+                                for (int st = 0; st < pl_nf; ++st) {
+                                    if ((A.com & (1u << st)) != 0) {
+                                        if (gdn_bank_flip && spec_bank[(size_t) st] >= 0) {
+                                            committed_bank[(size_t) st] = spec_bank[(size_t) st];
+                                            spec_bank[(size_t) st] = -1;
+                                        }
+                                        continue;
+                                    }
+                                    if (gdn_bank_flip) VF(st, A).set_gdn_commit_banks(committed_bank[(size_t) st], committed_bank[(size_t) st]);
+                                    if (!commit_front_stage(st, A, a + 1, !commit_no_flush, err)) {
                                         if (need_l1 && async_l1_on && !async_l1_defer_on) {
                                             std::string ign;
                                             (void) async_l1.wait(ign);
                                         }
                                         return die(err);
                                     }
+                                }
                                 if (defer_tap_stage && !A.early_df2_started) {
                                     if (need_l1 && async_l1_on) {
                                         l1_pending = false;
@@ -25715,7 +26123,7 @@ int main(int argc, char** argv) {
                                                          B.T <= strata::core::Dflash2Drafter::kDrafts &&
                                                          B.p + B.T < o.max_context;
                             if (A.early_df2_started && A.early_df2_kind == 1) {
-                                if (!want_cont_draft) {
+                                if (!want_cont_draft || b_was_alt_hit) {
                                     int32_t d_ign[strata::core::Dflash2Drafter::kDrafts];
                                     float p_ign[strata::core::Dflash2Drafter::kDrafts];
                                     if (!df2.draft_finish(d_ign, p_ign, err)) {
@@ -25737,6 +26145,15 @@ int main(int argc, char** argv) {
                                     pl_df2_draft_live = false;
                                     chain_kind = 0;
                                     prev_chain_ready = 0;
+                                    if (want_cont_draft && b_was_alt_hit) {
+                                        if (!df2.draft_block_launch(B.p, B.tok[0], err)) {
+                                            if (pl_overlap && need_l1 && async_l1_on && !async_l1_defer_on && !l1_waited) {
+                                                std::string ign;
+                                                (void) async_l1.wait(ign);
+                                            }
+                                            return die(err);
+                                        }
+                                    }
                                 } else {
                                     df2_hsel_pending_slot = A.early_hsel_slot;
                                 }
@@ -25778,7 +26195,7 @@ int main(int argc, char** argv) {
                                 tre("L1", B.seq, B.T);
                             }
                             if (want_cont_draft) {
-                                if (!(A.early_df2_started && A.early_df2_kind == 1)) {
+                                if (!(A.early_df2_started && A.early_df2_kind == 1) || b_was_alt_hit) {
                                     pl_df2_draft_live = true;
                                     ++pl_chains;
                                     pl_steps += strata::core::Dflash2Drafter::kDrafts;
@@ -25801,9 +26218,9 @@ int main(int argc, char** argv) {
                                         B_prestage_prev[0] = prev[0];
                                         B_prestage_prev[1] = prev[1];
                                     } else {
-                                        if (!VF(0, nB).in_flight() && !VF(0, nB).prestage(nB.T, nB.tok, nB.p, prev, err))
+                                        if (!VF(0, nB).in_flight() && !VF(0, nB).prestage(nB.T, nB.tok, nB.p, prev, err, nB.t_main))
                                             return die(err);
-                                        if (pl_overlap && !l1_pending && !V1(nB).in_flight() && !V1(nB).prestage(nB.T, nB.tok, nB.p, prev, err))
+                                        if (pl_overlap && !l1_pending && !V1(nB).in_flight() && !V1(nB).prestage(w_main_T(nB), nB.tok, nB.p, prev, err))
                                             return die(err);
                                     }
                                 }
@@ -25855,8 +26272,17 @@ int main(int argc, char** argv) {
                             early_used = false;
                             // A accepted whole: its commit on the front stages B has not reached yet (B, now A, runs there
                             // after it)
-                            for (int st = 0; st < pl_nf; ++st)
-                                if ((A.com & (1u << st)) == 0 && !VF(st, A).pl_commit_async(a + 1, err)) return die(err);
+                            for (int st = 0; st < pl_nf; ++st) {
+                                if ((A.com & (1u << st)) != 0) {
+                                    if (gdn_bank_flip && spec_bank[(size_t) st] >= 0) {
+                                        committed_bank[(size_t) st] = spec_bank[(size_t) st];
+                                        spec_bank[(size_t) st] = -1;
+                                    }
+                                    continue;
+                                }
+                                if (gdn_bank_flip) VF(st, A).set_gdn_commit_banks(committed_bank[(size_t) st], committed_bank[(size_t) st]);
+                                if (!commit_front_stage(st, A, a + 1, true, err)) return die(err);
+                            }
                             A = B;
                             B = nB;
                         } else {
@@ -25894,14 +26320,23 @@ int main(int argc, char** argv) {
                                 }
                                 const bool ch_ok = launch_chain1();
                                 if (need_l1) std::fflush(stdout);
-                                for (int st = 0; st < pl_nf; ++st)
-                                    if ((A.com & (1u << st)) == 0 && !VF(st, A).pl_commit_async(a + 1, err, !commit_no_flush)) {
+                                for (int st = 0; st < pl_nf; ++st) {
+                                    if ((A.com & (1u << st)) != 0) {
+                                        if (gdn_bank_flip && spec_bank[(size_t) st] >= 0) {
+                                            committed_bank[(size_t) st] = spec_bank[(size_t) st];
+                                            spec_bank[(size_t) st] = -1;
+                                        }
+                                        continue;
+                                    }
+                                    if (gdn_bank_flip) VF(st, A).set_gdn_commit_banks(committed_bank[(size_t) st], committed_bank[(size_t) st]);
+                                    if (!commit_front_stage(st, A, a + 1, !commit_no_flush, err)) {
                                         if (need_l1 && !async_l1_defer_on) {
                                             std::string ign;
                                             (void) async_l1.wait(ign);
                                         }
                                         return die(err);
                                     }
+                                }
                                 if (!need_l1 && !V1(A).pl_commit_async(a + 1, err, false)) return die(err);
                                 front_done = true;
                                 if (need_l1 && !async_l1_defer_on) {
@@ -25931,8 +26366,17 @@ int main(int argc, char** argv) {
                             early_used = false;
                             // A accepted: commit any front stages B did not run on yet (with B.a_keep == a, a + 1 == B.a_keep + 1)
                             if (!front_done) {
-                                for (int st = 0; st < pl_nf; ++st)
-                                    if ((A.com & (1u << st)) == 0 && !VF(st, A).pl_commit_async(a + 1, err, !commit_no_flush)) return die(err);
+                                for (int st = 0; st < pl_nf; ++st) {
+                                    if ((A.com & (1u << st)) != 0) {
+                                        if (gdn_bank_flip && spec_bank[(size_t) st] >= 0) {
+                                            committed_bank[(size_t) st] = spec_bank[(size_t) st];
+                                            spec_bank[(size_t) st] = -1;
+                                        }
+                                        continue;
+                                    }
+                                    if (gdn_bank_flip) VF(st, A).set_gdn_commit_banks(committed_bank[(size_t) st], committed_bank[(size_t) st]);
+                                    if (!commit_front_stage(st, A, a + 1, !commit_no_flush, err)) return die(err);
+                                }
                             }
                             A = B;
                             B = nB;
@@ -25946,7 +26390,10 @@ int main(int argc, char** argv) {
                     } else if (!last) {
                         if (!pl_overlap) {
                             for (int st = 0; st < pl_nf; ++st)
-                                if ((A.com & (1u << st)) == 0 && !VF(st, A).pl_commit_async(a + 1, err)) return die(err);
+                                if ((A.com & (1u << st)) == 0) {
+                                    if (gdn_bank_flip) VF(st, A).set_gdn_commit_banks(committed_bank[(size_t) st], committed_bank[(size_t) st]);
+                                    if (!commit_front_stage(st, A, a + 1, true, err)) return die(err);
+                                }
                         }
                         if (B.launched) {   // a wrong guess (or the end): undo each front stage once it has stopped
                             doomed = true;
@@ -26065,9 +26512,12 @@ int main(int argc, char** argv) {
                                     (void) async_l1.wait(ign);
                                 };
                                 for (int st = 0; st < pl_nf; ++st)
-                                    if ((A.com & (1u << st)) == 0 && !VF(st, A).pl_commit_async(a + 1, err, true)) {
-                                        wait_l1_on_err();
-                                        return false;
+                                    if ((A.com & (1u << st)) == 0) {
+                                        if (gdn_bank_flip) VF(st, A).set_gdn_commit_banks(committed_bank[(size_t) st], committed_bank[(size_t) st]);
+                                        if (!commit_front_stage(st, A, a + 1, true, err)) {
+                                            wait_l1_on_err();
+                                            return false;
+                                        }
                                     }
                                 bool undo_prog = false;
                                 if (!undo_ready_stages(undo_prog)) {
@@ -26140,21 +26590,23 @@ int main(int argc, char** argv) {
                                                 }
                                             }
                                         }
-                                        nA.ready = true;
-                                        nA.eager_tx = true;
-                                        nA.eager_t1 = (nA.T == 1);
-                                        if (!stage0_free) {
-                                            deferred_eager_tx = true;
-                                        } else if (osp_launch_order_v2 >= 2) {
-                                            A = nA;
-                                            eager_launched = true;
-                                            bool eager_prog = false;
-                                            const bool launch_ok = (pl_overlap && !overlap_l1_deferred)
-                                                ? launch_a_ready(eager_prog)
-                                                : launch_a_front(eager_prog);
-                                            if (!launch_ok) {
-                                                if (overlap_l1_deferred) { std::string ign; (void) async_l1.wait(ign); }
-                                                return die(err);
+                                        if (nA.T >= df2_eager_tx_min_t) {
+                                            nA.ready = true;
+                                            nA.eager_tx = true;
+                                            nA.eager_t1 = (nA.T == 1);
+                                            if (!stage0_free) {
+                                                deferred_eager_tx = true;
+                                            } else if (osp_launch_order_v2 >= 2) {
+                                                A = nA;
+                                                eager_launched = true;
+                                                bool eager_prog = false;
+                                                const bool launch_ok = (pl_overlap && !overlap_l1_deferred)
+                                                    ? launch_a_ready(eager_prog)
+                                                    : launch_a_front(eager_prog);
+                                                if (!launch_ok) {
+                                                    if (overlap_l1_deferred) { std::string ign; (void) async_l1.wait(ign); }
+                                                    return die(err);
+                                                }
                                             }
                                         }
                                     }
@@ -26257,9 +26709,12 @@ int main(int argc, char** argv) {
                                 (void) async_l1.wait(ign);
                             };
                             for (int st = 0; st < pl_nf; ++st)
-                                if ((A.com & (1u << st)) == 0 && !VF(st, A).pl_commit_async(a + 1, err, true)) {
-                                    wait_l1_on_err();
-                                    return die(err);
+                                if ((A.com & (1u << st)) == 0) {
+                                    if (gdn_bank_flip) VF(st, A).set_gdn_commit_banks(committed_bank[(size_t) st], committed_bank[(size_t) st]);
+                                    if (!commit_front_stage(st, A, a + 1, true, err)) {
+                                        wait_l1_on_err();
+                                        return die(err);
+                                    }
                                 }
                             bool undo_prog = false;
                             if (!undo_ready_stages(undo_prog)) {
@@ -26337,7 +26792,10 @@ int main(int argc, char** argv) {
                         // the front stages B never ran on take A's real commit now; those it did run on are undone
                         // per stage once D stops there
                         for (int st = 0; st < pl_nf; ++st)
-                            if ((A.com & (1u << st)) == 0 && !VF(st, A).pl_commit_async(a + 1, err)) return die(err);
+                            if ((A.com & (1u << st)) == 0) {
+                                if (gdn_bank_flip) VF(st, A).set_gdn_commit_banks(committed_bank[(size_t) st], committed_bank[(size_t) st]);
+                                if (!commit_front_stage(st, A, a + 1, true, err)) return die(err);
+                            }
                         if (B.launched) {   // the end: undo each front stage D ran once it has stopped
                             doomed = true;
                             D = B;
@@ -26360,6 +26818,22 @@ int main(int argc, char** argv) {
                 }
                 settle_l1 = nullptr;
                 pl_drain();   // nothing in flight: both stages' commits and the drafter have landed
+                if (gdn_bank_flip) {
+                    for (int st = 0; st < pl_nf; ++st) {
+                        if (committed_bank[(size_t) st] == 1) {
+                            PlSnap& sn = pl_snaps[(size_t) st];
+                            const strata::core::OnDevice on(sn.dev);
+                            if (cudaMemcpyAsync(sn.state, sn.buf[0], sn.bytes, cudaMemcpyDeviceToDevice, pl_stream[(size_t) st]) != cudaSuccess ||
+                                cudaStreamSynchronize(pl_stream[(size_t) st]) != cudaSuccess) {
+                                return die("canonicalizing the GDN bank state failed");
+                            }
+                            committed_bank[(size_t) st] = 0;
+                        }
+                        spec_bank[(size_t) st] = -1;
+                        stage_ver_p(st, 0).reset_gdn_banks();
+                        stage_ver_p(st, 1).reset_gdn_banks();
+                    }
+                }
                 strata::core::diag_pipeline_fn().store(nullptr);
                 if (pl_adapt_thr.joinable()) pl_adapt_thr.join();   // its copies waited only for finished work
                 adapt_fence = nullptr;
@@ -26406,6 +26880,28 @@ int main(int argc, char** argv) {
                                  cls_n[0], avg(cls_ms[0], cls_n[0]), avg(cls_tok[0], cls_n[0]), cls_n[1],
                                  avg(cls_ms[1], cls_n[1]), avg(cls_tok[1], cls_n[1]), (long long) pl_disagree,
                                  (long long) pl_late);
+                    if (alt_roots_active) {
+                        std::fprintf(stderr, "strata osp alt-roots: launched=%lld hit=%lld rescued=%lld r=[%lld,%lld,%lld]\n",
+                                     (long long) pl_alt_launched, (long long) pl_alt_hit, (long long) pl_alt_rescued,
+                                     (long long) pl_alt_hit_r[0], (long long) pl_alt_hit_r[1], (long long) pl_alt_hit_r[2]);
+                    }
+                    if (df2_topk_audit) {
+                        std::fprintf(stderr, "strata topk_audit: launched=%lld ok=%lld top1_eq=%lld on=%lld rb=%lld [bonus=%lld partial=%lld first=%lld] | hits: top2=%lld top3=%lld top4=%lld top16=%lld\n",
+                                     (long long) aud_launched, (long long) aud_ok, (long long) aud_top1_eq,
+                                     (long long) aud_on, (long long) aud_rb, (long long) aud_rb_bonus,
+                                     (long long) aud_rb_partial, (long long) aud_rb_first,
+                                     (long long) aud_hit_top2, (long long) aud_hit_top3,
+                                     (long long) aud_hit_top4, (long long) aud_hit_top16);
+                        std::fprintf(stderr, "strata topk_audit_thr: p2[>=0.08:%lld/%lld >=0.12:%lld/%lld >=0.18:%lld/%lld >=0.25:%lld/%lld] p3[>=0.08:%lld/%lld >=0.12:%lld/%lld >=0.18:%lld/%lld >=0.25:%lld/%lld]\n",
+                                     (long long) aud_p2_hit[0], (long long) aud_p2_trig[0],
+                                     (long long) aud_p2_hit[1], (long long) aud_p2_trig[1],
+                                     (long long) aud_p2_hit[2], (long long) aud_p2_trig[2],
+                                     (long long) aud_p2_hit[3], (long long) aud_p2_trig[3],
+                                     (long long) aud_p3_hit[0], (long long) aud_p3_trig[0],
+                                     (long long) aud_p3_hit[1], (long long) aud_p3_trig[1],
+                                     (long long) aud_p3_hit[2], (long long) aud_p3_trig[2],
+                                     (long long) aud_p3_hit[3], (long long) aud_p3_trig[3]);
+                    }
                     if (df2_pipe_req) {
 #if defined(STRATA_HAVE_DFLASH2)
                         std::fprintf(stderr, "strata pipeline: DFlash2 on CUDA%d: %.3f ms/round (%.1f ms gpu, %.1f ms ctx across %lld rounds)\n",

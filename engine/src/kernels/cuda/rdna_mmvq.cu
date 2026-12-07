@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <thread>
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
@@ -3444,21 +3445,7 @@ bool rdna_q6k_repack_pair2(const void* w1, const void* w2, const void* xq, float
     return true;
 }
 
-bool run_rdna_mmvq_v2_selftest_once(cudaStream_t call_stream) {
-    if (!rdna_mmvq_v2_on()) return false;
-    int dev = -1;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
-        (void) cudaGetLastError();
-        return false;
-    }
-    const int cached = g_rdna_mmvq_v2_st_state[dev].load(std::memory_order_acquire);
-    if (cached != 0) return cached == 2;
-
-    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(call_stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
-        return false;
-    }
-
+bool run_rdna_mmvq_v2_selftest_body(int dev) {
     std::lock_guard<std::mutex> lk(g_rdna_mmvq_v2_st_mu);
     const int again = g_rdna_mmvq_v2_st_state[dev].load(std::memory_order_acquire);
     if (again != 0) return again == 2;
@@ -3725,6 +3712,1354 @@ bool run_rdna_mmvq_v2_selftest_once(cudaStream_t call_stream) {
     return true;
 }
 
+bool run_rdna_mmvq_v2_selftest_once(cudaStream_t call_stream) {
+    if (!rdna_mmvq_v2_on()) return false;
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    const int cached = g_rdna_mmvq_v2_st_state[dev].load(std::memory_order_acquire);
+    if (cached != 0) return cached == 2;
+
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    const cudaError_t cap_err = cudaStreamIsCapturing(call_stream, &cap);
+    if (cap_err != cudaSuccess) (void) cudaGetLastError();
+    const bool capturing = (cap_err == cudaSuccess && cap != cudaStreamCaptureStatusNone);
+    if (!capturing) {
+        return run_rdna_mmvq_v2_selftest_body(dev);
+    }
+
+    // Isolate one-time selftest allocations/launches from thread-local graph capture.
+    bool ok = false;
+    std::thread th([dev, &ok]() {
+        if (cudaSetDevice(dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return;
+        }
+        ok = run_rdna_mmvq_v2_selftest_body(dev);
+    });
+    th.join();
+    return ok;
+}
+
+// -----------------------------------------------------------------------------
+// STRATA_RDNA_DENSE_REPACK_W32=1 (opt-in, default 0, gfx1030 Wave32 only):
+// Non-overlapping 512B/Wave32 SoA side-buffers keyed by (dev, w_raw) for Q4_K (12)
+// and Q6_K (14), K in {2048, 4096}, T=1..8, single and pair2. Leaves raw weights untouched.
+// -----------------------------------------------------------------------------
+
+constexpr int kDenseTypeQ4K = 12;
+constexpr int kDenseTypeQ6K = 14;
+constexpr int kBB_Q4K = 144;
+
+bool dev_is_gfx1030_w32_dev(int dev) {
+    if (dev < 0 || dev >= 64) return false;
+    static std::atomic<int> ok[64]{};
+    int cached = ok[dev].load(std::memory_order_acquire);
+    if (cached == 0) {
+        int ws = 0;
+        const bool ws_ok = cudaDeviceGetAttribute(&ws, hipDeviceAttributeWarpSize, dev) == cudaSuccess;
+        if (!ws_ok) (void) cudaGetLastError();
+        cudaDeviceProp p{};
+        const bool prop_ok = cudaGetDeviceProperties(&p, dev) == cudaSuccess;
+        if (!prop_ok) (void) cudaGetLastError();
+        cached = (ws_ok && ws == 32 && prop_ok && p.warpSize == 32 && gfx_arch_is(p.gcnArchName, "gfx1030")) ? 2 : 1;
+        ok[dev].store(cached, std::memory_order_release);
+    }
+    return cached == 2;
+}
+
+bool rdna_dense_repack_w32_env_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_RDNA_DENSE_REPACK_W32");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+bool rdna_dense_repack_w32_nt_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_RDNA_DENSE_REPACK_W32_NT");
+        if (v == nullptr || v[0] == '\0') return true;
+        return std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+struct DenseRepackKey {
+    int dev = -1;
+    const void* ptr = nullptr;
+    bool operator==(const DenseRepackKey& o) const noexcept {
+        return dev == o.dev && ptr == o.ptr;
+    }
+};
+
+struct DenseRepackKeyHash {
+    std::size_t operator()(const DenseRepackKey& k) const noexcept {
+        const std::size_t h1 = std::hash<const void*>{}(k.ptr);
+        const std::size_t h2 = static_cast<std::size_t>(k.dev) * 0x9e3779b97f4a7c15ull;
+        return h1 ^ (h2 + (h1 << 6) + (h1 >> 2));
+    }
+};
+
+struct DenseRepackEntry {
+    void* buf = nullptr;
+    uint8_t* p0 = nullptr;  // Q4_K: qs, Q6_K: ql
+    uint8_t* p1 = nullptr;  // Q4_K: sm, Q6_K: qh
+    uint8_t* p2 = nullptr;  // Q4_K: dm, Q6_K: sc
+    uint8_t* p3 = nullptr;  // Q4_K: nullptr, Q6_K: d
+    int qtype = 0;
+    int n_out = 0;
+    int k_in = 0;
+    int dev = -1;
+};
+
+std::mutex g_dense_repack_w32_mu;
+std::unordered_map<DenseRepackKey, DenseRepackEntry, DenseRepackKeyHash>& dense_repack_w32_map() {
+    static auto* m = new std::unordered_map<DenseRepackKey, DenseRepackEntry, DenseRepackKeyHash>();
+    return *m;
+}
+std::atomic<bool> g_dense_repack_w32_any[64]{};
+std::atomic<bool> g_dense_repack_w32_any_global{false};
+std::atomic<bool> g_dense_repack_w32_disabled[64]{};
+std::atomic<int> g_dense_repack_w32_st_state[64]{};
+std::mutex g_dense_repack_w32_st_mu;
+thread_local bool g_dense_repack_w32_bypass = false;
+
+constexpr std::size_t dense_w32_align512(std::size_t n) {
+    return (n + 511u) & ~std::size_t(511);
+}
+
+__device__ __forceinline__ uint32_t dense_ld32_any(const uint8_t* p) {
+    if ((reinterpret_cast<std::uintptr_t>(p) & 1u) == 0u) {
+        return ld32_b2<false>(p);
+    }
+    return ld32u(p);
+}
+
+__device__ __forceinline__ uint16_t dense_ld16_any(const uint8_t* p) {
+    if ((reinterpret_cast<std::uintptr_t>(p) & 1u) == 0u) {
+        return *reinterpret_cast<const uint16_t*>(p);
+    }
+    return static_cast<uint16_t>(static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8));
+}
+
+__device__ __forceinline__ uint32_t rdna_dpp_xor8_u32(uint32_t v) {
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx906__) && !defined(__GFX9__)
+    return static_cast<uint32_t>(__builtin_amdgcn_update_dpp(
+        0, static_cast<int>(v), 0x168, 0xf, 0xf, false));
+#elif defined(__gfx906__) || defined(__GFX9__)
+    return static_cast<uint32_t>(__builtin_amdgcn_update_dpp(
+        0, static_cast<int>(v), 0x128, 0xf, 0xf, false));
+#else
+    return __shfl_xor_sync(0xffffffffu, v, 8);
+#endif
+}
+
+__device__ __forceinline__ void rdna_emit_q8_u16(
+        uint32_t val, int& idx, int& f, int* __restrict__ s_qs, uint16_t* __restrict__ s_d8_u16) {
+    if (f == 0) {
+        s_d8_u16[idx] = static_cast<uint16_t>(val & 0xffffu);
+    } else {
+        s_qs[idx * 8 + (f - 1)] = static_cast<int>(val);
+    }
+    idx += 28;
+    f += 4;
+    if (f >= 9) {
+        f -= 9;
+        ++idx;
+    }
+}
+
+template <int TOTAL_Q8>
+__device__ __forceinline__ void rdna_stage_q8_flat_u16(
+        const Q81* __restrict__ x, int* __restrict__ s_qs, uint16_t* __restrict__ s_d8_u16) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const STRATA_RDNA_AS1 uint32_t* xp = reinterpret_cast<const STRATA_RDNA_AS1 uint32_t*>(
+        rdna_to_as1(rdna_rfl_ptr(reinterpret_cast<const uint8_t*>(x))));
+    constexpr int kTotalDw = TOTAL_Q8 * 9;
+    constexpr int kFull = kTotalDw >> 8;
+    constexpr int kRem = kTotalDw & 255;
+    constexpr int kChunks4 = kFull >> 2;
+    constexpr int kLeft = kFull & 3;
+
+    int idx = tid / 9;
+    int f = tid - idx * 9;
+
+    if constexpr (kChunks4 > 0) {
+#pragma unroll 1
+        for (int ch = 0; ch < kChunks4; ++ch) {
+            const uint32_t base_dw = static_cast<uint32_t>(ch * 1024 + tid);
+            const uint32_t v0 = xp[base_dw + 0u];
+            const uint32_t v1 = xp[base_dw + 256u];
+            const uint32_t v2 = xp[base_dw + 512u];
+            const uint32_t v3 = xp[base_dw + 768u];
+            rdna_emit_q8_u16(v0, idx, f, s_qs, s_d8_u16);
+            rdna_emit_q8_u16(v1, idx, f, s_qs, s_d8_u16);
+            rdna_emit_q8_u16(v2, idx, f, s_qs, s_d8_u16);
+            rdna_emit_q8_u16(v3, idx, f, s_qs, s_d8_u16);
+        }
+    }
+    if constexpr (kLeft > 0 || kRem > 0) {
+        constexpr uint32_t kTailStart = static_cast<uint32_t>(kChunks4 * 1024);
+        const uint32_t tail_dw = kTailStart + static_cast<uint32_t>(tid);
+        const uint32_t t0 = (kLeft > 0 || (kLeft == 0 && tid < kRem)) ? xp[tail_dw] : 0u;
+        const uint32_t t1 = (kLeft > 1 || (kLeft == 1 && tid < kRem)) ? xp[tail_dw + 256u] : 0u;
+        const uint32_t t2 = (kLeft > 2 || (kLeft == 2 && tid < kRem)) ? xp[tail_dw + 512u] : 0u;
+        const uint32_t t3 = (kLeft == 3 && tid < kRem)                ? xp[tail_dw + 768u] : 0u;
+        if constexpr (kLeft > 0) {
+            rdna_emit_q8_u16(t0, idx, f, s_qs, s_d8_u16);
+        } else if constexpr (kRem > 0) {
+            if (tid < kRem) rdna_emit_q8_u16(t0, idx, f, s_qs, s_d8_u16);
+        }
+        if constexpr (kLeft > 1) {
+            rdna_emit_q8_u16(t1, idx, f, s_qs, s_d8_u16);
+        } else if constexpr (kLeft == 1 && kRem > 0) {
+            if (tid < kRem) rdna_emit_q8_u16(t1, idx, f, s_qs, s_d8_u16);
+        }
+        if constexpr (kLeft > 2) {
+            rdna_emit_q8_u16(t2, idx, f, s_qs, s_d8_u16);
+        } else if constexpr (kLeft == 2 && kRem > 0) {
+            if (tid < kRem) rdna_emit_q8_u16(t2, idx, f, s_qs, s_d8_u16);
+        }
+        if constexpr (kLeft == 3 && kRem > 0) {
+            if (tid < kRem) rdna_emit_q8_u16(t3, idx, f, s_qs, s_d8_u16);
+        }
+    }
+}
+
+template <int K_VAL>
+__global__ void __launch_bounds__(256) repack_q4k_dense_w32_kernel(
+        const uint8_t* __restrict__ w,
+        uint8_t* __restrict__ qs_out, uint8_t* __restrict__ sm_out, uint8_t* __restrict__ dm_out,
+        int n_out) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx906__) || defined(__GFX9__))
+    (void) w; (void) qs_out; (void) sm_out; (void) dm_out; (void) n_out;
+    return;
+#else
+    static_assert(K_VAL == 2048 || K_VAL == 4096, "repack_q4k_dense_w32_kernel supports K=2048,4096");
+    constexpr int kNsb = K_VAL / QK;
+    constexpr int kPassCnt = K_VAL / 1024;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const int row = static_cast<int>(blockIdx.x) * 8 + wave;
+
+    auto* qs_u4 = reinterpret_cast<uint4*>(qs_out);
+    auto* sm_u2 = reinterpret_cast<uint2*>(sm_out);
+    auto* dm_u4 = reinterpret_cast<uint4*>(dm_out);
+
+    if (row >= n_out) {
+#pragma unroll 1
+        for (int p = 0; p < kPassCnt; ++p) {
+            const std::size_t rp = static_cast<std::size_t>(row) * kPassCnt + p;
+            qs_u4[rp * 32u + static_cast<std::size_t>(lane)] = make_uint4(0u, 0u, 0u, 0u);
+            if ((lane & 3) == 0) {
+                sm_u2[rp * 8u + static_cast<std::size_t>(lane >> 2)] = make_uint2(0u, 0u);
+            }
+            if (lane == 0) {
+                dm_u4[rp] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        return;
+    }
+
+    const int l_half = lane >> 4;
+    const int sj = (lane & 15) >> 2;
+    const int qi = lane & 3;
+    const int jm = sj & 1;
+    const uint32_t hi = static_cast<uint32_t>(-static_cast<int32_t>(sj >= 2));
+    const int qs_off = 32 * sj + 4 * qi;
+    const uint8_t* w_row = w + static_cast<std::size_t>(row) * kNsb * kBB_Q4K;
+
+    auto unpack_scm = [jm, hi](const uint8_t* blk) -> uint32_t {
+        const uint32_t hy = dense_ld32_any(blk + 4);
+        const uint32_t hz = dense_ld32_any(blk + 8);
+        const uint32_t hw = dense_ld32_any(blk + 12);
+        const uint32_t s0 = (hy >> (16 * jm)) & 0xffffu;
+        const uint32_t s2 = (hz >> (16 * jm)) & 0xffffu;
+        const uint32_t s4 = (hw >> (16 * jm)) & 0xffffu;
+        const uint16_t aux0 = static_cast<uint16_t>(
+            ((s0 & 0x3f3fu) & ~hi) | ((((s4 >> 0) & 0x0f0fu) | ((s0 & 0xc0c0u) >> 2)) & hi));
+        const uint16_t aux1 = static_cast<uint16_t>(
+            ((s2 & 0x3f3fu) & ~hi) | ((((s4 >> 4) & 0x0f0fu) | ((s2 & 0xc0c0u) >> 2)) & hi));
+        return static_cast<uint32_t>(aux0) | (static_cast<uint32_t>(aux1) << 16);
+    };
+
+#pragma unroll 1
+    for (int p = 0; p < kPassCnt; ++p) {
+        const int kbxA_0 = (K_VAL == 2048) ? (4 * p) : (2 * p);
+        const int kbxB_0 = (K_VAL == 2048) ? (4 * p + 2) : (2 * p + 8);
+        const uint8_t* blkA = w_row + static_cast<std::size_t>(kbxA_0 + l_half) * kBB_Q4K;
+        const uint8_t* blkB = w_row + static_cast<std::size_t>(kbxB_0 + l_half) * kBB_Q4K;
+        const uint32_t v0A = dense_ld32_any(blkA + 16 + qs_off);
+        const uint32_t v1A = dense_ld32_any(blkA + 32 + qs_off);
+        const uint32_t v0B = dense_ld32_any(blkB + 16 + qs_off);
+        const uint32_t v1B = dense_ld32_any(blkB + 32 + qs_off);
+        const std::size_t rp = static_cast<std::size_t>(row) * kPassCnt + p;
+        qs_u4[rp * 32u + static_cast<std::size_t>(lane)] = make_uint4(v0A, v1A, v0B, v1B);
+        if ((lane & 3) == 0) {
+            sm_u2[rp * 8u + static_cast<std::size_t>(lane >> 2)] = make_uint2(unpack_scm(blkA), unpack_scm(blkB));
+        }
+        if (lane == 0) {
+            const uint8_t* blkA0 = w_row + static_cast<std::size_t>(kbxA_0) * kBB_Q4K;
+            const uint8_t* blkB0 = w_row + static_cast<std::size_t>(kbxB_0) * kBB_Q4K;
+            dm_u4[rp] = make_uint4(
+                dense_ld32_any(blkA0),
+                dense_ld32_any(blkB0),
+                dense_ld32_any(blkA0 + kBB_Q4K),
+                dense_ld32_any(blkB0 + kBB_Q4K));
+        }
+    }
+#endif
+}
+
+template <int K_VAL>
+__global__ void __launch_bounds__(256) repack_q6k_dense_w32_kernel(
+        const uint8_t* __restrict__ w,
+        uint8_t* __restrict__ ql_out, uint8_t* __restrict__ qh_out,
+        uint8_t* __restrict__ sc_out, uint8_t* __restrict__ d_out,
+        int n_out) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx906__) || defined(__GFX9__))
+    (void) w; (void) ql_out; (void) qh_out; (void) sc_out; (void) d_out; (void) n_out;
+    return;
+#else
+    static_assert(K_VAL == 2048 || K_VAL == 4096, "repack_q6k_dense_w32_kernel supports K=2048,4096");
+    constexpr int kNsb = K_VAL / QK;
+    constexpr int kPassCnt = K_VAL / 1024;
+    constexpr int kQhChunks = kPassCnt >> 1;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const int row = static_cast<int>(blockIdx.x) * 8 + wave;
+
+    auto* ql_u4 = reinterpret_cast<uint4*>(ql_out);
+    auto* qh_u4 = reinterpret_cast<uint4*>(qh_out);
+    auto* sc_u2 = reinterpret_cast<uint2*>(sc_out);
+    auto* d_u2 = reinterpret_cast<uint2*>(d_out);
+
+    if (row >= n_out) {
+#pragma unroll 1
+        for (int p = 0; p < kPassCnt; ++p) {
+            const std::size_t rp = static_cast<std::size_t>(row) * kPassCnt + p;
+            ql_u4[rp * 32u + static_cast<std::size_t>(lane)] = make_uint4(0u, 0u, 0u, 0u);
+            if ((lane & 3) == 0) {
+                sc_u2[rp * 8u + static_cast<std::size_t>(lane >> 2)] = make_uint2(0u, 0u);
+            }
+            if (lane == 0) {
+                d_u2[rp] = make_uint2(0u, 0u);
+            }
+        }
+#pragma unroll 1
+        for (int qhc = 0; qhc < kQhChunks; ++qhc) {
+            const std::size_t rqh = static_cast<std::size_t>(row) * kQhChunks + qhc;
+            qh_u4[rqh * 32u + static_cast<std::size_t>(lane)] = make_uint4(0u, 0u, 0u, 0u);
+        }
+        return;
+    }
+
+    auto sb_of = [](int p, int k) -> int {
+        if constexpr (K_VAL == 2048) {
+            return (p * 2) + ((k & 1) * 4) + (k >> 1);
+        } else {
+            return p + 4 * k;
+        }
+    };
+
+    const uint8_t* w_row = w + static_cast<std::size_t>(row) * kNsb * BB_Q6K;
+    const int half = lane >> 4;
+    const int b8 = (lane >> 3) & 1;
+    const int qi = lane & 7;
+    const int iqh = 8 * half + qi;
+    const int sc_g = lane >> 2;
+    const int sc_half = sc_g >> 2;
+    const int sc_b = sc_g & 3;
+
+#pragma unroll 1
+    for (int p = 0; p < kPassCnt; ++p) {
+        const uint8_t* s0 = w_row + static_cast<std::size_t>(sb_of(p, 0)) * BB_Q6K;
+        const uint8_t* s1 = w_row + static_cast<std::size_t>(sb_of(p, 1)) * BB_Q6K;
+        const uint8_t* s2 = w_row + static_cast<std::size_t>(sb_of(p, 2)) * BB_Q6K;
+        const uint8_t* s3 = w_row + static_cast<std::size_t>(sb_of(p, 3)) * BB_Q6K;
+        const std::size_t rp = static_cast<std::size_t>(row) * kPassCnt + p;
+        ql_u4[rp * 32u + static_cast<std::size_t>(lane)] = make_uint4(
+            dense_ld32_any(s0 + 4 * lane),
+            dense_ld32_any(s1 + 4 * lane),
+            dense_ld32_any(s2 + 4 * lane),
+            dense_ld32_any(s3 + 4 * lane));
+        if ((lane & 3) == 0) {
+            const int o0 = 192 + 8 * sc_half + sc_b;
+            const int o1 = o0 + 4;
+            const uint32_t sc0_p = static_cast<uint32_t>(s0[o0]) |
+                                   (static_cast<uint32_t>(s1[o0]) << 8) |
+                                   (static_cast<uint32_t>(s2[o0]) << 16) |
+                                   (static_cast<uint32_t>(s3[o0]) << 24);
+            const uint32_t sc1_p = static_cast<uint32_t>(s0[o1]) |
+                                   (static_cast<uint32_t>(s1[o1]) << 8) |
+                                   (static_cast<uint32_t>(s2[o1]) << 16) |
+                                   (static_cast<uint32_t>(s3[o1]) << 24);
+            sc_u2[rp * 8u + static_cast<std::size_t>(sc_g)] = make_uint2(sc0_p, sc1_p);
+        }
+        if (lane == 0) {
+            const uint32_t d01 = static_cast<uint32_t>(dense_ld16_any(s0 + 208)) |
+                                 (static_cast<uint32_t>(dense_ld16_any(s1 + 208)) << 16);
+            const uint32_t d23 = static_cast<uint32_t>(dense_ld16_any(s2 + 208)) |
+                                 (static_cast<uint32_t>(dense_ld16_any(s3 + 208)) << 16);
+            d_u2[rp] = make_uint2(d01, d23);
+        }
+    }
+
+#pragma unroll 1
+    for (int qhc = 0; qhc < kQhChunks; ++qhc) {
+        const int p_qh = 2 * qhc + b8;
+        const uint8_t* s0 = w_row + static_cast<std::size_t>(sb_of(p_qh, 0)) * BB_Q6K;
+        const uint8_t* s1 = w_row + static_cast<std::size_t>(sb_of(p_qh, 1)) * BB_Q6K;
+        const uint8_t* s2 = w_row + static_cast<std::size_t>(sb_of(p_qh, 2)) * BB_Q6K;
+        const uint8_t* s3 = w_row + static_cast<std::size_t>(sb_of(p_qh, 3)) * BB_Q6K;
+        const std::size_t rqh = static_cast<std::size_t>(row) * kQhChunks + qhc;
+        qh_u4[rqh * 32u + static_cast<std::size_t>(lane)] = make_uint4(
+            dense_ld32_any(s0 + 128 + 4 * iqh),
+            dense_ld32_any(s1 + 128 + 4 * iqh),
+            dense_ld32_any(s2 + 128 + 4 * iqh),
+            dense_ld32_any(s3 + 128 + 4 * iqh));
+    }
+#endif
+}
+
+template <int NC, int K_VAL, bool SET_ONLY>
+__device__ __forceinline__ void q4k_dense_eval_half(
+        uint32_t v0, uint32_t v1, uint32_t scm, uint32_t dm_u32, int q8_off, int qi,
+        const int* __restrict__ s_qs, const uint32_t* __restrict__ s_d8_u32,
+        const uint32_t* __restrict__ s_dot2_pk, const float* __restrict__ lhs,
+        float* __restrict__ dst, bool add_to_acc) {
+    constexpr int kXs = K_VAL / 32;
+    const int v0_lo = static_cast<int>(v0 & 0x0f0f0f0fu);
+    const int v1_lo = static_cast<int>(v1 & 0x0f0f0f0fu);
+    const int v0_hi = static_cast<int>((v0 >> 4) & 0x0f0f0f0fu);
+    const int v1_hi = static_cast<int>((v1 >> 4) & 0x0f0f0f0fu);
+    const int sc0 = static_cast<int>(scm & 0xffu);
+    const int sc1 = static_cast<int>((scm >> 8) & 0xffu);
+    const int m0  = static_cast<int>((scm >> 16) & 0xffu);
+    const int m1  = static_cast<int>(scm >> 24);
+    const float2 dmf = rdna_u32_to_half2_f2(dm_u32);
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        const int idx0 = c * kXs + q8_off;
+        const int q0l = s_qs[idx0 * 8 + qi];
+        const int q0h = s_qs[idx0 * 8 + qi + 4];
+        const int q1l = s_qs[(idx0 + 1) * 8 + qi];
+        const int q1h = s_qs[(idx0 + 1) * 8 + qi + 4];
+        const float2 d8f = rdna_u32_to_half2_f2(s_d8_u32[idx0 >> 1]);
+        const uint32_t dpk = s_dot2_pk[(idx0 >> 1) * 4 + qi];
+        const int dot2_0 = static_cast<int>(static_cast<int16_t>(dpk & 0xffffu));
+        const int dot2_1 = static_cast<int>(static_cast<int32_t>(dpk) >> 16);
+        const int dot1_0 = STRATA_DP4A(v1_lo, q0h, STRATA_DP4A(v0_lo, q0l, 0));
+        const int dot1_1 = STRATA_DP4A(v1_hi, q1h, STRATA_DP4A(v0_hi, q1l, 0));
+        float sumf_d = fmaf(d8f.x, static_cast<float>(__mul24(dot1_0, sc0)), 0.0f);
+        float sumf_m = fmaf(d8f.x, static_cast<float>(__mul24(dot2_0, m0)),  0.0f);
+        sumf_d       = fmaf(d8f.y, static_cast<float>(__mul24(dot1_1, sc1)), sumf_d);
+        sumf_m       = fmaf(d8f.y, static_cast<float>(__mul24(dot2_1, m1)),  sumf_m);
+        const float term = dmf.x * sumf_d - dmf.y * sumf_m;
+        if constexpr (SET_ONLY) {
+            dst[c] = term;
+        } else if constexpr (K_VAL == 2048) {
+            dst[c] = add_to_acc ? ((dst[c] + lhs[c]) + term) : (lhs[c] + term);
+        } else {
+            const float sp = lhs[c] + term;
+            dst[c] = add_to_acc ? (dst[c] + sp) : sp;
+        }
+    }
+}
+
+template <int NC, int K_VAL, bool NT>
+__global__ void __launch_bounds__(256, (NC <= 4) ? 4 : 3) rdna_q4k_dense_repack_w32_kernel(
+        const uint8_t* __restrict__ qs1, const uint8_t* __restrict__ sm1, const uint8_t* __restrict__ dm1,
+        const Q81* __restrict__ x, float* __restrict__ y1, int n_out1,
+        const uint8_t* __restrict__ qs2, const uint8_t* __restrict__ sm2, const uint8_t* __restrict__ dm2,
+        float* __restrict__ y2, int n_out2) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx906__) || defined(__GFX9__))
+    (void) qs1; (void) sm1; (void) dm1; (void) x; (void) y1; (void) n_out1;
+    (void) qs2; (void) sm2; (void) dm2; (void) y2; (void) n_out2;
+    return;
+#else
+    static_assert(NC >= 1 && NC <= 8, "rdna_q4k_dense_repack_w32_kernel supports NC=1..8");
+    static_assert(K_VAL == 2048 || K_VAL == 4096, "rdna_q4k_dense_repack_w32_kernel supports K=2048,4096");
+    constexpr int kXs = K_VAL / 32;
+    constexpr int kPassCnt = K_VAL / 1024;
+    constexpr int kSmVecs = (K_VAL == 2048) ? 64 : 128;
+
+    __shared__ alignas(16) int s_qs[NC * kXs * 8];
+    __shared__ alignas(16) uint16_t s_d8_u16[NC * kXs];
+    __shared__ alignas(16) uint32_t s_dot2_pk[NC * (kXs >> 1) * 4];
+    __shared__ alignas(16) uint4 s_sm_u4[kSmVecs];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const unsigned blocks_w1 = static_cast<unsigned>((n_out1 + 7) >> 3);
+    const bool in_w2 = (qs2 != nullptr) && (blockIdx.x >= blocks_w1);
+    const uint8_t* qs_p = rdna_rfl_ptr(in_w2 ? qs2 : qs1);
+    const uint8_t* sm_p = rdna_rfl_ptr(in_w2 ? sm2 : sm1);
+    const uint8_t* dm_p = rdna_rfl_ptr(in_w2 ? dm2 : dm1);
+    float* yp = reinterpret_cast<float*>(const_cast<uint8_t*>(
+        rdna_rfl_ptr(reinterpret_cast<const uint8_t*>(in_w2 ? y2 : y1))));
+    const int n_out_cur = rdna_rfl_i32(in_w2 ? n_out2 : n_out1);
+    const int blk_idx = rdna_rfl_i32(in_w2 ? static_cast<int>(blockIdx.x - blocks_w1) : static_cast<int>(blockIdx.x));
+    const int row = rdna_rfl_i32(blk_idx * 8 + wave);
+
+    rdna_u32x4_a16 sm_pre{};
+    if (tid < kSmVecs) {
+        const STRATA_RDNA_AS1 uint8_t* sm_blk = rdna_to_as1(
+            rdna_rfl_ptr(sm_p + static_cast<std::size_t>(blk_idx) * (static_cast<std::size_t>(kSmVecs) * 16u)));
+        const uint32_t sm_voff = static_cast<uint32_t>(tid) * 16u;
+        sm_pre = rdna_as1_ld_u32x4<NT>(reinterpret_cast<const STRATA_RDNA_AS1 rdna_u32x4_a16*>(sm_blk + sm_voff));
+    }
+    rdna_stage_q8_flat_u16<NC * kXs>(x, s_qs, s_d8_u16);
+    __syncthreads();
+
+    if (tid < kSmVecs) {
+        s_sm_u4[tid] = make_uint4(sm_pre.x, sm_pre.y, sm_pre.z, sm_pre.w);
+    }
+    constexpr int kTotalPairsX4 = (NC * kXs >> 1) * 4;
+#pragma unroll 1
+    for (int elem = tid; elem < kTotalPairsX4; elem += 256) {
+        const int p_pair = elem >> 2;
+        const int qi_loc = elem & 3;
+        const int b0 = p_pair * 16 + qi_loc;
+        const int d0 = STRATA_DP4A(0x01010101, s_qs[b0 + 4], STRATA_DP4A(0x01010101, s_qs[b0], 0));
+        const int d1 = STRATA_DP4A(0x01010101, s_qs[b0 + 12], STRATA_DP4A(0x01010101, s_qs[b0 + 8], 0));
+        s_dot2_pk[elem] = static_cast<uint32_t>(static_cast<uint16_t>(d0)) |
+                          (static_cast<uint32_t>(static_cast<uint16_t>(d1)) << 16);
+    }
+    __syncthreads();
+    if (row >= n_out_cur) return;
+
+    const auto* s_d8_u32 = reinterpret_cast<const uint32_t*>(s_d8_u16);
+    const auto* s_sm_u2 = reinterpret_cast<const uint2*>(s_sm_u4);
+
+    const int l_half = lane >> 4;
+    const int bq8_offset = 2 * ((lane & 15) >> 2);
+    const int qi = lane & 3;
+    const int sm_base_lds = (wave * kPassCnt) * 8 + (lane >> 2);
+
+    const STRATA_RDNA_AS1 uint8_t* qs_row = rdna_to_as1(
+        rdna_rfl_ptr(qs_p + static_cast<std::size_t>(row) * (static_cast<std::size_t>(kPassCnt) * 512u)));
+    const STRATA_RDNA_AS1 rdna_u32x4_a16* dm_row = reinterpret_cast<const STRATA_RDNA_AS1 rdna_u32x4_a16*>(
+        rdna_to_as1(rdna_rfl_ptr(dm_p + static_cast<std::size_t>(row) * (static_cast<std::size_t>(kPassCnt) * 16u))));
+    const uint32_t lane_voff = static_cast<uint32_t>(lane) * 16u;
+
+    float acc[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+
+    if constexpr (K_VAL == 2048) {
+        const rdna_u32x4_a16 qs0 = rdna_as1_ld_u32x4<NT>(
+            reinterpret_cast<const STRATA_RDNA_AS1 rdna_u32x4_a16*>(qs_row + lane_voff));
+        const rdna_u32x4_a16 qs1 = rdna_as1_ld_u32x4<NT>(
+            reinterpret_cast<const STRATA_RDNA_AS1 rdna_u32x4_a16*>(qs_row + lane_voff) + 32);
+        const rdna_u32x4_a16 dm0 = rdna_as1_ld_u32x4<false>(dm_row + 0);
+        const rdna_u32x4_a16 dm1 = rdna_as1_ld_u32x4<false>(dm_row + 1);
+
+        {
+            const uint2 sm0 = s_sm_u2[sm_base_lds];
+            const uint32_t dmA0 = l_half ? dm0.z : dm0.x;
+            const uint32_t dmB0 = l_half ? dm0.w : dm0.y;
+            float s0[NC];
+            q4k_dense_eval_half<NC, K_VAL, true>(
+                qs0.x, qs0.y, sm0.x, dmA0, l_half * 8 + bq8_offset, qi, s_qs, s_d8_u32, s_dot2_pk, nullptr, s0, false);
+            q4k_dense_eval_half<NC, K_VAL, false>(
+                qs0.z, qs0.w, sm0.y, dmB0, (2 + l_half) * 8 + bq8_offset, qi, s_qs, s_d8_u32, s_dot2_pk, s0, acc, false);
+        }
+        {
+            const uint2 sm1 = s_sm_u2[sm_base_lds + 8];
+            const uint32_t dmA1 = l_half ? dm1.z : dm1.x;
+            const uint32_t dmB1 = l_half ? dm1.w : dm1.y;
+            float s1[NC];
+            q4k_dense_eval_half<NC, K_VAL, true>(
+                qs1.x, qs1.y, sm1.x, dmA1, (4 + l_half) * 8 + bq8_offset, qi, s_qs, s_d8_u32, s_dot2_pk, nullptr, s1, false);
+            q4k_dense_eval_half<NC, K_VAL, false>(
+                qs1.z, qs1.w, sm1.y, dmB1, (6 + l_half) * 8 + bq8_offset, qi, s_qs, s_d8_u32, s_dot2_pk, s1, acc, true);
+        }
+    } else {
+        uint32_t qs_voff = lane_voff;
+        rdna_u32x4_a16 qs_cur = rdna_as1_ld_u32x4<NT>(
+            reinterpret_cast<const STRATA_RDNA_AS1 rdna_u32x4_a16*>(qs_row + qs_voff));
+        rdna_u32x4_a16 dm_cur = rdna_as1_ld_u32x4<false>(dm_row + 0);
+#pragma unroll 1
+        for (int p = 0; p < 4; ++p) {
+            rdna_u32x4_a16 qs_nxt{};
+            rdna_u32x4_a16 dm_nxt{};
+            if (p < 3) {
+                qs_nxt = rdna_as1_ld_u32x4<NT>(
+                    reinterpret_cast<const STRATA_RDNA_AS1 rdna_u32x4_a16*>(qs_row + qs_voff) + 32);
+                dm_nxt = rdna_as1_ld_u32x4<false>(dm_row + (p + 1));
+            }
+            const uint2 sm_p_u2 = s_sm_u2[sm_base_lds + p * 8];
+            const uint32_t dmA = l_half ? dm_cur.z : dm_cur.x;
+            const uint32_t dmB = l_half ? dm_cur.w : dm_cur.y;
+            const int q8A = (2 * p + l_half) * 8 + bq8_offset;
+            const int q8B = (2 * p + 8 + l_half) * 8 + bq8_offset;
+            float s_p[NC];
+            q4k_dense_eval_half<NC, K_VAL, true>(
+                qs_cur.x, qs_cur.y, sm_p_u2.x, dmA, q8A, qi, s_qs, s_d8_u32, s_dot2_pk, nullptr, s_p, false);
+            q4k_dense_eval_half<NC, K_VAL, false>(
+                qs_cur.z, qs_cur.w, sm_p_u2.y, dmB, q8B, qi, s_qs, s_d8_u32, s_dot2_pk, s_p, acc, p > 0);
+            if (p < 3) {
+                qs_cur = qs_nxt;
+                dm_cur = dm_nxt;
+                qs_voff += 512u;
+            }
+        }
+    }
+
+    constexpr int P = s26ts::pow2_ceil(NC);
+    float v[P];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) v[c] = acc[c];
+#pragma unroll
+    for (int c = NC; c < P; ++c) v[c] = 0.0f;
+    const float sum = s26ts::tsum<P>(v, lane);
+    const int c = s26ts::tsum_token<P>(lane);
+    if (lane == s26ts::tsum_lane<P>(c) && c < NC) {
+        yp[static_cast<std::size_t>(c) * n_out_cur + row] = sum;
+    }
+#endif
+}
+
+__device__ __forceinline__ float q6k_dense_eval_sb(
+        uint32_t vl, uint32_t vh_raw, int sc0, int sc1, int q8_idx, int qi, int vh_shift,
+        const int* __restrict__ s_qs, const uint16_t* __restrict__ s_d8_u16) {
+    const uint32_t vh = vh_raw >> vh_shift;
+    const int vi0 = sub32_bytes_fast((vl & 0x0f0f0f0fu) | ((vh << 4) & 0x30303030u));
+    const int vi1 = sub32_bytes_fast(((vl >> 4) & 0x0f0f0f0fu) | (vh & 0x30303030u));
+    const int u0 = s_qs[q8_idx * 8 + qi];
+    const int u1 = s_qs[(q8_idx + 2) * 8 + qi];
+    const float d8_0 = __half2float(__ushort_as_half(s_d8_u16[q8_idx]));
+    const float d8_1 = __half2float(__ushort_as_half(s_d8_u16[q8_idx + 2]));
+    const int dp0 = __mul24(STRATA_DP4A(vi0, u0, 0), sc0);
+    const int dp1 = __mul24(STRATA_DP4A(vi1, u1, 0), sc1);
+    const float sumf = fmaf(d8_0, static_cast<float>(dp0), 0.0f);
+    return fmaf(d8_1, static_cast<float>(dp1), sumf);
+}
+
+__device__ __forceinline__ float q6k_dense_eval_sb_unpacked(
+        int vi0, int vi1, int sc0, int sc1, int q8_idx, int qi,
+        const int* __restrict__ s_qs, const uint16_t* __restrict__ s_d8_u16) {
+    const int u0 = s_qs[q8_idx * 8 + qi];
+    const int u1 = s_qs[(q8_idx + 2) * 8 + qi];
+    const float d8_0 = __half2float(__ushort_as_half(s_d8_u16[q8_idx]));
+    const float d8_1 = __half2float(__ushort_as_half(s_d8_u16[q8_idx + 2]));
+    const int dp0 = __mul24(STRATA_DP4A(vi0, u0, 0), sc0);
+    const int dp1 = __mul24(STRATA_DP4A(vi1, u1, 0), sc1);
+    const float sumf = fmaf(d8_0, static_cast<float>(dp0), 0.0f);
+    return fmaf(d8_1, static_cast<float>(dp1), sumf);
+}
+
+__device__ __forceinline__ rdna_u32x4_a16 q6k_dense_resolve_qh(rdna_u32x4_a16 qhc_v, int b8, bool odd_pass) {
+    const bool swap = odd_pass ? (b8 == 0) : (b8 != 0);
+    rdna_u32x4_a16 r;
+    const uint32_t px = rdna_dpp_xor8_u32(qhc_v.x);
+    const uint32_t py = rdna_dpp_xor8_u32(qhc_v.y);
+    const uint32_t pz = rdna_dpp_xor8_u32(qhc_v.z);
+    const uint32_t pw = rdna_dpp_xor8_u32(qhc_v.w);
+    r.x = swap ? px : qhc_v.x;
+    r.y = swap ? py : qhc_v.y;
+    r.z = swap ? pz : qhc_v.z;
+    r.w = swap ? pw : qhc_v.w;
+    return r;
+}
+
+template <int NC, int K_VAL>
+__device__ __forceinline__ void q6k_dense_eval_pass(
+        int p, rdna_u32x4_a16 qlv, rdna_u32x4_a16 qhv, rdna_u32x2_a8 dv, uint2 scv,
+        int bq8_offset, int qi, int vh_shift,
+        const int* __restrict__ s_qs, const uint16_t* __restrict__ s_d8_u16,
+        float* __restrict__ acc) {
+    constexpr int kXs = K_VAL / 32;
+    const float2 df0 = rdna_u32_to_half2_f2(dv.x);
+    const float2 df1 = rdna_u32_to_half2_f2(dv.y);
+    const int s00 = static_cast<int>(static_cast<int8_t>(scv.x & 0xffu));
+    const int s10 = static_cast<int>(static_cast<int8_t>(scv.y & 0xffu));
+    const int s01 = static_cast<int>(static_cast<int8_t>((scv.x >> 8) & 0xffu));
+    const int s11 = static_cast<int>(static_cast<int8_t>((scv.y >> 8) & 0xffu));
+    const int s02 = static_cast<int>(static_cast<int8_t>((scv.x >> 16) & 0xffu));
+    const int s12 = static_cast<int>(static_cast<int8_t>((scv.y >> 16) & 0xffu));
+    const int s03 = static_cast<int>(static_cast<int8_t>(scv.x >> 24));
+    const int s13 = static_cast<int>(static_cast<int8_t>(scv.y >> 24));
+    if constexpr (K_VAL == 2048) {
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const int idx_base = c * kXs + (2 * p) * 8 + bq8_offset;
+            float sa = fmaf(df0.x, q6k_dense_eval_sb(qlv.x, qhv.x, s00, s10, idx_base, qi, vh_shift, s_qs, s_d8_u16), 0.0f);
+            sa       = fmaf(df0.y, q6k_dense_eval_sb(qlv.y, qhv.y, s01, s11, idx_base + 32, qi, vh_shift, s_qs, s_d8_u16), sa);
+            float sb_acc = fmaf(df1.x, q6k_dense_eval_sb(qlv.z, qhv.z, s02, s12, idx_base + 8, qi, vh_shift, s_qs, s_d8_u16), 0.0f);
+            sb_acc       = fmaf(df1.y, q6k_dense_eval_sb(qlv.w, qhv.w, s03, s13, idx_base + 40, qi, vh_shift, s_qs, s_d8_u16), sb_acc);
+            acc[c] = (p == 0) ? (sa + sb_acc) : ((acc[c] + sa) + sb_acc);
+        }
+    } else {
+        auto unpack_q6k_vi = [&](uint32_t vl, uint32_t vh_raw, int& vi0, int& vi1) {
+            const uint32_t vh = vh_raw >> vh_shift;
+            vi0 = sub32_bytes_fast((vl & 0x0f0f0f0fu) | ((vh << 4) & 0x30303030u));
+            vi1 = sub32_bytes_fast(((vl >> 4) & 0x0f0f0f0fu) | (vh & 0x30303030u));
+        };
+        float sb_acc[NC];
+        const int base0 = p * 8 + bq8_offset;
+        {
+            int vi0, vi1;
+            unpack_q6k_vi(qlv.x, qhv.x, vi0, vi1);
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                sb_acc[c] = fmaf(df0.x, q6k_dense_eval_sb_unpacked(
+                    vi0, vi1, s00, s10, c * kXs + base0, qi, s_qs, s_d8_u16), 0.0f);
+#if defined(__HIP_DEVICE_COMPILE__)
+                if constexpr (NC >= 7) { asm volatile("" : "+v"(sb_acc[c])); }
+#endif
+            }
+        }
+        {
+            int vi0, vi1;
+            unpack_q6k_vi(qlv.y, qhv.y, vi0, vi1);
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                sb_acc[c] = fmaf(df0.y, q6k_dense_eval_sb_unpacked(
+                    vi0, vi1, s01, s11, c * kXs + base0 + 32, qi, s_qs, s_d8_u16), sb_acc[c]);
+#if defined(__HIP_DEVICE_COMPILE__)
+                if constexpr (NC >= 7) { asm volatile("" : "+v"(sb_acc[c])); }
+#endif
+            }
+        }
+        {
+            int vi0, vi1;
+            unpack_q6k_vi(qlv.z, qhv.z, vi0, vi1);
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                sb_acc[c] = fmaf(df1.x, q6k_dense_eval_sb_unpacked(
+                    vi0, vi1, s02, s12, c * kXs + base0 + 64, qi, s_qs, s_d8_u16), sb_acc[c]);
+#if defined(__HIP_DEVICE_COMPILE__)
+                if constexpr (NC >= 7) { asm volatile("" : "+v"(sb_acc[c])); }
+#endif
+            }
+        }
+        {
+            int vi0, vi1;
+            unpack_q6k_vi(qlv.w, qhv.w, vi0, vi1);
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                sb_acc[c] = fmaf(df1.y, q6k_dense_eval_sb_unpacked(
+                    vi0, vi1, s03, s13, c * kXs + base0 + 96, qi, s_qs, s_d8_u16), sb_acc[c]);
+#if defined(__HIP_DEVICE_COMPILE__)
+                if constexpr (NC >= 7) { asm volatile("" : "+v"(sb_acc[c])); }
+#endif
+                acc[c] = (p == 0) ? sb_acc[c] : (acc[c] + sb_acc[c]);
+            }
+        }
+    }
+}
+
+template <int NC, int K_VAL, bool NT>
+__global__ void __launch_bounds__(256, (NC <= 4) ? 4 : 3) rdna_q6k_dense_repack_w32_kernel(
+        const uint8_t* __restrict__ ql1, const uint8_t* __restrict__ qh1,
+        const uint8_t* __restrict__ sc1, const uint8_t* __restrict__ d1,
+        const Q81* __restrict__ x, float* __restrict__ y1, int n_out1,
+        const uint8_t* __restrict__ ql2, const uint8_t* __restrict__ qh2,
+        const uint8_t* __restrict__ sc2, const uint8_t* __restrict__ d2,
+        float* __restrict__ y2, int n_out2) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx906__) || defined(__GFX9__))
+    (void) ql1; (void) qh1; (void) sc1; (void) d1; (void) x; (void) y1; (void) n_out1;
+    (void) ql2; (void) qh2; (void) sc2; (void) d2; (void) y2; (void) n_out2;
+    return;
+#else
+    static_assert(NC >= 1 && NC <= 8, "rdna_q6k_dense_repack_w32_kernel supports NC=1..8");
+    static_assert(K_VAL == 2048 || K_VAL == 4096, "rdna_q6k_dense_repack_w32_kernel supports K=2048,4096");
+    constexpr int kXs = K_VAL / 32;
+    constexpr int kPassCnt = K_VAL / 1024;
+    constexpr int kQhChunks = kPassCnt >> 1;
+    constexpr int kScVecs = (K_VAL == 2048) ? 64 : 128;
+
+    __shared__ alignas(16) int s_qs[NC * kXs * 8];
+    __shared__ alignas(16) uint16_t s_d8_u16[NC * kXs];
+    __shared__ alignas(16) uint4 s_sc_u4[kScVecs];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const unsigned blocks_w1 = static_cast<unsigned>((n_out1 + 7) >> 3);
+    const bool in_w2 = (ql2 != nullptr) && (blockIdx.x >= blocks_w1);
+    const uint8_t* ql_p = rdna_rfl_ptr(in_w2 ? ql2 : ql1);
+    const uint8_t* qh_p = rdna_rfl_ptr(in_w2 ? qh2 : qh1);
+    const uint8_t* sc_p = rdna_rfl_ptr(in_w2 ? sc2 : sc1);
+    const uint8_t* d_p = rdna_rfl_ptr(in_w2 ? d2 : d1);
+    float* yp = reinterpret_cast<float*>(const_cast<uint8_t*>(
+        rdna_rfl_ptr(reinterpret_cast<const uint8_t*>(in_w2 ? y2 : y1))));
+    const int n_out_cur = rdna_rfl_i32(in_w2 ? n_out2 : n_out1);
+    const int blk_idx = rdna_rfl_i32(in_w2 ? static_cast<int>(blockIdx.x - blocks_w1) : static_cast<int>(blockIdx.x));
+    const int row = rdna_rfl_i32(blk_idx * 8 + wave);
+
+    if (tid < kScVecs) {
+        const STRATA_RDNA_AS1 uint8_t* sc_blk = rdna_to_as1(
+            rdna_rfl_ptr(sc_p + static_cast<std::size_t>(blk_idx) * (static_cast<std::size_t>(kScVecs) * 16u)));
+        const uint32_t sc_voff = static_cast<uint32_t>(tid) * 16u;
+        const rdna_u32x4_a16 sc_v = rdna_as1_ld_u32x4<NT>(
+            reinterpret_cast<const STRATA_RDNA_AS1 rdna_u32x4_a16*>(sc_blk + sc_voff));
+        s_sc_u4[tid] = make_uint4(sc_v.x, sc_v.y, sc_v.z, sc_v.w);
+    }
+    rdna_stage_q8_flat_u16<NC * kXs>(x, s_qs, s_d8_u16);
+    __syncthreads();
+    if (row >= n_out_cur) return;
+
+    const auto* s_sc_u2 = reinterpret_cast<const uint2*>(s_sc_u4);
+    const int b8 = (lane >> 3) & 1;
+    const int bq8_offset = 4 * (lane >> 4) + b8;
+    const int qi = lane & 7;
+    const int vh_shift = 2 * b8;
+    const int sc_base_lds = (wave * kPassCnt) * 8 + (lane >> 2);
+
+    const STRATA_RDNA_AS1 uint8_t* ql_row = rdna_to_as1(
+        rdna_rfl_ptr(ql_p + static_cast<std::size_t>(row) * (static_cast<std::size_t>(kPassCnt) * 512u)));
+    const STRATA_RDNA_AS1 uint8_t* qh_row = rdna_to_as1(
+        rdna_rfl_ptr(qh_p + static_cast<std::size_t>(row) * (static_cast<std::size_t>(kQhChunks) * 512u)));
+    const STRATA_RDNA_AS1 rdna_u32x2_a8* d_row = reinterpret_cast<const STRATA_RDNA_AS1 rdna_u32x2_a8*>(
+        rdna_to_as1(rdna_rfl_ptr(d_p + static_cast<std::size_t>(row) * (static_cast<std::size_t>(kPassCnt) * 8u))));
+    const uint32_t lane_voff = static_cast<uint32_t>(lane) * 16u;
+
+    float acc[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+
+    if constexpr (K_VAL == 2048) {
+        const rdna_u32x4_a16 ql0 = rdna_as1_ld_u32x4<NT>(
+            reinterpret_cast<const STRATA_RDNA_AS1 rdna_u32x4_a16*>(ql_row + lane_voff));
+        const rdna_u32x4_a16 ql1 = rdna_as1_ld_u32x4<NT>(
+            reinterpret_cast<const STRATA_RDNA_AS1 rdna_u32x4_a16*>(ql_row + lane_voff) + 32);
+        const rdna_u32x4_a16 qh01 = rdna_as1_ld_u32x4<NT>(
+            reinterpret_cast<const STRATA_RDNA_AS1 rdna_u32x4_a16*>(qh_row + lane_voff));
+        const rdna_u32x2_a8 dv0 = rdna_as1_ld_u32x2<false>(d_row + 0);
+        const rdna_u32x2_a8 dv1 = rdna_as1_ld_u32x2<false>(d_row + 1);
+
+        const rdna_u32x4_a16 qh_p0 = q6k_dense_resolve_qh(qh01, b8, false);
+        q6k_dense_eval_pass<NC, K_VAL>(
+            0, ql0, qh_p0, dv0, s_sc_u2[sc_base_lds], bq8_offset, qi, vh_shift, s_qs, s_d8_u16, acc);
+        const rdna_u32x4_a16 qh_p1 = q6k_dense_resolve_qh(qh01, b8, true);
+        q6k_dense_eval_pass<NC, K_VAL>(
+            1, ql1, qh_p1, dv1, s_sc_u2[sc_base_lds + 8], bq8_offset, qi, vh_shift, s_qs, s_d8_u16, acc);
+    } else if constexpr (NC >= 7) {
+        uint32_t ql_voff = lane_voff;
+        uint32_t qh_voff = lane_voff;
+        uint32_t d_off = 0u;
+        int sc_lds = sc_base_lds;
+#pragma unroll 1
+        for (int qhc = 0; qhc < 2; ++qhc) {
+            const rdna_u32x4_a16 qh0 = rdna_as1_ld_u32x4<NT>(
+                reinterpret_cast<const STRATA_RDNA_AS1 rdna_u32x4_a16*>(qh_row + qh_voff));
+            const rdna_u32x2_a8 dv0 = rdna_as1_ld_u32x2<false>(d_row + d_off);
+            {
+                const rdna_u32x4_a16 ql0 = rdna_as1_ld_u32x4<NT>(
+                    reinterpret_cast<const STRATA_RDNA_AS1 rdna_u32x4_a16*>(ql_row + ql_voff));
+                const rdna_u32x4_a16 qh_even = q6k_dense_resolve_qh(qh0, b8, false);
+                q6k_dense_eval_pass<NC, K_VAL>(
+                    2 * qhc, ql0, qh_even, dv0, s_sc_u2[sc_lds], bq8_offset, qi, vh_shift, s_qs, s_d8_u16, acc);
+            }
+            {
+                const rdna_u32x4_a16 ql1 = rdna_as1_ld_u32x4<NT>(
+                    reinterpret_cast<const STRATA_RDNA_AS1 rdna_u32x4_a16*>(ql_row + ql_voff) + 32);
+                const rdna_u32x2_a8 dv1 = rdna_as1_ld_u32x2<false>(d_row + d_off + 1u);
+                const rdna_u32x4_a16 qh_odd = q6k_dense_resolve_qh(qh0, b8, true);
+                q6k_dense_eval_pass<NC, K_VAL>(
+                    2 * qhc + 1, ql1, qh_odd, dv1, s_sc_u2[sc_lds + 8], bq8_offset, qi, vh_shift, s_qs, s_d8_u16, acc);
+            }
+            ql_voff += 1024u;
+            qh_voff += 512u;
+            d_off += 2u;
+            sc_lds += 16;
+        }
+    } else {
+        uint32_t ql_voff = lane_voff;
+        uint32_t qh_voff = lane_voff;
+        uint32_t d_off = 0u;
+        int sc_lds = sc_base_lds;
+        rdna_u32x4_a16 ql0 = rdna_as1_ld_u32x4<NT>(
+            reinterpret_cast<const STRATA_RDNA_AS1 rdna_u32x4_a16*>(ql_row + ql_voff));
+        rdna_u32x4_a16 qh0 = rdna_as1_ld_u32x4<NT>(
+            reinterpret_cast<const STRATA_RDNA_AS1 rdna_u32x4_a16*>(qh_row + qh_voff));
+        rdna_u32x2_a8 dv0 = rdna_as1_ld_u32x2<false>(d_row + 0);
+#pragma unroll 1
+        for (int qhc = 0; qhc < 2; ++qhc) {
+            const rdna_u32x4_a16 ql1 = rdna_as1_ld_u32x4<NT>(
+                reinterpret_cast<const STRATA_RDNA_AS1 rdna_u32x4_a16*>(ql_row + ql_voff) + 32);
+            const rdna_u32x2_a8 dv1 = rdna_as1_ld_u32x2<false>(d_row + d_off + 1u);
+            {
+                const rdna_u32x4_a16 qh_even = q6k_dense_resolve_qh(qh0, b8, false);
+                q6k_dense_eval_pass<NC, K_VAL>(
+                    2 * qhc, ql0, qh_even, dv0, s_sc_u2[sc_lds], bq8_offset, qi, vh_shift, s_qs, s_d8_u16, acc);
+            }
+            rdna_u32x4_a16 ql2{};
+            rdna_u32x4_a16 qh1{};
+            rdna_u32x2_a8 dv2{};
+            if (qhc == 0) {
+                ql2 = rdna_as1_ld_u32x4<NT>(
+                    reinterpret_cast<const STRATA_RDNA_AS1 rdna_u32x4_a16*>(ql_row + ql_voff) + 64);
+                qh1 = rdna_as1_ld_u32x4<NT>(
+                    reinterpret_cast<const STRATA_RDNA_AS1 rdna_u32x4_a16*>(qh_row + qh_voff) + 32);
+                dv2 = rdna_as1_ld_u32x2<false>(d_row + 2u);
+            }
+            {
+                const rdna_u32x4_a16 qh_odd = q6k_dense_resolve_qh(qh0, b8, true);
+                q6k_dense_eval_pass<NC, K_VAL>(
+                    2 * qhc + 1, ql1, qh_odd, dv1, s_sc_u2[sc_lds + 8], bq8_offset, qi, vh_shift, s_qs, s_d8_u16, acc);
+            }
+            if (qhc == 0) {
+                ql0 = ql2;
+                qh0 = qh1;
+                dv0 = dv2;
+                ql_voff += 1024u;
+                qh_voff += 512u;
+                d_off += 2u;
+                sc_lds += 16;
+            }
+        }
+    }
+
+    constexpr int P = s26ts::pow2_ceil(NC);
+    float v[P];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) v[c] = acc[c];
+#pragma unroll
+    for (int c = NC; c < P; ++c) v[c] = 0.0f;
+    const float sum = s26ts::tsum<P>(v, lane);
+    const int c = s26ts::tsum_token<P>(lane);
+    if (lane == s26ts::tsum_lane<P>(c) && c < NC) {
+        yp[static_cast<std::size_t>(c) * n_out_cur + row] = sum;
+    }
+#endif
+}
+
+template <int K_VAL, bool NT>
+void dense_repack_q4k_launch_k(const DenseRepackEntry& a, const DenseRepackEntry* bp,
+                               const Q81* x, float* y1, float* y2, int nc, unsigned blocks, cudaStream_t s) {
+    const uint8_t* qs2 = bp ? bp->p0 : nullptr;
+    const uint8_t* sm2 = bp ? bp->p1 : nullptr;
+    const uint8_t* dm2 = bp ? bp->p2 : nullptr;
+    const int n2 = bp ? bp->n_out : 0;
+    switch (nc) {
+        case 1: rdna_q4k_dense_repack_w32_kernel<1, K_VAL, NT><<<blocks, 256, 0, s>>>(a.p0, a.p1, a.p2, x, y1, a.n_out, qs2, sm2, dm2, y2, n2); break;
+        case 2: rdna_q4k_dense_repack_w32_kernel<2, K_VAL, NT><<<blocks, 256, 0, s>>>(a.p0, a.p1, a.p2, x, y1, a.n_out, qs2, sm2, dm2, y2, n2); break;
+        case 3: rdna_q4k_dense_repack_w32_kernel<3, K_VAL, NT><<<blocks, 256, 0, s>>>(a.p0, a.p1, a.p2, x, y1, a.n_out, qs2, sm2, dm2, y2, n2); break;
+        case 4: rdna_q4k_dense_repack_w32_kernel<4, K_VAL, NT><<<blocks, 256, 0, s>>>(a.p0, a.p1, a.p2, x, y1, a.n_out, qs2, sm2, dm2, y2, n2); break;
+        case 5: rdna_q4k_dense_repack_w32_kernel<5, K_VAL, NT><<<blocks, 256, 0, s>>>(a.p0, a.p1, a.p2, x, y1, a.n_out, qs2, sm2, dm2, y2, n2); break;
+        case 6: rdna_q4k_dense_repack_w32_kernel<6, K_VAL, NT><<<blocks, 256, 0, s>>>(a.p0, a.p1, a.p2, x, y1, a.n_out, qs2, sm2, dm2, y2, n2); break;
+        case 7: rdna_q4k_dense_repack_w32_kernel<7, K_VAL, NT><<<blocks, 256, 0, s>>>(a.p0, a.p1, a.p2, x, y1, a.n_out, qs2, sm2, dm2, y2, n2); break;
+        default: rdna_q4k_dense_repack_w32_kernel<8, K_VAL, NT><<<blocks, 256, 0, s>>>(a.p0, a.p1, a.p2, x, y1, a.n_out, qs2, sm2, dm2, y2, n2); break;
+    }
+}
+
+template <int K_VAL, bool NT>
+void dense_repack_q6k_launch_k(const DenseRepackEntry& a, const DenseRepackEntry* bp,
+                               const Q81* x, float* y1, float* y2, int nc, unsigned blocks, cudaStream_t s) {
+    const uint8_t* ql2 = bp ? bp->p0 : nullptr;
+    const uint8_t* qh2 = bp ? bp->p1 : nullptr;
+    const uint8_t* sc2 = bp ? bp->p2 : nullptr;
+    const uint8_t* d2  = bp ? bp->p3 : nullptr;
+    const int n2 = bp ? bp->n_out : 0;
+    switch (nc) {
+        case 1: rdna_q6k_dense_repack_w32_kernel<1, K_VAL, NT><<<blocks, 256, 0, s>>>(a.p0, a.p1, a.p2, a.p3, x, y1, a.n_out, ql2, qh2, sc2, d2, y2, n2); break;
+        case 2: rdna_q6k_dense_repack_w32_kernel<2, K_VAL, NT><<<blocks, 256, 0, s>>>(a.p0, a.p1, a.p2, a.p3, x, y1, a.n_out, ql2, qh2, sc2, d2, y2, n2); break;
+        case 3: rdna_q6k_dense_repack_w32_kernel<3, K_VAL, NT><<<blocks, 256, 0, s>>>(a.p0, a.p1, a.p2, a.p3, x, y1, a.n_out, ql2, qh2, sc2, d2, y2, n2); break;
+        case 4: rdna_q6k_dense_repack_w32_kernel<4, K_VAL, NT><<<blocks, 256, 0, s>>>(a.p0, a.p1, a.p2, a.p3, x, y1, a.n_out, ql2, qh2, sc2, d2, y2, n2); break;
+        case 5: rdna_q6k_dense_repack_w32_kernel<5, K_VAL, NT><<<blocks, 256, 0, s>>>(a.p0, a.p1, a.p2, a.p3, x, y1, a.n_out, ql2, qh2, sc2, d2, y2, n2); break;
+        case 6: rdna_q6k_dense_repack_w32_kernel<6, K_VAL, NT><<<blocks, 256, 0, s>>>(a.p0, a.p1, a.p2, a.p3, x, y1, a.n_out, ql2, qh2, sc2, d2, y2, n2); break;
+        case 7: rdna_q6k_dense_repack_w32_kernel<7, K_VAL, NT><<<blocks, 256, 0, s>>>(a.p0, a.p1, a.p2, a.p3, x, y1, a.n_out, ql2, qh2, sc2, d2, y2, n2); break;
+        default: rdna_q6k_dense_repack_w32_kernel<8, K_VAL, NT><<<blocks, 256, 0, s>>>(a.p0, a.p1, a.p2, a.p3, x, y1, a.n_out, ql2, qh2, sc2, d2, y2, n2); break;
+    }
+}
+
+template <bool NT>
+void dense_repack_launch_nt(const DenseRepackEntry& a, const DenseRepackEntry* bp,
+                            const Q81* x, float* y1, float* y2, int nc, cudaStream_t s) {
+    const unsigned blocks = static_cast<unsigned>((a.n_out + 7) / 8 + (bp ? (bp->n_out + 7) / 8 : 0));
+    if (a.qtype == kDenseTypeQ4K) {
+        if (a.k_in == 2048) dense_repack_q4k_launch_k<2048, NT>(a, bp, x, y1, y2, nc, blocks, s);
+        else                dense_repack_q4k_launch_k<4096, NT>(a, bp, x, y1, y2, nc, blocks, s);
+    } else {
+        if (a.k_in == 2048) dense_repack_q6k_launch_k<2048, NT>(a, bp, x, y1, y2, nc, blocks, s);
+        else                dense_repack_q6k_launch_k<4096, NT>(a, bp, x, y1, y2, nc, blocks, s);
+    }
+}
+
+void dense_repack_launch(const DenseRepackEntry& a, const DenseRepackEntry* bp,
+                         const Q81* x, float* y1, float* y2, int nc, bool nt, cudaStream_t s) {
+    if (nt) dense_repack_launch_nt<true >(a, bp, x, y1, y2, nc, s);
+    else    dense_repack_launch_nt<false>(a, bp, x, y1, y2, nc, s);
+}
+
+bool alloc_dense_repack_w32(int dev, const void* w_raw, int qtype, int n_out, int k_in, cudaStream_t s,
+                            DenseRepackEntry& out) {
+    if (!w_raw || n_out <= 0 || (qtype != kDenseTypeQ4K && qtype != kDenseTypeQ6K) ||
+        (k_in != 2048 && k_in != 4096)) {
+        return false;
+    }
+    const std::size_t n_rows_pad = (static_cast<std::size_t>(n_out) + 7u) & ~std::size_t(7);
+    const std::size_t pass_cnt = static_cast<std::size_t>(k_in / 1024);
+    if (n_rows_pad * pass_cnt * 512u > 0xffff0000ull) return false;
+
+    std::size_t b0 = 0, b1 = 0, b2 = 0, b3 = 0;
+    if (qtype == kDenseTypeQ4K) {
+        b0 = dense_w32_align512(n_rows_pad * pass_cnt * 512u);
+        b1 = dense_w32_align512(n_rows_pad * pass_cnt * 64u);
+        b2 = dense_w32_align512(n_rows_pad * pass_cnt * 16u);
+    } else {
+        const std::size_t qh_chunks = pass_cnt >> 1;
+        b0 = dense_w32_align512(n_rows_pad * pass_cnt * 512u);
+        b1 = dense_w32_align512(n_rows_pad * qh_chunks * 512u);
+        b2 = dense_w32_align512(n_rows_pad * pass_cnt * 64u);
+        b3 = dense_w32_align512(n_rows_pad * pass_cnt * 8u);
+    }
+
+    int prev_dev = -1;
+    const bool dev_ok = cudaGetDevice(&prev_dev) == cudaSuccess;
+    if (dev_ok && prev_dev != dev) {
+        if (cudaSetDevice(dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+    }
+
+    void* buf = nullptr;
+    if (cudaMalloc(&buf, b0 + b1 + b2 + b3 + 512u) != cudaSuccess || !buf) {
+        (void) cudaGetLastError();
+        if (dev_ok && prev_dev != dev) (void) cudaSetDevice(prev_dev);
+        return false;
+    }
+    const std::uintptr_t aligned_addr = (reinterpret_cast<std::uintptr_t>(buf) + 511u) & ~std::uintptr_t(511);
+    auto* base = reinterpret_cast<uint8_t*>(aligned_addr);
+    out.buf = buf;
+    out.p0 = base;
+    out.p1 = base + b0;
+    out.p2 = base + b0 + b1;
+    out.p3 = (qtype == kDenseTypeQ6K) ? (base + b0 + b1 + b2) : nullptr;
+    out.qtype = qtype;
+    out.n_out = n_out;
+    out.k_in = k_in;
+    out.dev = dev;
+
+    const unsigned blocks = static_cast<unsigned>(n_rows_pad >> 3);
+    if (qtype == kDenseTypeQ4K) {
+        if (k_in == 2048) {
+            repack_q4k_dense_w32_kernel<2048><<<blocks, 256, 0, s>>>(
+                static_cast<const uint8_t*>(w_raw), out.p0, out.p1, out.p2, n_out);
+        } else {
+            repack_q4k_dense_w32_kernel<4096><<<blocks, 256, 0, s>>>(
+                static_cast<const uint8_t*>(w_raw), out.p0, out.p1, out.p2, n_out);
+        }
+    } else {
+        if (k_in == 2048) {
+            repack_q6k_dense_w32_kernel<2048><<<blocks, 256, 0, s>>>(
+                static_cast<const uint8_t*>(w_raw), out.p0, out.p1, out.p2, out.p3, n_out);
+        } else {
+            repack_q6k_dense_w32_kernel<4096><<<blocks, 256, 0, s>>>(
+                static_cast<const uint8_t*>(w_raw), out.p0, out.p1, out.p2, out.p3, n_out);
+        }
+    }
+
+    if (cudaGetLastError() != cudaSuccess) {
+        (void) cudaFree(buf);
+        out = DenseRepackEntry{};
+        if (dev_ok && prev_dev != dev) (void) cudaSetDevice(prev_dev);
+        return false;
+    }
+    if (dev_ok && prev_dev != dev) (void) cudaSetDevice(prev_dev);
+    return true;
+}
+
+void dense_repack_w32_unregister_ptr(const void* w) {
+    if (!w || !g_dense_repack_w32_any_global.load(std::memory_order_acquire)) return;
+    std::vector<DenseRepackEntry> victims;
+    {
+        std::lock_guard<std::mutex> lk(g_dense_repack_w32_mu);
+        auto& m = dense_repack_w32_map();
+        bool any_dev[64]{};
+        for (auto it = m.begin(); it != m.end();) {
+            if (it->first.ptr == w) {
+                victims.push_back(it->second);
+                it = m.erase(it);
+            } else {
+                if (it->first.dev >= 0 && it->first.dev < 64) any_dev[it->first.dev] = true;
+                ++it;
+            }
+        }
+        if (victims.empty()) return;
+        for (int d = 0; d < 64; ++d) {
+            g_dense_repack_w32_any[d].store(any_dev[d], std::memory_order_release);
+        }
+        g_dense_repack_w32_any_global.store(!m.empty(), std::memory_order_release);
+    }
+    int cur_dev = -1;
+    const bool dev_ok = cudaGetDevice(&cur_dev) == cudaSuccess;
+    for (const auto& v : victims) {
+        if (!v.buf) continue;
+        if (dev_ok && v.dev >= 0 && cur_dev != v.dev) {
+            (void) cudaSetDevice(v.dev);
+            (void) cudaFree(v.buf);
+            (void) cudaSetDevice(cur_dev);
+        } else {
+            (void) cudaFree(v.buf);
+        }
+    }
+}
+
+bool run_dense_repack_w32_selftest_body(int dev) {
+    if (dev < 0 || dev >= 64) return false;
+    std::lock_guard<std::mutex> lk(g_dense_repack_w32_st_mu);
+    const int again = g_dense_repack_w32_st_state[dev].load(std::memory_order_acquire);
+    if (again != 0) return again == 2;
+
+    int prev_dev = -1;
+    const bool dev_ok = cudaGetDevice(&prev_dev) == cudaSuccess;
+    if (dev_ok && prev_dev != dev) {
+        if (cudaSetDevice(dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+    }
+
+    auto next_u32 = [](uint32_t& rng) -> uint32_t {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        return rng;
+    };
+    auto make_fp16_u16 = [](uint32_t r) -> uint16_t {
+        const uint16_t sign = static_cast<uint16_t>((r >> 31) & 1u);
+        const uint16_t exp = static_cast<uint16_t>(10u + ((r >> 16) % 6u));
+        const uint16_t mant = static_cast<uint16_t>(r & 0x3ffu);
+        return static_cast<uint16_t>((sign << 15) | (exp << 10) | mant);
+    };
+
+    bool ok = true;
+    int fail_kind = 0, fail_k = 0, fail_nc = 0, fail_rows = 0, fail_pair = 0;
+    const int k_list[2] = {2048, 4096};
+    const int nc_list[5] = {1, 2, 3, 4, 8};
+    const int row_list[2] = {21, 32};
+    constexpr int kMaxRows = 64;
+    constexpr int kMaxNc = 8;
+    uint32_t rng = 0x61c88647u;
+
+    cudaStream_t st = nullptr;
+    if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess || !st) {
+        (void) cudaGetLastError();
+        std::fprintf(stderr, "[rdna-dense-repack-w32] dev=%d FAIL (stream create)\n", dev);
+        g_dense_repack_w32_disabled[dev].store(true, std::memory_order_release);
+        g_dense_repack_w32_st_state[dev].store(1, std::memory_order_release);
+        if (dev_ok && prev_dev != dev) (void) cudaSetDevice(prev_dev);
+        return false;
+    }
+
+    for (int ki = 0; ki < 2 && ok; ++ki) {
+        const int n_in = k_list[ki];
+        const int nsb = n_in / QK;
+        const int xs = n_in / 32;
+        const std::size_t w4_bytes = static_cast<std::size_t>(kMaxRows) * nsb * kBB_Q4K;
+        const std::size_t w6_bytes = static_cast<std::size_t>(kMaxRows) * nsb * BB_Q6K;
+        const std::size_t x_cnt = static_cast<std::size_t>(kMaxNc) * xs;
+        const std::size_t x_bytes = x_cnt * sizeof(Q81);
+        const std::size_t y_cnt = static_cast<std::size_t>(kMaxNc) * kMaxRows;
+        const std::size_t y_bytes = y_cnt * sizeof(float);
+
+        std::vector<uint8_t> h_w4(w4_bytes);
+        std::vector<uint8_t> h_w6(w6_bytes);
+        std::vector<Q81> h_x(x_cnt);
+        for (std::size_t b = 0; b < static_cast<std::size_t>(kMaxRows) * nsb; ++b) {
+            uint8_t* blk4 = h_w4.data() + b * kBB_Q4K;
+            const uint16_t d4 = make_fp16_u16(next_u32(rng));
+            const uint16_t m4 = make_fp16_u16(next_u32(rng));
+            std::memcpy(blk4 + 0, &d4, sizeof(d4));
+            std::memcpy(blk4 + 2, &m4, sizeof(m4));
+            for (int i = 4; i < kBB_Q4K; ++i) blk4[i] = static_cast<uint8_t>(next_u32(rng) & 0xffu);
+
+            uint8_t* blk6 = h_w6.data() + b * BB_Q6K;
+            for (int i = 0; i < 208; ++i) blk6[i] = static_cast<uint8_t>(next_u32(rng) & 0xffu);
+            const uint16_t d6 = make_fp16_u16(next_u32(rng));
+            std::memcpy(blk6 + 208, &d6, sizeof(d6));
+        }
+        for (std::size_t i = 0; i < x_cnt; ++i) {
+            const uint16_t lo = make_fp16_u16(next_u32(rng));
+            const uint32_t ds32 = static_cast<uint32_t>(lo) | (0x3c00u << 16);
+            std::memcpy(&h_x[i].ds, &ds32, sizeof(ds32));
+            for (int q = 0; q < 32; ++q) {
+                h_x[i].qs[q] = static_cast<int8_t>(static_cast<int>(next_u32(rng) % 255u) - 127);
+            }
+        }
+
+        void* d_w4 = nullptr;
+        void* d_w6 = nullptr;
+        void* d_x = nullptr;
+        float* d_y_ref = nullptr;
+        float* d_y_got = nullptr;
+        if (cudaMalloc(&d_w4, w4_bytes) != cudaSuccess ||
+            cudaMalloc(&d_w6, w6_bytes) != cudaSuccess ||
+            cudaMalloc(&d_x, x_bytes) != cudaSuccess ||
+            cudaMalloc(&d_y_ref, y_bytes) != cudaSuccess ||
+            cudaMalloc(&d_y_got, y_bytes) != cudaSuccess ||
+            cudaMemcpyAsync(d_w4, h_w4.data(), w4_bytes, cudaMemcpyHostToDevice, st) != cudaSuccess ||
+            cudaMemcpyAsync(d_w6, h_w6.data(), w6_bytes, cudaMemcpyHostToDevice, st) != cudaSuccess ||
+            cudaMemcpyAsync(d_x, h_x.data(), x_bytes, cudaMemcpyHostToDevice, st) != cudaSuccess) {
+            (void) cudaGetLastError();
+            ok = false;
+            fail_kind = 1; fail_k = n_in;
+        } else {
+            const auto* w4_u8 = static_cast<const uint8_t*>(d_w4);
+            const auto* w6_u8 = static_cast<const uint8_t*>(d_w6);
+            const auto* x_q = static_cast<const Q81*>(d_x);
+            std::vector<float> h_ref(y_cnt);
+            std::vector<float> h_got(y_cnt);
+
+            for (int ri = 0; ri < 2 && ok; ++ri) {
+                const int n_out = row_list[ri];
+                DenseRepackEntry e4{};
+                DenseRepackEntry e6{};
+                if (!alloc_dense_repack_w32(dev, w4_u8, kDenseTypeQ4K, n_out, n_in, st, e4) ||
+                    !alloc_dense_repack_w32(dev, w6_u8, kDenseTypeQ6K, n_out, n_in, st, e6) ||
+                    cudaStreamSynchronize(st) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    ok = false; fail_kind = 2; fail_k = n_in; fail_rows = n_out;
+                } else {
+                    for (int nci = 0; nci < 5 && ok; ++nci) {
+                        const int nc = nc_list[nci];
+                        const std::size_t n_elem = static_cast<std::size_t>(nc) * n_out;
+                        const std::size_t smem4 = static_cast<std::size_t>(nc) * xs * 44u;
+                        const std::size_t smem6 = static_cast<std::size_t>(nc) * xs * 36u;
+                        for (int nti = 0; nti < 2 && ok; ++nti) {
+                            const bool nt = (nti != 0);
+                            if (cudaMemsetAsync(d_y_ref, 0, n_elem * sizeof(float), st) != cudaSuccess ||
+                                cudaMemsetAsync(d_y_got, 0, n_elem * sizeof(float), st) != cudaSuccess) {
+                                (void) cudaGetLastError();
+                                ok = false; fail_kind = kDenseTypeQ4K; fail_k = n_in; fail_nc = nc; fail_rows = n_out;
+                                break;
+                            }
+                            q4k_launch_exact_lds(w4_u8, x_q, d_y_ref, n_in, n_out, nc, 1, st, nullptr, nullptr, 0, smem4, false);
+                            dense_repack_launch(e4, nullptr, x_q, d_y_got, nullptr, nc, nt, st);
+                            if (cudaGetLastError() != cudaSuccess ||
+                                cudaMemcpyAsync(h_ref.data(), d_y_ref, n_elem * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+                                cudaMemcpyAsync(h_got.data(), d_y_got, n_elem * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+                                cudaStreamSynchronize(st) != cudaSuccess ||
+                                std::memcmp(h_ref.data(), h_got.data(), n_elem * sizeof(float)) != 0) {
+                                (void) cudaGetLastError();
+                                ok = false; fail_kind = kDenseTypeQ4K; fail_k = n_in; fail_nc = nc; fail_rows = n_out;
+                                break;
+                            }
+
+                            if (cudaMemsetAsync(d_y_ref, 0, n_elem * sizeof(float), st) != cudaSuccess ||
+                                cudaMemsetAsync(d_y_got, 0, n_elem * sizeof(float), st) != cudaSuccess) {
+                                (void) cudaGetLastError();
+                                ok = false; fail_kind = kDenseTypeQ6K; fail_k = n_in; fail_nc = nc; fail_rows = n_out;
+                                break;
+                            }
+                            q6k_launch_exact_lds(w6_u8, x_q, d_y_ref, n_in, n_out, nc, 1, false, st, nullptr, nullptr, 0, smem6);
+                            dense_repack_launch(e6, nullptr, x_q, d_y_got, nullptr, nc, nt, st);
+                            if (cudaGetLastError() != cudaSuccess ||
+                                cudaMemcpyAsync(h_ref.data(), d_y_ref, n_elem * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+                                cudaMemcpyAsync(h_got.data(), d_y_got, n_elem * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+                                cudaStreamSynchronize(st) != cudaSuccess ||
+                                std::memcmp(h_ref.data(), h_got.data(), n_elem * sizeof(float)) != 0) {
+                                (void) cudaGetLastError();
+                                ok = false; fail_kind = kDenseTypeQ6K; fail_k = n_in; fail_nc = nc; fail_rows = n_out;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (e4.buf) (void) cudaFree(e4.buf);
+                if (e6.buf) (void) cudaFree(e6.buf);
+            }
+
+            if (ok) {
+                const int n0 = 21, n1 = 27;
+                const uint8_t* w4_2 = w4_u8 + static_cast<std::size_t>(n0) * nsb * kBB_Q4K;
+                const uint8_t* w6_2 = w6_u8 + static_cast<std::size_t>(n0) * nsb * BB_Q6K;
+                DenseRepackEntry e4a{}, e4b{}, e6a{}, e6b{};
+                if (!alloc_dense_repack_w32(dev, w4_u8, kDenseTypeQ4K, n0, n_in, st, e4a) ||
+                    !alloc_dense_repack_w32(dev, w4_2,  kDenseTypeQ4K, n1, n_in, st, e4b) ||
+                    !alloc_dense_repack_w32(dev, w6_u8, kDenseTypeQ6K, n0, n_in, st, e6a) ||
+                    !alloc_dense_repack_w32(dev, w6_2,  kDenseTypeQ6K, n1, n_in, st, e6b) ||
+                    cudaStreamSynchronize(st) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    ok = false; fail_kind = 3; fail_k = n_in; fail_rows = n0 + n1; fail_pair = 1;
+                } else {
+                    for (int nc = 1; nc <= 4 && ok; ++nc) {
+                        const std::size_t p_elem = static_cast<std::size_t>(nc) * (n0 + n1);
+                        const std::size_t smem4p = static_cast<std::size_t>(nc) * xs * 44u;
+                        const std::size_t smem6p = static_cast<std::size_t>(nc) * xs * 36u;
+                        float* d_y2_ref = d_y_ref + static_cast<std::size_t>(nc) * n0;
+                        float* d_y2_got = d_y_got + static_cast<std::size_t>(nc) * n0;
+                        for (int nti = 0; nti < 2 && ok; ++nti) {
+                            const bool nt = (nti != 0);
+                            if (cudaMemsetAsync(d_y_ref, 0, p_elem * sizeof(float), st) != cudaSuccess ||
+                                cudaMemsetAsync(d_y_got, 0, p_elem * sizeof(float), st) != cudaSuccess) {
+                                (void) cudaGetLastError();
+                                ok = false; fail_kind = kDenseTypeQ4K; fail_k = n_in; fail_nc = nc; fail_rows = n0 + n1; fail_pair = 1;
+                                break;
+                            }
+                            q4k_launch_exact_lds(w4_u8, x_q, d_y_ref, n_in, n0, nc, 1, st, w4_2, d_y2_ref, n1, smem4p, false);
+                            dense_repack_launch(e4a, &e4b, x_q, d_y_got, d_y2_got, nc, nt, st);
+                            if (cudaGetLastError() != cudaSuccess ||
+                                cudaMemcpyAsync(h_ref.data(), d_y_ref, p_elem * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+                                cudaMemcpyAsync(h_got.data(), d_y_got, p_elem * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+                                cudaStreamSynchronize(st) != cudaSuccess ||
+                                std::memcmp(h_ref.data(), h_got.data(), p_elem * sizeof(float)) != 0) {
+                                (void) cudaGetLastError();
+                                ok = false; fail_kind = kDenseTypeQ4K; fail_k = n_in; fail_nc = nc; fail_rows = n0 + n1; fail_pair = 1;
+                                break;
+                            }
+
+                            if (cudaMemsetAsync(d_y_ref, 0, p_elem * sizeof(float), st) != cudaSuccess ||
+                                cudaMemsetAsync(d_y_got, 0, p_elem * sizeof(float), st) != cudaSuccess) {
+                                (void) cudaGetLastError();
+                                ok = false; fail_kind = kDenseTypeQ6K; fail_k = n_in; fail_nc = nc; fail_rows = n0 + n1; fail_pair = 1;
+                                break;
+                            }
+                            q6k_launch_exact_lds(w6_u8, x_q, d_y_ref, n_in, n0, nc, 1, false, st, w6_2, d_y2_ref, n1, smem6p);
+                            dense_repack_launch(e6a, &e6b, x_q, d_y_got, d_y2_got, nc, nt, st);
+                            if (cudaGetLastError() != cudaSuccess ||
+                                cudaMemcpyAsync(h_ref.data(), d_y_ref, p_elem * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+                                cudaMemcpyAsync(h_got.data(), d_y_got, p_elem * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+                                cudaStreamSynchronize(st) != cudaSuccess ||
+                                std::memcmp(h_ref.data(), h_got.data(), p_elem * sizeof(float)) != 0) {
+                                (void) cudaGetLastError();
+                                ok = false; fail_kind = kDenseTypeQ6K; fail_k = n_in; fail_nc = nc; fail_rows = n0 + n1; fail_pair = 1;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (e4a.buf) (void) cudaFree(e4a.buf);
+                if (e4b.buf) (void) cudaFree(e4b.buf);
+                if (e6a.buf) (void) cudaFree(e6a.buf);
+                if (e6b.buf) (void) cudaFree(e6b.buf);
+            }
+        }
+
+        (void) cudaStreamSynchronize(st);
+        if (d_w4) (void) cudaFree(d_w4);
+        if (d_w6) (void) cudaFree(d_w6);
+        if (d_x) (void) cudaFree(d_x);
+        if (d_y_ref) (void) cudaFree(d_y_ref);
+        if (d_y_got) (void) cudaFree(d_y_got);
+    }
+    (void) cudaStreamDestroy(st);
+    if (dev_ok && prev_dev != dev) (void) cudaSetDevice(prev_dev);
+
+    if (!ok) {
+        std::fprintf(stderr, "[rdna-dense-repack-w32] dev=%d FAIL (kind=%d K=%d NC=%d rows=%d pair=%d) - disabling\n",
+                     dev, fail_kind, fail_k, fail_nc, fail_rows, fail_pair);
+        g_dense_repack_w32_disabled[dev].store(true, std::memory_order_release);
+        g_dense_repack_w32_st_state[dev].store(1, std::memory_order_release);
+        return false;
+    }
+    std::fprintf(stderr, "[rdna-dense-repack-w32] dev=%d 0-diff PASS\n", dev);
+    g_dense_repack_w32_st_state[dev].store(2, std::memory_order_release);
+    return true;
+}
+
 }  // namespace
 
 bool rdna_q6k_exact_enabled() {
@@ -3901,6 +5236,7 @@ bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, i
 
 bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
                    const void* w2v, float* y2, int n_out2) {
+    if (g_dense_repack_w32_bypass) return false;
     if (!rdna_q6k_enabled() || !w || !xq || !y || n_in <= 0 || n_in % QK != 0 || n_out <= 0 || ncols < 1 || ncols > 16) {
         return false;
     }
@@ -3955,7 +5291,7 @@ void q6k_launch_slice(const uint8_t* wb, const Q81* x, float* y, int n_in, int n
 
 bool rdna_q6k_mmvq2(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
                     const void* w2v, float* y2, int n_out2) {
-    if (g_q6k_repack_w32_bypass) return false;
+    if (g_q6k_repack_w32_bypass || g_dense_repack_w32_bypass) return false;
     if (rdna_q6k_repack_pair2(w, w2v, xq, y, y2, n_in, n_out, n_out2, ncols, stream)) return true;
     if (!rdna_q6k_enabled() || !w || !xq || !y || n_in <= 0 || n_in % QK != 0 || n_out <= 0 || ncols < 1 || ncols > 16) {
         return false;
@@ -4055,6 +5391,7 @@ void register_q6k_repack_w32(const void* w, int n_in, int n_out) {
 }
 
 void unregister_q6k_repack_w32(const void* w) {
+    dense_repack_w32_unregister_ptr(w);
     if (!w || !g_q6k_repack_w32_any.load(std::memory_order_acquire)) return;
     Q6KRepackW32 victim{};
     bool found = false;
@@ -4081,6 +5418,173 @@ void unregister_q6k_repack_w32(const void* w) {
     }
 }
 
+bool rdna_dense_repack_w32_enabled() {
+    if (!rdna_dense_repack_w32_env_on()) return false;
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (!dev_is_gfx1030_w32_dev(dev)) return false;
+    return !g_dense_repack_w32_disabled[dev].load(std::memory_order_acquire);
+}
+
+bool rdna_dense_repack_w32_selftest(int dev, void* stream) {
+    if (!rdna_dense_repack_w32_env_on()) return false;
+    if (dev < 0 || dev >= 64 || !dev_is_gfx1030_w32_dev(dev)) return false;
+    const int cached = g_dense_repack_w32_st_state[dev].load(std::memory_order_acquire);
+    if (cached != 0) return cached == 2;
+
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    cudaStream_t s = static_cast<cudaStream_t>(stream);
+    const cudaError_t cap_err = cudaStreamIsCapturing(s, &cap);
+    if (cap_err != cudaSuccess) (void) cudaGetLastError();
+    const bool capturing = (cap_err == cudaSuccess && cap != cudaStreamCaptureStatusNone);
+    if (!capturing) {
+        return run_dense_repack_w32_selftest_body(dev);
+    }
+
+    bool ok = false;
+    std::thread th([dev, &ok]() {
+        if (cudaSetDevice(dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return;
+        }
+        ok = run_dense_repack_w32_selftest_body(dev);
+    });
+    th.join();
+    return ok;
+}
+
+void rdna_dense_repack_w32_register(int dev, const void* w_raw, int qtype, int n_out, int k_in, void* stream) {
+    if (!rdna_dense_repack_w32_env_on() || !w_raw || n_out <= 0) return;
+    if (dev < 0 || dev >= 64 || !dev_is_gfx1030_w32_dev(dev)) return;
+    if (g_dense_repack_w32_disabled[dev].load(std::memory_order_acquire)) return;
+    if (qtype != kDenseTypeQ4K && qtype != kDenseTypeQ6K) return;
+    if (k_in != 2048 && k_in != 4096) return;
+
+    const DenseRepackKey key{dev, w_raw};
+    {
+        std::lock_guard<std::mutex> lk(g_dense_repack_w32_mu);
+        const auto& m = dense_repack_w32_map();
+        const auto it = m.find(key);
+        if (it != m.end() && it->second.qtype == qtype &&
+            it->second.n_out == n_out && it->second.k_in == k_in) {
+            return;
+        }
+    }
+
+    DenseRepackEntry entry{};
+    if (!alloc_dense_repack_w32(dev, w_raw, qtype, n_out, k_in, static_cast<cudaStream_t>(stream), entry)) {
+        return;
+    }
+
+    DenseRepackEntry old{};
+    bool had_old = false;
+    {
+        std::lock_guard<std::mutex> lk(g_dense_repack_w32_mu);
+        auto& m = dense_repack_w32_map();
+        const auto it = m.find(key);
+        if (it != m.end()) {
+            if (it->second.qtype == qtype && it->second.n_out == n_out && it->second.k_in == k_in) {
+                old = entry;
+                had_old = true;
+            } else {
+                old = it->second;
+                had_old = true;
+                it->second = entry;
+            }
+        } else {
+            m.emplace(key, entry);
+        }
+        g_dense_repack_w32_any[dev].store(true, std::memory_order_release);
+        g_dense_repack_w32_any_global.store(true, std::memory_order_release);
+    }
+    if (had_old && old.buf) {
+        int cur_dev = -1;
+        if (cudaGetDevice(&cur_dev) == cudaSuccess && old.dev >= 0 && cur_dev != old.dev) {
+            (void) cudaSetDevice(old.dev);
+            (void) cudaFree(old.buf);
+            (void) cudaSetDevice(cur_dev);
+        } else {
+            (void) cudaFree(old.buf);
+        }
+    }
+}
+
+bool rdna_dense_repack_w32_try_pair2(const void* w0, const void* w1, int qtype, const void* x_q8_1,
+                                     float* y0, float* y1, int n0, int n1, int k_in, int ncols, void* stream) {
+    if (g_dense_repack_w32_bypass || !rdna_dense_repack_w32_env_on()) return false;
+    if (qtype != kDenseTypeQ4K && qtype != kDenseTypeQ6K) return false;
+    if (k_in != 2048 && k_in != 4096) return false;
+    if (!w0 || !x_q8_1 || !y0 || n0 <= 0 || ncols < 1 || ncols > 16) return false;
+    if (w1 != nullptr && (!y1 || n1 <= 0)) return false;
+    if ((reinterpret_cast<std::uintptr_t>(x_q8_1) & 3u) != 0u ||
+        (reinterpret_cast<std::uintptr_t>(y0) & 3u) != 0u ||
+        (w1 != nullptr && (reinterpret_cast<std::uintptr_t>(y1) & 3u) != 0u)) {
+        return false;
+    }
+
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (!dev_is_gfx1030_w32_dev(dev) || g_dense_repack_w32_disabled[dev].load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (!g_dense_repack_w32_any[dev].load(std::memory_order_acquire)) return false;
+
+    if (g_dense_repack_w32_st_state[dev].load(std::memory_order_acquire) == 0) {
+        if (!rdna_dense_repack_w32_selftest(dev, stream)) return false;
+    } else if (g_dense_repack_w32_st_state[dev].load(std::memory_order_acquire) != 2) {
+        return false;
+    }
+
+    DenseRepackEntry a{};
+    DenseRepackEntry b{};
+    {
+        std::lock_guard<std::mutex> lk(g_dense_repack_w32_mu);
+        const auto& m = dense_repack_w32_map();
+        const auto it0 = m.find(DenseRepackKey{dev, w0});
+        if (it0 == m.end() || it0->second.qtype != qtype ||
+            it0->second.n_out != n0 || it0->second.k_in != k_in) {
+            return false;
+        }
+        a = it0->second;
+        if (w1 != nullptr) {
+            const auto it1 = m.find(DenseRepackKey{dev, w1});
+            if (it1 == m.end() || it1->second.qtype != qtype ||
+                it1->second.n_out != n1 || it1->second.k_in != k_in) {
+                return false;
+            }
+            b = it1->second;
+        }
+    }
+
+    const auto* x = static_cast<const Q81*>(x_q8_1);
+    cudaStream_t s = static_cast<cudaStream_t>(stream);
+    const bool use_nt = rdna_dense_repack_w32_nt_on();
+    const DenseRepackEntry* bp = w1 ? &b : nullptr;
+    const int xs = k_in / 32;
+    int c0 = 0;
+    while (c0 < ncols) {
+        const int rem = ncols - c0;
+        const int nc = rem > 8 ? (rem == 9 ? 5 : 8) : rem;
+        const Q81* xc = x + static_cast<std::size_t>(c0) * xs;
+        float* y0c = y0 + static_cast<std::size_t>(c0) * n0;
+        float* y1c = y1 ? (y1 + static_cast<std::size_t>(c0) * n1) : nullptr;
+        dense_repack_launch(a, bp, xc, y0c, y1c, nc, use_nt, s);
+        c0 += nc;
+    }
+    return true;
+}
+
+bool rdna_dense_repack_w32_try_single(const void* w, int qtype, const void* x_q8_1, float* y,
+                                      int n_out, int k_in, int ncols, void* stream) {
+    return rdna_dense_repack_w32_try_pair2(w, nullptr, qtype, x_q8_1, y, nullptr, n_out, 0, k_in, ncols, stream);
+}
+
 #else
 
 bool rdna_q6k_enabled() { return false; }
@@ -4101,6 +5605,11 @@ bool rdna_q80_wmma_mmvq(const void*, const void*, float*, int, int, int, void*) 
 bool rdna_q6k_repack_on() { return false; }
 void register_q6k_repack_w32(const void*, int, int) {}
 void unregister_q6k_repack_w32(const void*) {}
+bool rdna_dense_repack_w32_enabled() { return false; }
+void rdna_dense_repack_w32_register(int, const void*, int, int, int, void*) {}
+bool rdna_dense_repack_w32_selftest(int, void*) { return false; }
+bool rdna_dense_repack_w32_try_single(const void*, int, const void*, float*, int, int, int, void*) { return false; }
+bool rdna_dense_repack_w32_try_pair2(const void*, const void*, int, const void*, float*, float*, int, int, int, int, void*) { return false; }
 
 #endif
 

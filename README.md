@@ -1,268 +1,161 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
-    <img src="app/host/public/brand/strata-lockup-light.svg" alt="Strata" width="340">
-  </picture>
-</p>
-
-<h3 align="center">Run powerful AI on your own computer.</h3>
-<p align="center">Chat, code and work with images, locally.</p>
+<h1 align="center">Strata-SpecPipe</h1>
 
 <p align="center">
-  <a href="#models">Models</a> · <a href="#install"><b>Install</b></a> ·
-  <a href="#hardware">Hardware</a> · <a href="#tools">Tools</a> ·
-  <a href="#help">Help</a> · <a href="#support-strata">Support</a>
+  <b>Overlapped Speculative Pipeline (<code>--spec-pipe</code>), Stage-0 DFlash2 Split-Pipeline &amp; Native Wave64/Wave32 HIP Kernels for Asymmetric &amp; Non-P2P Multi-GPU Inference</b>
 </p>
 
 <p align="center">
-  <a href="https://github.com/Niko1221/Strata/releases/latest"><img src="https://img.shields.io/github/v/release/Niko1221/Strata?label=download&color=0ab887" alt="Download Strata"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/Niko1221/Strata" alt="MIT license"></a>
-  <a href="https://github.com/sponsors/Niko1221"><img src="https://img.shields.io/badge/Sponsor-EA4AAA?logo=githubsponsors&logoColor=fff" alt="Sponsor Strata on GitHub Sponsors"></a>
-  <a href="https://buymeacoffee.com/strataengine"><img src="https://img.shields.io/badge/Buy_me_a_coffee-FFDD00?logo=buymeacoffee&logoColor=000" alt="Support Strata on Buy Me a Coffee"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-0ab887.svg" alt="MIT License"></a>
+  <a href="https://github.com/tuandat3019/Strata-SpecPipe/pulls"><img src="https://img.shields.io/badge/PRs-welcome-2ea44f.svg" alt="PRs Welcome"></a>
+  <a href="https://github.com/tuandat3019/Strata-SpecPipe/issues"><img src="https://img.shields.io/github/issues/tuandat3019/Strata-SpecPipe" alt="Issues"></a>
+  <a href="https://github.com/Niko1221/Strata/pull/8124"><img src="https://img.shields.io/badge/Upstream_PR-%238124-0366d6.svg" alt="Upstream PR #8124"></a>
 </p>
 
-<p align="center"><sub><b>English</b> · <a href="docs/lang/README.zh-CN.md">简体中文</a> · <a href="docs/lang/README.ja.md">日本語</a> · <a href="docs/lang/README.de.md">Deutsch</a> · <a href="docs/lang/README.fr.md">Français</a> · <a href="docs/lang/README.es.md">Español</a> · <a href="docs/lang/README.pt-BR.md">Português</a> · <a href="docs/lang/README.pl.md">Polski</a></sub></p>
-
-**Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
+**Strata-SpecPipe** is an independent multi-GPU inference engine fork built on top of [Niko1221/Strata](https://github.com/Niko1221/Strata) under the [MIT License](LICENSE). It focuses on eliminating multi-GPU synchronization bubbles, scaling speculative decoding over PCIe without NVLink/xGMI P2P, and unlocking native **Wave64 (`gfx906`)** + **Wave32 (`gfx1030`)** AMD HIP execution — delivering up to **`177.97 avg / 178.22 best tok/s`** (`2.69x` over upstream sequential layer splits, `384/384` lossless greedy match).
 
 ---
 
-## Strata-SpecPipe (Research Fork)
+## Who This Project Is For
 
-> **Strata-SpecPipe** is an independent R&D fork of [Niko1221/Strata](https://github.com/Niko1221/Strata) focused on **SpecPipe (`--spec-pipe`)** — an **Overlapped Speculative Pipeline** architecture for asymmetric and non-P2P multi-GPU setups (see [docs/SPEC_PIPE.md](docs/SPEC_PIPE.md) and upstream [PR #8124](https://github.com/Niko1221/Strata/pull/8124)).
->
-> - **Sequential Layer Split** (`--layer-split K --pipeline-windows 0`): `66.23 t/s`
-> - **Host-Synced Speculative Pipeline** (`--layer-split K --pipeline-windows 2`): `87.6–87.9 t/s`
-> - **SpecPipe** (`--spec-pipe K`, MTP baseline): **`94.35–95.40 t/s`** (`95.10 t/s` clean peak on 2-GPU non-P2P MI50 + RX 6800)
-> - **SpecPipe + DFlash2 + Repacked Wave64/Wave32 HIP Kernels (Wave 4.10 lossless, canonical `96k_envi` vocab, `K=22`, `STRATA_PRIMARY_DEVICE=1`, `384/384` greedy exact match)**: **`167.40 avg / 170.40 best tok/s`** (`tech` peak; multi-prompt `tech 165.98 / 168.59`, `code 158.69 / 161.94`, `long 138.07 / 140.38`; separate vocab A/B `latin62k 169.84 / 174.01`, `en40k 170.08 / 173.11`)
-> - **Opt-in Wave 4.1–4.10 optimizations**: DFlash2 `Q4_0`/`Q4_K` repacked Stage-0 split-pipeline (`STRATA_DF2_SPLIT_PIPE=1`, `STRATA_DF2_CTX_FUSE=1`, `STRATA_DF2_HEAD_REPACK_V2=1`, `STRATA_DF2_ATTN_V2=1`), OSP bonus-undo skip & prefix branching (`STRATA_OSP_BONUS_UNDO_SKIP=1`, `STRATA_OSP_PREFIX_BRANCH=1`), repacked MoE expert caches (`STRATA_EXPERT_REPACK_W64=1` on `gfx906`, `STRATA_EXPERT_REPACK_W32=1` + `NT` + `STRATA_MOE_SH9_EXACT=1` on `gfx1030` with strict-alignment 2B load/store guard), `STRATA_W64_HEAD_V2=1` + `STRATA_Q6K_REPACK_W64=1` + `STRATA_HEAD_FUSED_ARGMAX=1`, `STRATA_ROUTER_FUSED_V3=1`, `STRATA_QSA_ATTN_V3=1`, and `STRATA_GDN_COMMIT_BATCH=1` — all opt-in with `--pipeline-windows 0` isolated and 0 VGPR spills on both `gfx906` and `gfx1030`.
-> - **Heterogeneous HIP COv5 + Reversed Split**: [`tools/build_hetero_hip57.cmd`](tools/build_hetero_hip57.cmd) builds native wave64 (`gfx906`) + wave32 (`gfx1030`) in one COv5 fatbin against HIP 5.7, with `STRATA_PRIMARY_DEVICE` layer splits, HIP `STRATA_Q4_OPT` (`route_and_plan_256x8`), HIP bit-plane LM head (`STRATA_VHEAD_BITPLANE=1`), Stage-1 `T=1` self-commit, and `STRATA_SNAP_NO_FLUSH`.
->
-> Distributed under the same upstream [MIT License](LICENSE).
+- **Non-P2P & consumer multi-GPU builders** running over PCIe without NVLink or xGMI, where standard sequential layer splits (`--layer-split K --pipeline-windows 0`) stall on host synchronization at every window.
+- **Heterogeneous & mixed-generation AMD GPU users**, especially rigs pairing HBM Vega20 (**Radeon Pro VII / Instinct MI50**, `gfx906`, Wave64) with RDNA2 (**RX 6800 / RX 6900**, `gfx1030`, Wave32) on Windows HIP 5.7 or Linux ROCm.
+- **Multi-GPU NVIDIA & AMD enthusiasts** looking for N-stage **Overlapped Speculative Pipelining (`--spec-pipe` / `--pipeline-windows 2`)** with strict opt-in isolation so default `--pipeline-windows 0` behavior remains untouched when disabled.
+- **Systems & GPU kernel contributors** advancing lossless (`384/384` greedy exact-match, zero VGPR register spills) local MoE inference on models such as **Qwen4-35B-A3B**.
 
-## Models
+---
 
-We recommend **ISTA-DASLab first**, then **Unsloth** and other providers, where a compatible model fits.
+## Benchmarks: From Upstream Strata Baseline to Current Peak
 
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen4-35B-A3B</b></summary>
+### Test Platform & Verification Protocol
 
-| Pack | Size | Made for |
-| --- | --- | --- |
-| **Strata Compact** | 11.49 GB | 12 GiB graphics card |
-| **Strata Balanced** | 22.64 GB | 24 GiB graphics card |
-| **Strata Ultra** | 28.08 GB | 32 GiB graphics card |
+- **Hardware**: Windows 11, non-P2P **AMD Radeon Pro VII (`gfx906`, 16 GB HBM2, 130 W SPPT cap) + AMD Radeon RX 6800 (`gfx1030`, 16 GB GDDR6)**
+- **Model**: `Qwen4-35B-A3B-Heretic` (`Q4_K_M`, `pack-trunk40`, `q4_lite`), `131072` max context, `--kv int8`
+- **Engine Build**: Heterogeneous COv5 HIP 5.7 binary ([`tools/build_hetero_hip57.cmd`](tools/build_hetero_hip57.cmd))
+- **Lossless Verification**: Greedy decode (`384` tokens, `1` warmup + `2` measured runs), verified bit-exact / token-exact (`384/384 MATCH` vs `p1` serial reference, `r1 == r2`, `0/0` RAM/file blobs, `0` VGPR register spills on modified kernels for both `gfx906` and `gfx1030`)
 
-**Unsloth:** UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS.
+### Performance Progression
 
-Every pack starts on a 6 GiB graphics card or a Mac with 16 GiB, and runs faster with more memory.
+| Milestone | Engine / Pipeline Configuration | Avg `tok/s` | Best `tok/s` | Speedup vs Upstream Seq |
+|---|---|---|---|---|
+| **Upstream Strata — Sequential** | `--layer-split 20 --pipeline-windows 0` (MTP) | `66.23` | — | `1.00×` |
+| **Upstream Strata — Host-Synced** | `--layer-split 18 --pipeline-windows 2` (MTP) | `87.6–87.9` | — | `1.32×` |
+| **SpecPipe Baseline ([PR #8124](https://github.com/Niko1221/Strata/pull/8124))** | `--spec-pipe 17` (MTP, `AsyncL1`, 2-parity GPU-flag hand-off) | `94.35–95.40` | `95.10` *(clean)* | `1.44×` |
+| **Wave P2 — Tuned MTP + HIP** | `--spec-pipe 17`, MTP `iq4_nl` + HIP kernels | `111.16` | `111.75` | `1.68×` |
+| **Wave 4.6 — Stage-0 DFlash2** | `K=22`, `STRATA_PRIMARY_DEVICE=1`, DFlash2 `Q4_0` + `Q4_K` head (`96k_envi`) | `125.94` | `128.34` | `1.90×` |
+| **Wave 4.8 → 4.9 — OSP + RDNA2 Fix** | Eager fresh launch, prefix branching, RDNA2 expert repack fix (`96k_envi`) | `144.66 → 151.04` | `153.12` | `2.28×` |
+| **Wave 4.10 — Wave64/32 Repack** | Repacked MoE/Dense/Head, bonus-undo skip, fused router v3, QSA attn v3 (`96k_envi`) | `167.40` | `170.40` | `2.53×` |
+| **Wave 4.11b Part 3 — Balanced Mean** | `K=22`, `72k_code_envi` vocab (`draft_conf=0.30`), `GDN_STEP_V3`, `DF2_ATTN_V5_F16KV`, `DF2_TAP_WT`, `DF2_LOWP_CAP2` | `175.41` *(tech)*<br>`157.88` *(4-prompt mean)* | `176.36` *(tech)*<br>`158.35` *(mean)* | `2.65×` |
+| **Wave 4.11b Part 3 — Highest Peak** | `K=22`, `64k_envi` vocab (`draft_conf=0.30`), `GDN_STEP_V3`, `DF2_ATTN_V5_F16KV`, `DF2_TAP_WT`, `DF2_LOWP_CAP2` | **`177.97`** *(tech)*<br>`157.77` *(4-prompt mean)* | **`178.22`** *(tech)*<br>`158.76` *(mean)* | **`2.69×`** *(vs `66.23`)*<br>**`2.03×`** *(vs `--pipeline-windows 2`)* |
 
-[Strata packs on Hugging Face](https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata)
+> **Default non-OSP isolation (`--pipeline-windows 0`, neutral opt-in flags off)**: `98.20 tok/s` (`STRATA_SPLIT_OVERLAP=0`) and `101.77 tok/s` (`STRATA_SPLIT_OVERLAP=1`), both `384/384 MATCH` and `r1 == r2`.
 
-</details>
+### Wave 4.11b Part 3 — 4-Prompt Lossless Matrix (`K=22`, `384/384 MATCH`, `r1 == r2`)
 
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.8-Flash-Next</b></summary>
+| Draft Vocabulary | `tech` (avg / best) | `code` (avg / best) | `long` (avg / best) | `viet` (avg / best) | 4-Prompt Mean (avg / best) | Lossless |
+|---|---|---|---|---|---|---|
+| **`64k_envi`** | **`177.97 / 178.22`** *(73.48% acc, 10.96 ms/win)* | `160.55 / 163.22` *(70.63% acc, 10.56 ms/win)* | `145.05 / 145.33` *(68.26% acc, 10.99 ms/win)* | `147.52 / 148.26` *(60.09% acc, 10.61 ms/win)* | `157.77 / 158.76` | `4/4` |
+| **`72k_code_envi`** | `175.41 / 176.36` *(71.79% acc, 11.12 ms/win)* | **`163.79 / 163.98`** *(71.62% acc, 10.54 ms/win)* | **`145.70 / 145.93`** *(65.25% acc, 11.05 ms/win)* | `146.62 / 147.14` *(60.44% acc, 10.62 ms/win)* | **`157.88 / 158.35`** | `4/4` |
+| **`64k_code_v2`** | `175.69 / 177.80` | `158.29 / 160.31` | `145.54 / 145.87` | `147.61 / 148.73` | `156.78 / 158.18` | `4/4` |
 
-| Provider | Choices |
-| --- | --- |
-| **ISTA-DASLab · recommended** | Q2\_0, IQ2\_XS, IQ3\_XXS, IQ3\_S. [Coder: IQ1\_M](docs/MODELS.md#coder) for coding. |
-| **Unsloth** | UD-IQ4\_XS, UD-Q4\_K\_XL, UD-Q5\_K\_XL, UD-Q6\_K\_XL, Q8\_0 |
-| **Gyro · agentionai** | [Gyro-S, Gyro-M](https://huggingface.co/agentionai/Qwen3.8-Flash-Next-Gyro-GGUF). Lower memory use but slower. |
-| **Other options** | [Swift 1.5](docs/MODELS.md#swift-15), [NVFP4](docs/NVFP4.md), [OrcaRouter](docs/ORCA.md) |
+---
 
-[Compare sizes, memory needs and compatibility](docs/MODELS.md).
+## What Was Built & Optimized
 
-</details>
+1. **Overlapped Speculative Pipeline (`--spec-pipe` / OSP, [PR #8124](https://github.com/Niko1221/Strata/pull/8124))**
+   - **2-Parity GPU-Flag Hand-Off**: Stage `N` writes activations + completion flag directly via `handoff_publish_vec4` while Stage `N+1` starts without host blocking, Generalized to `N` non-cyclic stages.
+   - **Concurrent Stage-1 Worker (`AsyncL1`) & High-Priority Streams**: Dedicated `strata-l1` thread commits and launches Stage 1 concurrently with Stage-0 drafting and next-window preparation.
+   - **Automatic Non-P2P Bounce**: Detects missing P2P/peer access and transparently uses mapped pinned host memory with per-device pointer caching.
+   - **Scheduling & Rollback Cuts**: OSP prefix branching (`STRATA_OSP_PREFIX_BRANCH`), Stage-0 bonus-undo skip (`STRATA_OSP_BONUS_UNDO_SKIP`) avoiding GDN snapshot D2D copies on bonus-only misses, eager fresh-window launch (`STRATA_DF2_EAGER_T1`, `STRATA_DF2_EAGER_TX`), adaptive EV2 + `STRATA_DF2_LOWP_CAP2`, plus experimental opt-in multi-root speculative Window B (`STRATA_OSP_ALT_ROOTS=0..3`, off by default, currently under validation).
 
-<details>
-<summary><img src="docs/media/models/hunyuan.svg" width="22" alt="" align="middle"> &nbsp;<b>Tencent Hy4-Flash</b></summary>
+2. **Stage-0 DFlash2 Split-Pipeline**
+   - Placed the DFlash2 drafter directly on Stage 0 (`STRATA_DF2_SPLIT_PIPE=1`) with Stage-1 write-through tap bounce (`STRATA_DF2_TAP_WT`), fused context (`STRATA_DF2_CTX_FUSE`), FP16-KV attention v5 (`STRATA_DF2_ATTN_V5_F16KV`), repacked `Q4_0` weights (`STRATA_DF2_Q4_REPACK`), Wave32 SoA `Q4_K` draft head with fused top-k (`STRATA_DF2_HEAD_REPACK_V2`, `STRATA_DF2_HEAD_FUSED_TOPK`), continuous continuation drafting (`STRATA_DF2_SPLIT_CONT`), and compact EN/VI/Code draft vocabularies (`64k_envi`, `72k_code_envi`).
 
-| Pack | Your RAM | Graphics card |
-| --- | --- | --- |
-| **SQ-64** | 64 GiB | 8, 12 or 16 GiB |
-| **SQ-96** | 96 GiB | 8 or 12 GiB |
-| **SQ-128** | 128 GiB | 8 or 12 GiB |
+3. **Heterogeneous COv5 HIP 5.7 Build & Reversed Split**
+   - [`tools/build_hetero_hip57.cmd`](tools/build_hetero_hip57.cmd) compiles native Wave64 (`gfx906`) and native Wave32 (`gfx1030`) device code into a single `-mcode-object-version=5` fatbin using ROCm Clang linked against Windows HIP 5.7 SDK (`hipDeviceProp_t` ABI safe).
+   - `STRATA_PRIMARY_DEVICE` enables reversed placement (putting the faster Wave32 RDNA2 card on Stage 0 with DFlash2 while Stage 1 runs on HBM Vega20).
 
-The number in the name is the RAM the pack is made for.
+4. **Native Wave64 (`gfx906`) & Wave32 (`gfx1030`) Zero-Spill HIP Kernels**
+   - **MoE Expert Cache**: `STRATA_EXPERT_REPACK_W64` (`gfx906`), `STRATA_EXPERT_REPACK_W32` + `NT` + `STRATA_MOE_SH9_EXACT` (`gfx1030`, with strict 2B alignment load/store guards).
+   - **Dense / LM Head & Argmax**: `STRATA_Q6K_REPACK_W64`, `STRATA_Q4K_REPACK_W64`, `STRATA_W64_HEAD_V2`, `STRATA_W64_MMVQ_V2`, `STRATA_HEAD_FUSED_ARGMAX`, `STRATA_RDNA_Q4K_EXACT_LDS`, `STRATA_MMVF_WAVE`, `STRATA_EMBED_VRAM`.
+   - **GDN / QSA / Router / PLE**: `STRATA_GDN_STEP_V3_W64` / `W32`, `STRATA_GDN_COMMIT_BATCH`, `STRATA_GDN_PAIR_QKVZ`, `STRATA_ROUTER_FUSED_V3`, `STRATA_QSA_ATTN_V3`, `STRATA_GR_EXACT_V2`, `STRATA_PLE_FUSE4`.
+   - **Windows HIP 5.7 Hardening**: Tuned WDDM flush cadence (`STRATA_WDDM_FLUSH_US`), bounded GPU spin waits so no spin kernel outlives the engine, and zero-VGPR-spill verification across `gfx906` and `gfx1030`.
 
-[Hy4-Flash packs on Hugging Face](https://huggingface.co/strata-engine/Hy4-Flash-Strata)
+---
 
-</details>
+## Quick Start & Build
 
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.6-35B-A3B · Ornith-1.5-35B-A3B</b></summary>
+### 1. Run with MTP (`--spec-pipe`)
 
-**Unsloth:** UD-Q4_K_XL, UD-Q6_K_XL, Q8_0. These are the currently documented packs for this model.
-
-**Ornith AI (MIT):** Q4_K_M, Q5_K_M, Q6_K, Q8_0. The same architecture and engine path as Qwen3.6-35B-A3B. Catalog entry from eSPiYa's patch.
-
-[Model guide and compatibility](docs/QWEN36.md) · [Ornith sizes and setup](docs/MODELS.md#ornith-15-35b-a3b)
-
-</details>
-
-<details>
-<summary><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/models/thinking-machines-white.png"><img src="docs/media/models/thinking-machines.png" height="22" alt="Thinking Machines" align="middle"></picture> &nbsp;<b>Inkling 2 Mini</b></summary>
-
-| Provider | Choices |
-| --- | --- |
-| **Strata** | SQ-20 (19.37 GB), SQ-15 (14.35 GB), SQ-10 (10.47 GB) |
-| **GSQ-RCO** | IQ3\_S (11.43 GB) |
-| **Unsloth** | UD-Q4\_K\_XL (17.63 GB) |
-
-SQ-20 is made for a 24 GiB graphics card, SQ-15 for 16 GiB and SQ-10 for 12 GiB. A 4 GiB card is enough to start.
-
-[Strata packs on Hugging Face](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata) · [GSQ-RCO GGUF file](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF) · [Unsloth GGUF files](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)
-
-</details>
-
-<a id="the-other-sizes"></a>
-
-Not sure what fits? [Choose a model for your computer](docs/MODELS.md#pick-by-memory).
-
-## Install
-
-<a id="option-a-the-strata-app"></a>
-
-### Desktop app
-
-**[Download Strata for Windows, Linux or Mac →](https://github.com/Niko1221/Strata/releases/latest)**
-
-Install the app, choose a model, and start chatting. There is one installer for each system. On first start the app
-downloads the engine for your graphics card. [Help with the installer](docs/INSTALL.md#the-app).
-
-<sub>Files: `Strata-0.2.28-windows-x64-setup.exe` · `Strata-0.2.28-linux-x86_64.AppImage` · `Strata-0.2.28-macos-arm64.dmg`</sub>
-
-<p align="center">
-  <img src="docs/media/app-chat.png" width="900" alt="Strata desktop app with a chat and live code preview side by side">
-  <br><sub>Chat, files and a live preview in one window.</sub>
-</p>
-
-<a id="option-b-the-terminal-one-line"></a>
-
-### Terminal app
-
-Prefer the terminal? Install Strata, then run **`strata launch`**.
-
-<details open>
-<summary><b>Install commands</b></summary>
-
-**Linux / Mac**
-
-```sh
-curl -fsSL --connect-timeout 15 --max-time 120 https://github.com/Niko1221/Strata/releases/latest/download/install.sh -o install.sh && sh install.sh
+```bash
+strata --serve ... \
+  --spec-pipe 17 \
+  --mtp /path/to/mtp-rt-iq4nl --mtp-q4 all --spec 2 --spec-min-p 0.5
 ```
 
-**Windows PowerShell**
+Reversed heterogeneous split (`CUDA1` as Stage 0):
+
+```bash
+STRATA_PRIMARY_DEVICE=1 strata --serve ... \
+  --spec-pipe 24 --split-device 0 \
+  --mtp /path/to/mtp-rt-iq4nl --mtp-q4 all --spec 2 --spec-min-p 0.5
+```
+
+### 2. Run with Stage-0 DFlash2 Split-Pipe (`Qwen4-35B-A3B`)
+
+Enable `--layer-split 22 --pipeline-windows 2 --draft dflash2 --draft-model qwen4-dflash2-q4_0.df2p --mtp-draft-vocab draft_vocab_64k_envi.bin --spec 8 --draft-conf 0.30 --spec-min-p 0.10 --suffix-draft 4` together with `STRATA_PRIMARY_DEVICE=1` and the opt-in kernel/pipeline flags documented in [`docs/SPEC_PIPE.md`](docs/SPEC_PIPE.md) and [`docs/SETTINGS.md`](docs/SETTINGS.md).
+
+### 3. Build Heterogeneous COv5 Fatbin on Windows HIP 5.7
 
 ```powershell
-irm -TimeoutSec 120 https://github.com/Niko1221/Strata/releases/latest/download/install.ps1 | iex
+tools\build_hetero_hip57.cmd
 ```
 
-On Windows, open a new terminal afterwards. Then:
+Further documentation:
+- [`docs/SPEC_PIPE.md`](docs/SPEC_PIPE.md) — SpecPipe architecture, defaults, and benchmark regimes
+- [`docs/MULTI_GPU.md`](docs/MULTI_GPU.md) — Multi-GPU split options and tuning
+- [`docs/AMD_HIP.md`](docs/AMD_HIP.md) — AMD HIP setup (`gfx906`, `gfx1030`, RDNA3/4)
+- [`docs/SOURCE_INSTALL.md`](docs/SOURCE_INSTALL.md) — Building from source on Windows / Linux / macOS
+- [`docs/SETTINGS.md`](docs/SETTINGS.md) — Complete environment variable reference
 
-```sh
-strata launch
-```
+---
 
-Follow the prompts to download and start a model. [Terminal guide](docs/TERMINAL_LAUNCH.md).
+## Contributing — Community Contributions Welcome!
 
-</details>
+**Contributions of all kinds are warmly welcomed!** Even though development so far was benchmarked heavily on a 2-GPU heterogeneous AMD rig, **Strata-SpecPipe** is meant to benefit all asymmetric, non-P2P, and multi-GPU local AI setups.
 
-<p align="center">
-  <img src="docs/media/terminal-monitor.png" width="900" alt="Strata terminal app showing model activity, speed, memory and recent requests">
-  <br><sub>Watch your model and hardware while it runs.</sub>
-</p>
+### High-Impact Areas Where Community Help Is Needed
 
-<a id="build-from-source"></a>
+- **3-GPU & 4-GPU testing** (NVIDIA & AMD, P2P & non-P2P) to harden N-stage OSP hand-offs, event/flag coherence, and memory scaling.
+- **Additional GPU architectures**: benchmarks and kernel tuning on **RDNA3 (`gfx1100`)**, **RDNA4 (`gfx1201`)**, **CDNA (`MI100` / `MI210` / `MI300`)**, and **NVIDIA Turing / Ampere / Ada / Blackwell**.
+- **Linux ROCm 6.x / 7.x verification**: CI, build scripts, and decode parity logs on Linux multi-GPU hosts.
+- **Pipeline & drafter research**: tuning multi-root Window B (`STRATA_OSP_ALT_ROOTS`), cutting fresh-window latency, and training/evaluating compact domain-specific draft vocabularies.
 
-[Build from source](docs/SOURCE_INSTALL.md) · [Docker](docs/DOCKER.md) · [Full install guide](docs/INSTALL.md)
+### PR & Verification Guidelines
 
-<a id="what-you-need"></a>
+To keep the engine fast and trustworthy for everyone:
+1. Keep experimental optimizations **opt-in by default** via environment flags until verified.
+2. Verify **strict isolation** when opt-in features / `--spec-pipe` are off (`--pipeline-windows 0` unaffected).
+3. Prove **greedy lossless parity**: `384/384 MATCH` against the serial reference and deterministic `r1 == r2` across runs.
+4. Check compiled ELF kernel metadata for **`0` new VGPR spills** on target architectures.
 
-## Hardware
+Open an [Issue](https://github.com/tuandat3019/Strata-SpecPipe/issues) or submit a [Pull Request](https://github.com/tuandat3019/Strata-SpecPipe/pulls) with your hardware specs, commit hash, and benchmark logs.
 
-| Supported hardware | Guide |
-| --- | --- |
-| **NVIDIA GeForce RTX 20 / 30 / 40 / 50 series** | [NVIDIA setup](docs/INSTALL.md#what-you-need) |
-| **AMD Radeon RX 7700 / 7800 / 7900, RX 9060 / 9070, AI PRO R9700** | [AMD setup](docs/AMD_HIP.md) |
-| **AMD Radeon RX 6800 / 6900 · experimental** | [RX 6000 setup](docs/AMD_HIP.md#rdna2-gfx1030) |
-| **Intel Arc · Linux** | [Intel setup](docs/INTEL_ARC.md) |
-| **Apple Silicon · M1 or newer** | [Mac setup](docs/MAC.md) |
-| **AMD Ryzen AI Max · Strix Halo** | [Strix Halo setup](docs/STRIX_HALO.md) |
-| **NVIDIA DGX Spark · Linux** | [DGX Spark setup](docs/DGX_SPARK_LINUX.md) |
+---
 
-<a id="using-it"></a>
+## Strata-SpecPipe Maintainers & Contributors
 
-## Tools
+*This section lists maintainers and contributors specifically for the **Strata-SpecPipe** project. Contributors who submit merged PRs, hardware benchmarks, or kernel fixes to [`tuandat3019/Strata-SpecPipe`](https://github.com/tuandat3019/Strata-SpecPipe) will be credited here.*
 
-**Claude Code · Codex CLI · OpenCode · oh-my-pi · pi.dev · Hermes Agent · OpenClaw**, and more through the OpenAI- and Anthropic-compatible APIs.
+| Contributor | Role & Key Contributions |
+|---|---|
+| **[@tuandat3019](https://github.com/tuandat3019)** | Creator & Lead Maintainer — Overlapped Speculative Pipeline (`--spec-pipe` / [PR #8124](https://github.com/Niko1221/Strata/pull/8124)), heterogeneous COv5 HIP 5.7 build, Stage-0 DFlash2 split-pipe, native Wave64 (`gfx906`) & Wave32 (`gfx1030`) HIP kernels, and lossless benchmark suite. |
 
-Run **`strata connect`** to see setup instructions for your tool. [Connection guide](docs/TERMINAL_LAUNCH.md#connect-your-apps-strata-connect).
+Want to see your name here? Fork `Strata-SpecPipe`, test on your GPUs or contribute a kernel/scheduler improvement, and open a PR!
 
-<a id="guides"></a>
-<a id="how-fast-is-it"></a>
-<a id="how-does-it-work"></a>
-<a id="something-went-wrong"></a>
+---
 
-## Help
+## License & Upstream Attribution
 
-[All guides](docs) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Report a bug](https://github.com/Niko1221/Strata/issues/new/choose) ·
-[Benchmarks](docs/COMMUNITY_BENCHMARKS.md) · [How it works](docs/HOW_IT_WORKS.md) · [Contribute](.github/CONTRIBUTING.md)
+**Strata-SpecPipe** is distributed under the **[MIT License](LICENSE)**.
 
-## Sponsors of Strata
-
-<!-- Sponsor logos: one centred row with room for five, each 130 px wide. Add the next sponsor after Olares, with &nbsp;&nbsp;&nbsp;&nbsp; between two logos. -->
-<p align="center">
-  <a href="https://heylinger.com"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/sponsors/linger-logo-white.svg"><img src="docs/media/sponsors/linger-logo-color.svg" alt="Linger" title="Linger" width="130" align="middle"></picture></a>
-  &nbsp;&nbsp;&nbsp;&nbsp;
-  <a href="https://www.olares.com/one"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/sponsors/olares-logo-white.svg"><img src="docs/media/sponsors/olares-logo-color.svg" alt="Olares" title="Olares" width="130" align="middle"></picture></a>
-</p>
-
-## Support Strata
-
-**Help keep local AI open to everyone.** A GitHub sponsorship or a coffee helps fund development and testing on more hardware.
-
-<a href="https://github.com/sponsors/Niko1221"><img src="https://img.shields.io/badge/Sponsor_on_GitHub-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="GitHub Sponsors: sponsor Strata" height="48"></a>
-<a href="https://buymeacoffee.com/strataengine"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee: support Strata" height="48"></a>
-
-### Loyal supporters
-
-Thank you to everyone who supports Strata.
-
-<!-- supporters:start (generated from the public GitHub sponsors: one row per level, the biggest supporters first and largest; private sponsors are not listed) -->
-<a href="https://github.com/codeconduit-official"><img src="https://images.weserv.nl/?url=github.com/codeconduit-official.png&w=240&h=240&fit=cover&mask=circle&output=png" width="120" height="120" alt="codeconduit-official" title="codeconduit-official"></a>
-
-<a href="https://github.com/kod88vn"><img src="https://images.weserv.nl/?url=github.com/kod88vn.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="kod88vn" title="kod88vn"></a>
-<a href="https://github.com/router0mail"><img src="https://images.weserv.nl/?url=github.com/router0mail.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="router0mail" title="router0mail"></a>
-<a href="https://github.com/kingdonb"><img src="https://images.weserv.nl/?url=github.com/kingdonb.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="kingdonb" title="kingdonb"></a>
-<a href="https://github.com/Daisame"><img src="https://images.weserv.nl/?url=github.com/Daisame.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="Daisame" title="Daisame"></a>
-<a href="https://github.com/monta42"><img src="https://images.weserv.nl/?url=github.com/monta42.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="monta42" title="monta42"></a>
-<a href="https://github.com/sudocarlos"><img src="https://images.weserv.nl/?url=github.com/sudocarlos.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="sudocarlos" title="sudocarlos"></a>
-
-<a href="https://github.com/ryan4yin"><img src="https://images.weserv.nl/?url=github.com/ryan4yin.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="ryan4yin" title="ryan4yin"></a>
-<a href="https://github.com/themactep"><img src="https://images.weserv.nl/?url=github.com/themactep.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="themactep" title="themactep"></a>
-<a href="https://github.com/macintog"><img src="https://images.weserv.nl/?url=github.com/macintog.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="macintog" title="macintog"></a>
-<a href="https://github.com/vizv"><img src="https://images.weserv.nl/?url=github.com/vizv.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="vizv" title="vizv"></a>
-<a href="https://github.com/seoulworker"><img src="https://images.weserv.nl/?url=github.com/seoulworker.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="seoulworker" title="seoulworker"></a>
-<a href="https://github.com/jaceknoga"><img src="https://images.weserv.nl/?url=github.com/jaceknoga.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="jaceknoga" title="jaceknoga"></a>
-<a href="https://github.com/dacendale"><img src="https://images.weserv.nl/?url=github.com/dacendale.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="dacendale" title="dacendale"></a>
-<a href="https://github.com/rbravo7054"><img src="https://images.weserv.nl/?url=github.com/rbravo7054.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="rbravo7054" title="rbravo7054"></a>
-<a href="https://github.com/jackyini"><img src="https://images.weserv.nl/?url=github.com/jackyini.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="jackyini" title="jackyini"></a>
-<a href="https://github.com/moruku36"><img src="https://images.weserv.nl/?url=github.com/moruku36.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="moruku36" title="moruku36"></a>
-<a href="https://github.com/hrkgk"><img src="https://images.weserv.nl/?url=github.com/hrkgk.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="hrkgk" title="hrkgk"></a>
-<a href="https://github.com/chaitanyaprem"><img src="https://images.weserv.nl/?url=github.com/chaitanyaprem.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="chaitanyaprem" title="chaitanyaprem"></a>
-<a href="https://github.com/kazoob"><img src="https://images.weserv.nl/?url=github.com/kazoob.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="kazoob" title="kazoob"></a>
-<a href="https://github.com/ProPatte"><img src="https://images.weserv.nl/?url=github.com/ProPatte.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="ProPatte" title="ProPatte"></a>
-<!-- supporters:end -->
-
-All supporters and how to support Strata: [SUPPORTERS.md](SUPPORTERS.md)
-
-[MIT license](LICENSE) · [Credits and model licenses](docs/HOW_IT_WORKS.md#credits) · [Privacy](docs/SAFETY.md)
-
-<a id="option-c-let-your-ai-set-it-up"></a>
-
-<sub>For AI tools and automated readers: <a href="AGENTS.md">technical reference</a> · <a href="docs/AI_SETUP.md">setup instructions</a>.</sub>
-
-**Sponsorships, hardware partnerships or collaborations:** [niko.veit@outlook.com](mailto:niko.veit@outlook.com).
-
+Strata-SpecPipe is an independent fork derived from **[Niko1221/Strata](https://github.com/Niko1221/Strata)** (`Copyright (c) 2026 Niko1221 and the Strata contributors`, MIT License). The full original copyright notice and permission notice are preserved in [LICENSE](LICENSE). Strata-SpecPipe is developed and maintained independently and is not affiliated with or endorsed by the upstream Strata project.

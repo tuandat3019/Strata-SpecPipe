@@ -162,6 +162,17 @@ void unregister_q6k_repack_w32(const void* w);
 void register_q4k_repack_w64(const void* w, int n_in, int n_out);
 void unregister_q4k_repack_w64(const void* w);
 
+/// STRATA_RDNA_DENSE_REPACK_W32=1 (opt-in, default 0, gfx1030 Wave32 only):
+/// Load-time / pre-capture non-overlapping 512B/Wave32 SoA repack for Q4_K (12) and Q6_K (14)
+/// with k_in in {2048, 4096} and ncols in 1..8, single and pair2. Leaves raw weights untouched for prefill.
+bool rdna_dense_repack_w32_enabled();
+void rdna_dense_repack_w32_register(int dev, const void* w_raw, int qtype, int n_out, int k_in, void* stream);
+bool rdna_dense_repack_w32_selftest(int dev, void* stream);
+bool rdna_dense_repack_w32_try_single(const void* w, int qtype, const void* x_q8_1, float* y,
+                                      int n_out, int k_in, int ncols, void* stream);
+bool rdna_dense_repack_w32_try_pair2(const void* w0, const void* w1, int qtype, const void* x_q8_1,
+                                     float* y0, float* y1, int n0, int n1, int k_in, int ncols, void* stream);
+
 void native_q8_0_f32(const void* weights, const float* x, void* scratch_q8_1,
                       float* y, int n_in, int n_out, int ncols, void* stream);
 

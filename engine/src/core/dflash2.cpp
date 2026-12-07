@@ -53,14 +53,23 @@ void df2_conv_quant_ex(const float* x, const float* dyn, int dyn_stride, const f
 void df2_swiglu_quant_ex(const float* gate, const float* up, int rows, int I, void* xq, float* xd, bool xd_pair, void* stream);
 void df2_conv_rms_quant_ex(const float* x, const float* dyn, int dyn_stride, const float* base, float* h, const float* gamma,
                            float* xn, int rows, int H, int group, float eps, void* xq, float* xd, bool xd_pair, void* stream);
+void df2_conv_rms_quant_head_q81_ex(const float* x, const float* dyn, int dyn_stride, const float* base, float* h, const float* gamma,
+                                    float* xn, int rows, int H, int group, float eps, void* xq, float* xd, bool xd_pair,
+                                    void* head_q81, int head_ndraft, void* stream);
+void df2_conv_rms_quant_baseline_ex(const float* x, const float* dyn, int dyn_stride, const float* base, float* h, const float* gamma,
+                                    float* xn, int rows, int H, int group, float eps, void* xq, float* xd, bool xd_pair, void* stream);
 void df2_attention_ex(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk,
                       const int32_t* anchor_pos, int ring_slots, int window, int q_heads, int kv_heads, float* part,
                       void* xq, float* xd, bool xd_pair, void* stream, const int64_t* tag, const int32_t* epoch, bool causal);
 void df2_attention_f16kv_ex(const float* q, const void* kring_h, const void* vring_h, const float* kblk, const float* vblk,
                             const int32_t* anchor_pos, int ring_slots, int window, int q_heads, int kv_heads, float* part,
                             void* xq, float* xd, bool xd_pair, void* stream, const int64_t* tag, const int32_t* epoch, bool causal);
+void df2_attention_f16kv_v2_ref_ex(const float* q, const void* kring_h, const void* vring_h, const float* kblk, const float* vblk,
+                                    const int32_t* anchor_pos, int ring_slots, int window, int q_heads, int kv_heads, float* part,
+                                    void* xq, float* xd, bool xd_pair, void* stream, const int64_t* tag, const int32_t* epoch, bool causal);
 void df2_gemm_ex(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols,
                  bool xd_pair, float* splitk_part, void* stream);
+void df2_gemm_repack_v1_ref_ex(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream);
 void df2_gemm_conv_quant_ex(const void* w_q4, const float* x, const void* in_xq, const float* in_xd, float* dyn, int dyn_stride,
                              const float* base, void* out_xq, float* out_xd, int ncols, int H, int group, bool xd_pair, void* stream);
 void df2_gemm_swiglu_quant_ex(const void* w_gate_q4, const void* w_up_q4, const void* in_xq, const float* in_xd,
@@ -68,6 +77,8 @@ void df2_gemm_swiglu_quant_ex(const void* w_gate_q4, const void* w_up_q4, const 
 void df2_gemm_conv_quant_v2_ex(const void* w_conv_q4, const float* x, const void* in_xq, const float* in_xd, float* dyn, int dyn_stride,
                                 const float* base, void* out_xq, float* out_xd, int ncols, int H, int group, bool xd_pair, void* stream);
 void df2_gemm_swiglu_quant_v2_ex(const void* w_gate_q4, const void* w_up_q4, const void* in_xq, const float* in_xd,
+                                  void* out_xq, float* out_xd, int I, int ncols, bool q4_repack, bool xd_pair, void* stream);
+void df2_gemm_swiglu_quant_v5_ex(const void* w_gate_q4, const void* w_up_q4, const void* in_xq, const float* in_xd,
                                   void* out_xq, float* out_xd, int I, int ncols, bool q4_repack, bool xd_pair, void* stream);
 void df2_gemm_conv_rms_quant_v4(const void* w_repack, const void* in_xq, const float* in_xd, int n_in, int ncols,
                                 const float* dyn, int dyn_stride, const float* base, float* h, const float* gamma, float* xn,
@@ -78,6 +89,10 @@ void df2_down_splitk3_conv_rms_quant_v4(const void* w_down_repack, const void* i
 void df2_head_repack_q4k_v3(const void* w_q4k, void* head_qdm, int n_in, int n_out, void* stream);
 bool df2_head_repack_v3_fused_topk(const void* head_qdm, const void* x_q8_1, const int32_t* idx_map,
                                    int n_in, int n_out, int ncols, uint32_t* scratch, float* val, int32_t* tok, void* stream);
+void df2_select_ex(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
+                   const int32_t* anchor_tok, int32_t* out_tok, float* out_prob,
+                   int32_t* m_sent, float* m_rw_hsel, float* m_rw_topval, int32_t* m_rw_toptok,
+                   void* stream, bool cb_q4, int32_t* out_alt_tok = nullptr, float* out_alt_prob = nullptr);
 void df2_write_sentinel(int32_t* m_sent, int32_t val, void* stream);
 }  // namespace strata::kernels
 
@@ -454,6 +469,46 @@ bool df2_attn_v4_f16kv_env() {
     return on;
 }
 
+bool df2_attn_v5_f16kv_env() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_DF2_ATTN_V5_F16KV");
+        return e != nullptr && e[0] != '\0' && std::atoi(e) != 0;
+    }();
+    return on;
+}
+
+bool df2_conv_1launch_env() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_DF2_CONV_1LAUNCH");
+        return e != nullptr && e[0] != '\0' && std::atoi(e) != 0;
+    }();
+    return on;
+}
+
+bool df2_tail_fuse_env() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_DF2_TAIL_FUSE");
+        return e != nullptr && e[0] != '\0' && std::atoi(e) != 0;
+    }();
+    return on;
+}
+
+bool df2_q4_repack_v4_env() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_DF2_Q4_REPACK_V4");
+        return e != nullptr && e[0] != '\0' && std::atoi(e) != 0;
+    }();
+    return on;
+}
+
+bool df2_swiglu_fuse_v5_env() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_DF2_SWIGLU_FUSE_V5");
+        return e != nullptr && e[0] != '\0' && std::atoi(e) != 0;
+    }();
+    return on;
+}
+
 bool df2_ctx_fuse_env() {
     static const bool on = [] {
         const char* e = std::getenv("STRATA_DF2_CTX_FUSE");
@@ -502,6 +557,21 @@ float df2_fp16_to_fp32_cpu(uint16_t h) {
     return f;
 }
 
+float df2_bf16_to_fp32_cpu(uint16_t b) {
+    const uint32_t bits = static_cast<uint32_t>(b) << 16;
+    float f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+float df2_q4_0_row_at_cpu(const uint8_t* row, int i) {
+    const uint8_t* blk = row + static_cast<size_t>(i >> 5) * 18;
+    const uint16_t hbits = static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8);
+    const float d = df2_fp16_to_fp32_cpu(hbits);
+    const int j = i & 31, byte = blk[2 + (j & 15)];
+    return static_cast<float>((j < 16 ? (byte & 15) : (byte >> 4)) - 8) * d;
+}
+
 }  // namespace
 
 Dflash2Drafter::~Dflash2Drafter() {
@@ -539,6 +609,9 @@ Dflash2Drafter::~Dflash2Drafter() {
     if (h_meta_) cudaFreeHost(h_meta_);
     if (h_out_) cudaFreeHost(h_out_);
     if (h_rw_out_) cudaFreeHost(h_rw_out_);
+    for (int s = 0; s < 2; ++s) {
+        if (h_rw_buf_[s]) cudaFreeHost(h_rw_buf_[s]);
+    }
     if (h_sent_) cudaFreeHost(h_sent_);
     if (cs_) cudaStreamDestroy(cs_);
     if (cs2_) cudaStreamDestroy(cs2_);
@@ -818,6 +891,14 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
         fseeko(f, data_off + (off_t) t.off, SEEK_SET);
 #endif
         if (std::fread(stage.data(), 1, t.bytes, f) != t.bytes) { err = "dflash2: the pack is shorter than its index"; return false; }
+        if (cpu_rewalk_) {
+            if (t.name == "candidate_selector.predecessor_codebook") {
+                pred_cb_q4_ = (t.dtype == "q4_0");
+                pred_cb_host_ = std::make_shared<std::vector<uint8_t>>(stage.begin(), stage.begin() + t.bytes);
+            } else if (t.name == "candidate_selector.successor_codebook") {
+                succ_cb_host_ = std::make_shared<std::vector<uint8_t>>(stage.begin(), stage.begin() + t.bytes);
+            }
+        }
         if (t.dtype == "q8_0") {   // GGUF blocks -> the tiled qs plane at the tensor's offset, then the d plane (same total bytes)
             if (cudaMemcpy(tmp, stage.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "dflash2: weight upload failed"; return false; }
             kernels::df2_q8_tile(tmp, blob_ + t.off, blob_ + t.off + (uint64_t) t.rows * (uint64_t) t.cols, (int) t.cols, t.rows * t.cols / 32, nullptr);
@@ -826,7 +907,8 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
             if (cudaMemcpy(blob_ + t.off, stage.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "dflash2: weight upload failed"; return false; }
         } else if (t.dtype == "q4_0") {   // GGML Q4_0 blocks -> Q4_REPACK or tiled nibble/d planes (same total bytes)
             if (cudaMemcpy(tmp, stage.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "dflash2: weight upload failed"; return false; }
-            if ((df2_q4_repack_env() || df2_q4_repack_v2_env() || df2_q4_repack_v3_env()) && (t.cols % 1024 == 0) && (t.rows % 4 == 0)) {
+            if ((df2_q4_repack_env() || df2_q4_repack_v2_env() || df2_q4_repack_v3_env() || df2_q4_repack_v4_env()) &&
+                (t.cols % 1024 == 0) && (t.rows % 4 == 0)) {
                 kernels::df2_q4_repack(tmp, blob_ + t.off, (int) t.rows, (int) t.cols, nullptr);
                 t.q4_repack = true;
             } else {
@@ -855,7 +937,7 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
             return false;
         }
     }
-    if (df2_q4_repack_v3_env() && q4_) {
+    if (df2_q4_repack_v3_env() && !df2_q4_repack_v4_env() && q4_) {
         auto is_repack = [&](const std::string& nm) {
             const Tensor& wt = find(nm);
             return wt.dtype == "q4_0" && wt.q4_repack;
@@ -932,7 +1014,8 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
         }
     }
     if (!make_streams(err)) return false;
-    return alloc(err);
+    if (!alloc(err)) return false;
+    return run_v411_selftests(err);
 }
 
 bool Dflash2Drafter::make_streams(std::string& err) {
@@ -953,7 +1036,7 @@ bool Dflash2Drafter::make_streams(std::string& err) {
         err = "dflash2: stream";
         return false;
     }
-    if (hsel_dbuf_ && cudaStreamCreateWithFlags(&cs_rw_, cudaStreamNonBlocking) != cudaSuccess) {
+    if (hsel_dbuf_ && early_l36_env() && !cpu_rewalk_ && cudaStreamCreateWithFlags(&cs_rw_, cudaStreamNonBlocking) != cudaSuccess) {
         err = "dflash2: rewalk stream";
         return false;
     }
@@ -981,8 +1064,8 @@ bool Dflash2Drafter::alloc(std::string& err) {
         vram_ += n * sizeof(T);
         return true;
     };
-    half_kv_ = df2_attn_v4_f16kv_env() || (df2_attn_v2_env() && !df2_attn_v4_env());
-    const size_t part_chunks = (half_kv_ && !df2_attn_v4_f16kv_env()) ? (size_t) kernels::kDf2PartChunks : (size_t) kernels::kDf2MaxChunks;
+    half_kv_ = df2_attn_v5_f16kv_env() || df2_attn_v4_f16kv_env() || (df2_attn_v2_env() && !df2_attn_v4_env());
+    const size_t part_chunks = (half_kv_ && (df2_attn_v5_f16kv_env() || !df2_attn_v4_f16kv_env())) ? (size_t) kernels::kDf2PartChunks : (size_t) kernels::kDf2MaxChunks;
     const size_t top_blocks = (df2_head_fused_topk_env() || df2_head_repack_env() || df2_head_repack_v2_env() || df2_head_repack_v3_env()) ? std::max<size_t>(kernels::kDf2TopBlocks, 240) : (size_t) kernels::kDf2TopBlocks;
     const size_t B = kRows;
     const size_t context_width = taps_.size() * (size_t) N_;
@@ -1007,7 +1090,7 @@ bool Dflash2Drafter::alloc(std::string& err) {
     topval_ = topval_buf_[0];
     toptok_ = toptok_buf_[0];
     hsel_ = hsel_buf_[0];
-    if (ok && (df2_fuse_ops_env() || df2_fuse_ops_v2_env() || df2_fuse_ops_v3_env() || want_fuse_v4)) {
+    if (ok && (df2_fuse_ops_env() || df2_fuse_ops_v2_env() || df2_fuse_ops_v3_env() || want_fuse_v4 || df2_swiglu_fuse_v5_env())) {
         ok = dev(&xqp2_, B * (size_t) N_ + 4096) && dev(&xdp2_, xdp2_floats);
     }
     if (ok && want_fuse_v4) {
@@ -1031,17 +1114,38 @@ bool Dflash2Drafter::alloc(std::string& err) {
     if (!mapped(32 * 4, (void**) &hd, &dd)) { err = "dflash2: mapped staging"; return false; }
     h_meta_ = (int32_t*) hd;
     m_meta_ = (int32_t*) dd;
-    if (!mapped(64 * 4, &hd, &dd)) { err = "dflash2: mapped output"; return false; }
+    if (!mapped(128 * 4, &hd, &dd)) { err = "dflash2: mapped output"; return false; }
     h_out_ = (int32_t*) hd;
     hp_out_ = (float*) hd + 16;
+    h_alt_tok_ = (int32_t*) hd + 32;
+    h_alt_prob_ = (float*) hd + 64;
     out_tok_ = (int32_t*) dd;            // the select kernel writes the 7 picks here (host-visible) ...
     out_prob_ = (float*) dd + 16;        // ... and their probabilities at +16 ints
-    if (hsel_dbuf_) {
+    out_alt_tok_ = (int32_t*) dd + 32;   // ... and 7x3 alt runner-ups at +32 ints ...
+    out_alt_prob_ = (float*) dd + 64;    // ... and their probabilities at +64 ints
+    if (hsel_dbuf_ && !cpu_rewalk_) {
         if (!mapped(64 * 4, &hd, &dd)) { err = "dflash2: mapped rewalk output"; return false; }
         h_rw_out_ = (int32_t*) hd;
         hp_rw_out_ = (float*) hd + 16;
         rw_out_tok_ = (int32_t*) dd;
         rw_out_prob_ = (float*) dd + 16;
+    }
+    if (cpu_rewalk_) {
+        const size_t hsel_bytes = (((size_t) kDrafts * (size_t) rank_ * sizeof(float)) + 63u) & ~size_t(63);
+        const size_t top_bytes = (((size_t) kDrafts * kernels::kDf2TopK * sizeof(float)) + 63u) & ~size_t(63);
+        const size_t rw_bytes = hsel_bytes + 2 * top_bytes;
+        const int nslots = hsel_dbuf_ ? 2 : 1;
+        for (int s = 0; s < nslots; ++s) {
+            if (!mapped(rw_bytes, &hd, &dd)) { err = "dflash2: mapped cpu rewalk staging"; return false; }
+            h_rw_buf_[s] = static_cast<uint8_t*>(hd);
+            h_rw_hsel_[s] = reinterpret_cast<float*>(h_rw_buf_[s]);
+            h_rw_topval_[s] = reinterpret_cast<float*>(h_rw_buf_[s] + hsel_bytes);
+            h_rw_toptok_[s] = reinterpret_cast<int32_t*>(h_rw_buf_[s] + hsel_bytes + top_bytes);
+            auto* dm = static_cast<uint8_t*>(dd);
+            m_rw_hsel_[s] = reinterpret_cast<float*>(dm);
+            m_rw_topval_[s] = reinterpret_cast<float*>(dm + hsel_bytes);
+            m_rw_toptok_[s] = reinterpret_cast<int32_t*>(dm + hsel_bytes + top_bytes);
+        }
     }
     if (!mapped(64, &hd, &dd)) { err = "dflash2: mapped sentinel"; return false; }
     h_sent_ = (int32_t*) hd;
@@ -1548,8 +1652,9 @@ bool Dflash2Drafter::record_context(const float* taps, int n, cudaStream_t cs, s
     return true;
 }
 
-bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope, int hsel_slot) {
+bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope, int hsel_slot, bool allow_sentinel_fuse, bool* sent_folded) {
     using namespace kernels;
+    if (sent_folded != nullptr) *sent_folded = false;
     try {
         static const bool causal = [] {
             const char* mode = std::getenv("STRATA_DF2_ATTN_MODE");
@@ -1558,6 +1663,12 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope, 
         const int B = kRows;
         const int slot = (hsel_slot >= 0) ? (hsel_slot & 1) : (hsel_dbuf_ ? write_hsel_slot_ : 0);
         const bool xdp = q4_repack_v3_blk_;
+        const bool tail_fuse = df2_tail_fuse_env();
+        const bool swiglu_v5_env = df2_swiglu_fuse_v5_env();
+        const bool use_repack_head = head_repack_active();
+        const bool use_fused_head = !use_repack_head && df2_head_fused_active(head_type_, N_, ndraft_, head_w_, xq_);
+        const bool head_active = !head_off_ && (use_repack_head || head_w_ != nullptr) && (use_repack_head || use_fused_head || logits_ != nullptr);
+        bool tail_q81_done = false;
         if (rope) df2_rope_table_inv(d_meta_ + 8, B, rope_inv_, rt_blk_, cs);
         stamp("df2_rope_table");
         embed_(d_meta_ + 24, B, h_, cs);
@@ -1633,6 +1744,9 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope, 
                                                                f32(p + "post_attention_layernorm.weight"), xn_, B, N_, group_, eps_, xqp_, xdp_, xdp, cs);
                 stamp("df2_conv_rms_quant");
             }
+            const bool swiglu_v5_ok = swiglu_v5_env && !skip_part("mlp") && !skip_part("small") &&
+                                    t_gp.dtype == "q4_0" && t_up.dtype == "q4_0" && t_gp.cols == 2048 && t_up.cols == 2048 &&
+                                    t_gp.q4_repack == t_up.q4_repack && (I_ % 32 == 0) && xqp2_ != nullptr && xdp2_ != nullptr;
             if (fuse_mkp_v2) {
                 df2_gemm_conv_quant_v2_ex(mkp_conv_[l], xn_, xqp_, xdp_, dyn_, conv_stride(), base_m, xqp2_, xdp2_, B, N_, group_, xdp, cs);
                 stamp(fuse_v4 ? "gemm:mkp+conv_quant_v4" : "gemm:mkp+conv_quant_v2");
@@ -1642,18 +1756,23 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope, 
             } else {
                 if (!skip_part("tiny")) gemm({mkp.c_str()}, {dyn_}, B, cs, xqp_, xdp_, xdp);
                 stamp("gemm:mkp");
-                if (!skip_part("small")) df2_conv_quant_ex(xn_, dyn_, conv_stride(), base_m, B, N_, group_, xqp_, xdp_, xdp, cs);
+                if (!skip_part("small")) df2_conv_quant_ex(xn_, dyn_, conv_stride(), base_m, B, N_, group_,
+                                                           swiglu_v5_ok ? xqp2_ : xqp_, swiglu_v5_ok ? xdp2_ : xdp_, xdp, cs);
                 stamp("df2_conv_quant");
             }
-            const uint8_t* mlp_xq = fuse_mkp ? xqp2_ : xqp_;
-            const float* mlp_xd = fuse_mkp ? xdp2_ : xdp_;
-            const bool fuse_mlp_v2 = fuse_v2 && !skip_part("mlp") && !skip_part("small") && mlp_xq != xqp_ &&
+            const uint8_t* mlp_xq = (fuse_mkp || swiglu_v5_ok) ? xqp2_ : xqp_;
+            const float* mlp_xd = (fuse_mkp || swiglu_v5_ok) ? xdp2_ : xdp_;
+            const bool fuse_mlp_v5 = swiglu_v5_ok && mlp_xq != xqp_;
+            const bool fuse_mlp_v2 = !fuse_mlp_v5 && fuse_v2 && !skip_part("mlp") && !skip_part("small") && mlp_xq != xqp_ &&
                                      t_gp.dtype == "q4_0" && t_up.dtype == "q4_0" && t_gp.cols == 2048 && t_up.cols == 2048 &&
                                      t_gp.q4_repack == t_up.q4_repack && (I_ % 32 == 0);
-            const bool fuse_mlp_v1 = fuse_v1 && !skip_part("mlp") && !skip_part("small") && mlp_xq != xqp_ &&
+            const bool fuse_mlp_v1 = !fuse_mlp_v5 && fuse_v1 && !skip_part("mlp") && !skip_part("small") && mlp_xq != xqp_ &&
                                      !t_gp.q4_repack && !t_up.q4_repack &&
                                      t_gp.dtype == "q4_0" && t_up.dtype == "q4_0" && t_gp.cols == 2048 && t_up.cols == 2048 && (I_ % 32 == 0);
-            if (fuse_mlp_v2) {
+            if (fuse_mlp_v5) {
+                df2_gemm_swiglu_quant_v5_ex(blob_ + t_gp.off, blob_ + t_up.off, mlp_xq, mlp_xd, xqp_, xdp_, I_, B, t_gp.q4_repack, xdp, cs);
+                stamp("gemm:gp+swiglu_quant_v5");
+            } else if (fuse_mlp_v2) {
                 df2_gemm_swiglu_quant_v2_ex(blob_ + t_gp.off, blob_ + t_up.off, mlp_xq, mlp_xd, xqp_, xdp_, I_, B, t_gp.q4_repack, xdp, cs);
                 stamp(fuse_v4 ? "gemm:gp+swiglu_quant_v4" : "gemm:gp+swiglu_quant_v2");
             } else if (fuse_mlp_v1) {
@@ -1682,22 +1801,34 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope, 
             } else {
                 if (!skip_part("mlp")) gemm({dp.c_str()}, {mlp_}, B, cs, xqp_, xdp_, xdp);
                 stamp("gemm:mlp.down_proj");
-                if (!skip_part("small")) df2_conv_rms_quant_ex(mlp_, dyn_ + conv_stride() / 2, conv_stride(), base_m + 2 * N_, h_,
-                                                               f32(next_gamma), l + 1 < L_ ? xn_ : fn_, B, N_, group_, eps_, xqp_, xdp_, xdp, cs);
-                stamp("df2_conv_rms_quant");
+                if (!skip_part("small")) {
+                    const bool emit_head_q81 = tail_fuse && head_active && (l + 1 == L_) && N_ == 2048 && group_ == 16 && B <= 8 && xq_ != nullptr;
+                    if (emit_head_q81) {
+                        df2_conv_rms_quant_head_q81_ex(mlp_, dyn_ + conv_stride() / 2, conv_stride(), base_m + 2 * N_, h_,
+                                                       f32(next_gamma), fn_, B, N_, group_, eps_, xqp_, xdp_, xdp, xq_, ndraft_, cs);
+                        tail_q81_done = true;
+                        stamp("df2_conv_rms_quant_head_q81");
+                    } else {
+                        df2_conv_rms_quant_ex(mlp_, dyn_ + conv_stride() / 2, conv_stride(), base_m + 2 * N_, h_,
+                                              f32(next_gamma), l + 1 < L_ ? xn_ : fn_, B, N_, group_, eps_, xqp_, xdp_, xdp, cs);
+                        stamp("df2_conv_rms_quant");
+                    }
+                }
             }
         }
-        const bool use_repack_head = head_repack_active();
-        const bool use_fused_head = !use_repack_head && df2_head_fused_active(head_type_, N_, ndraft_, head_w_, xq_);
-        if (head_off_ || (!use_repack_head && head_w_ == nullptr) || (!use_repack_head && !use_fused_head && logits_ == nullptr)) {
+        if (!head_active) {
             cudaMemsetAsync(out_tok_, 0, (size_t) kDrafts * sizeof(int32_t), cs);
             cudaMemsetAsync(out_prob_, 0, (size_t) kDrafts * sizeof(float), cs);
+            if (alt_export_on_ && out_alt_tok_ != nullptr && out_alt_prob_ != nullptr) {
+                cudaMemsetAsync(out_alt_tok_, 0xff, (size_t) kDrafts * 3 * sizeof(int32_t), cs);
+                cudaMemsetAsync(out_alt_prob_, 0, (size_t) kDrafts * 3 * sizeof(float), cs);
+            }
             return true;
         }
         // native_quantize_q8_1 writes AoS Q8_1 blocks (FP16 scale + block sum + roundf division) required by
         // native_mmvq / rdna_q6k_draft_head, whereas layer 4's df2_conv_rms_quant already wrote planar xqp_/xdp_
         // for rows 0..7 (exact bit-for-bit match for rows 1..ndraft_ at xqp_ + N_, xdp_ + N_/32).
-        native_quantize_q8_1(fn_ + N_, xq_, N_, ndraft_, cs);   // rows 1..7, the head's format
+        if (!tail_q81_done) native_quantize_q8_1(fn_ + N_, xq_, N_, ndraft_, cs);   // rows 1..7, the head's format
         static const bool reuse_fn_quant_env = [] {
             const char* e = std::getenv("STRATA_DF2_REUSE_FN_QUANT");
             return e == nullptr || e[0] != '0';
@@ -1757,9 +1888,19 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope, 
         if (hs_fork) cudaStreamWaitEvent(cs, ev_hs_[1], 0);
         else gemm({"candidate_selector.hidden_projection.weight"}, {hsel_buf_[slot]}, ndraft_, cs, sel_xq, sel_xd, xdp);
         stamp("gemm:candidate_selector.hidden_projection");
-        df2_select(hsel_buf_[slot], topval_buf_[slot], toptok_buf_[slot], reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.predecessor_codebook").off),
-                   reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.successor_codebook").off), rank_, ndraft_, d_meta_ + 16, out_tok_,
-                   out_prob_, cs, find("candidate_selector.predecessor_codebook").dtype == "q4_0");
+        const bool fold_sent = allow_sentinel_fuse && tail_fuse && (m_sent_ != nullptr);
+        df2_select_ex(hsel_buf_[slot], topval_buf_[slot], toptok_buf_[slot],
+                      reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.predecessor_codebook").off),
+                      reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.successor_codebook").off),
+                      rank_, ndraft_, d_meta_ + 16, out_tok_, out_prob_,
+                      fold_sent ? m_sent_ : nullptr,
+                      cpu_rewalk_ ? m_rw_hsel_[slot] : nullptr,
+                      cpu_rewalk_ ? m_rw_topval_[slot] : nullptr,
+                      cpu_rewalk_ ? m_rw_toptok_[slot] : nullptr,
+                      cs, find("candidate_selector.predecessor_codebook").dtype == "q4_0",
+                      alt_export_on_ ? out_alt_tok_ : nullptr,
+                      alt_export_on_ ? out_alt_prob_ : nullptr);
+        if (sent_folded != nullptr && fold_sent) *sent_folded = true;
     } catch (const std::exception& e) {
         err = e.what();
         return false;
@@ -1781,11 +1922,13 @@ bool Dflash2Drafter::capture_slot(int slot, int n, const float* taps, std::strin
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "dflash2: begin capture"; return false; }
     kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
     bool ok = true;
+    bool sent_folded = false;
+    const bool tail_fuse = df2_tail_fuse_env();
     if (n == 0) {
         // block-only draft graph used after wide (> kRows) verify commits or eager ctx_append
         kernels::df2_rope_table_inv(d_meta_ + 8, kRows, rope_inv_, rt_blk_, cs_);
         fork_ = false;
-        ok = record_block(cs_, err, false, slot);
+        ok = record_block(cs_, err, false, slot, tail_fuse, &sent_folded);
     } else {
         kernels::df2_rope_table_inv(d_meta_, 16, rope_inv_, rt_ctx_, cs_);   // the context rows' and the block rows' tables in one launch, before the branches split
         // the context update (fc, the keys and values) and the block's front run side by side: they meet before each layer's attention
@@ -1803,11 +1946,11 @@ bool Dflash2Drafter::capture_slot(int slot, int n, const float* taps, std::strin
         }
         ok = record_context(taps, n, fork_ ? cs2_ : cs_, err, false);
         if (fork_) cudaEventRecord(ev_join_, cs2_);
-        if (ok) ok = record_block(cs_, err, false, slot);
+        if (ok) ok = record_block(cs_, err, false, slot, tail_fuse && !fork_, &sent_folded);
         if (fork_) cudaStreamWaitEvent(cs_, ev_join_, 0);
         fork_ = false;
     }
-    if (ok && m_sent_ != nullptr) {
+    if (ok && m_sent_ != nullptr && !sent_folded) {
         try {
             kernels::df2_write_sentinel(m_sent_, 1, cs_);
         } catch (const std::exception& e) {
@@ -1872,6 +2015,11 @@ bool Dflash2Drafter::clone_alloc(const Dflash2Drafter& parent, std::string& err)
     q4_repack_v3_blk_ = parent.q4_repack_v3_blk_;
     q4_repack_v3_fc_ = parent.q4_repack_v3_fc_;
     q4_repack_v3_kv_ = parent.q4_repack_v3_kv_;
+    cpu_rewalk_ = parent.cpu_rewalk_;
+    alt_export_on_ = parent.alt_export_on_;
+    pred_cb_q4_ = parent.pred_cb_q4_;
+    pred_cb_host_ = parent.pred_cb_host_;
+    succ_cb_host_ = parent.succ_cb_host_;
     for (int l = 0; l < kMaxLayers; ++l) {
         akp_conv_[l] = parent.akp_conv_[l];
         mkp_conv_[l] = parent.mkp_conv_[l];
@@ -2836,7 +2984,8 @@ int Dflash2Drafter::draft_poll(std::string& err) {
     return 1;
 }
 
-bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& err) {
+bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& err,
+                                  int32_t* alt_drafts, float* alt_probs) {
     if (!launched_) { err = "dflash2: draft_finish without draft_launch"; return false; }
     launched_ = false;
     const int n_new = launch_n_;
@@ -2860,6 +3009,13 @@ bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
         const bool made = i < ndraft_;
         drafts[i] = made ? ((volatile int32_t*) h_out_)[i] : 0;
         if (probs) probs[i] = made ? ((volatile float*) hp_out_)[i] : 0.0f;
+        if (alt_drafts && alt_probs) {
+            const bool copy_alt = made && alt_export_on_ && h_alt_tok_ != nullptr && h_alt_prob_ != nullptr;
+            for (int k = 0; k < 3; ++k) {
+                alt_drafts[i * 3 + k] = copy_alt ? ((volatile int32_t*) h_alt_tok_)[i * 3 + k] : -1;
+                alt_probs[i * 3 + k] = copy_alt ? ((volatile float*) h_alt_prob_)[i * 3 + k] : 0.0f;
+            }
+        }
     }
     have_ctx_ = std::max<int64_t>(have_ctx_, s);
     ring_hi_ = std::max<int64_t>(ring_hi_, pos0 + n_new);
@@ -2876,6 +3032,154 @@ void Dflash2Drafter::set_hsel_write_slot(int slot) noexcept {
 void Dflash2Drafter::commit_hsel_slot(int slot) noexcept {
     if (!hsel_dbuf_) return;
     active_hsel_slot_ = slot & 1;
+}
+
+bool Dflash2Drafter::cpu_rewalk_run(int rslot, int row0, int n_steps, int32_t anchor, int32_t* out_tok, float* out_prob, std::string& err) const {
+    if (!pred_cb_host_ || !succ_cb_host_ || !h_rw_hsel_[rslot] || !h_rw_topval_[rslot] || !h_rw_toptok_[rslot]) {
+        err = "dflash2: select_rewalk missing cpu rewalk staging";
+        return false;
+    }
+    if (rank_ != 256) {
+        err = "dflash2: select_rewalk requires rank == 256";
+        return false;
+    }
+    const uint8_t* pred_raw = pred_cb_host_->data();
+    const uint8_t* succ_raw = succ_cb_host_->data();
+    const uint16_t* pred_bf16 = reinterpret_cast<const uint16_t*>(pred_raw);
+    const uint16_t* succ_bf16 = reinterpret_cast<const uint16_t*>(succ_raw);
+    const bool q4 = pred_cb_q4_;
+    const size_t q4_row_bytes = static_cast<size_t>(rank_ / 32 * 18);
+    int32_t prev = anchor;
+    float vp[256];
+    for (int step = 0; step < n_steps; ++step) {
+        if (prev < 0 || prev >= vocab_) {
+            err = "dflash2: cpu_rewalk prev token out of vocabulary";
+            return false;
+        }
+        const int r = row0 + step;
+        const float* hp = h_rw_hsel_[rslot] + static_cast<size_t>(r) * static_cast<size_t>(rank_);
+        const float* unary = h_rw_topval_[rslot] + static_cast<size_t>(r) * kernels::kDf2TopK;
+        const int32_t* tok = h_rw_toptok_[rslot] + static_cast<size_t>(r) * kernels::kDf2TopK;
+        if (q4) {
+            const uint8_t* prow = pred_raw + static_cast<size_t>(prev) * q4_row_bytes;
+            for (int t = 0; t < rank_; ++t) vp[t] = df2_q4_0_row_at_cpu(prow, t) * hp[t];
+        } else {
+            const uint16_t* prow = pred_bf16 + static_cast<size_t>(prev) * static_cast<size_t>(rank_);
+            for (int t = 0; t < rank_; ++t) vp[t] = df2_bf16_to_fp32_cpu(prow[t]) * hp[t];
+        }
+        float sc[kernels::kDf2TopK];
+        for (int j = 0; j < kernels::kDf2TopK; ++j) {
+            const int32_t t = tok[j];
+            if (t < 0 || t >= vocab_) {
+                err = "dflash2: cpu_rewalk candidate token out of vocabulary";
+                return false;
+            }
+            float lane_acc[32];
+            if (q4) {
+                const uint8_t* srow = succ_raw + static_cast<size_t>(t) * q4_row_bytes;
+                for (int lane = 0; lane < 32; ++lane) {
+                    float a = 0.0f;
+                    for (int e = 0; e < 8; ++e) a = std::fmaf(df2_q4_0_row_at_cpu(srow, lane * 8 + e), vp[lane * 8 + e], a);
+                    lane_acc[lane] = a;
+                }
+            } else {
+                const uint16_t* srow = succ_bf16 + static_cast<size_t>(t) * static_cast<size_t>(rank_);
+                for (int lane = 0; lane < 32; ++lane) {
+                    float a = 0.0f;
+                    for (int e = 0; e < 8; ++e) a = std::fmaf(df2_bf16_to_fp32_cpu(srow[lane * 8 + e]), vp[lane * 8 + e], a);
+                    lane_acc[lane] = a;
+                }
+            }
+            for (int s = 0; s < 16; ++s) lane_acc[s] += lane_acc[s + 16];
+            for (int s = 0; s < 8; ++s) lane_acc[s] += lane_acc[s + 8];
+            for (int s = 0; s < 4; ++s) lane_acc[s] += lane_acc[s + 4];
+            for (int s = 0; s < 2; ++s) lane_acc[s] += lane_acc[s + 2];
+            sc[j] = unary[j] + (lane_acc[0] + lane_acc[1]);
+        }
+        int bj = 0;
+        float bv = sc[0];
+        for (int j = 1; j < kernels::kDf2TopK; ++j) {
+            if (sc[j] > bv) { bv = sc[j]; bj = j; }
+        }
+        float z = 0.0f;
+        for (int j = 0; j < kernels::kDf2TopK; ++j) z += std::exp2f(0x1.715476p+0f * (sc[j] - bv));
+        const int32_t pick = tok[bj];
+        if (out_prob) out_prob[step] = 1.0f / z;
+        out_tok[step] = pick;
+        prev = pick;
+    }
+    return true;
+}
+
+bool Dflash2Drafter::audit_topk_at(int row, int32_t anchor, int k_out, int32_t* out_toks, float* out_probs) const {
+    if (!bound_ || head_off_ || !cpu_rewalk_ || row < 0 || row >= kDrafts || row >= ndraft_ || k_out <= 0 ||
+        anchor < 0 || anchor >= vocab_ || rank_ != 256 || out_toks == nullptr || out_probs == nullptr) {
+        return false;
+    }
+    const int rslot = hsel_dbuf_ ? active_hsel_slot_ : 0;
+    const bool concur = launched_ && hsel_dbuf_ && (write_hsel_slot_ != rslot);
+    if (launched_ && !concur) return false;
+    if (!pred_cb_host_ || !succ_cb_host_ || !h_rw_hsel_[rslot] || !h_rw_topval_[rslot] || !h_rw_toptok_[rslot]) {
+        return false;
+    }
+    std::atomic_thread_fence(std::memory_order_acquire);
+    const uint8_t* pred_raw = pred_cb_host_->data();
+    const uint8_t* succ_raw = succ_cb_host_->data();
+    const uint16_t* pred_bf16 = reinterpret_cast<const uint16_t*>(pred_raw);
+    const uint16_t* succ_bf16 = reinterpret_cast<const uint16_t*>(succ_raw);
+    const bool q4 = pred_cb_q4_;
+    const size_t q4_row_bytes = static_cast<size_t>(rank_ / 32 * 18);
+    const float* hp = h_rw_hsel_[rslot] + static_cast<size_t>(row) * static_cast<size_t>(rank_);
+    const float* unary = h_rw_topval_[rslot] + static_cast<size_t>(row) * kernels::kDf2TopK;
+    const int32_t* tok = h_rw_toptok_[rslot] + static_cast<size_t>(row) * kernels::kDf2TopK;
+    float vp[256];
+    if (q4) {
+        const uint8_t* prow = pred_raw + static_cast<size_t>(anchor) * q4_row_bytes;
+        for (int t = 0; t < rank_; ++t) vp[t] = df2_q4_0_row_at_cpu(prow, t) * hp[t];
+    } else {
+        const uint16_t* prow = pred_bf16 + static_cast<size_t>(anchor) * static_cast<size_t>(rank_);
+        for (int t = 0; t < rank_; ++t) vp[t] = df2_bf16_to_fp32_cpu(prow[t]) * hp[t];
+    }
+    float sc[kernels::kDf2TopK];
+    for (int j = 0; j < kernels::kDf2TopK; ++j) {
+        const int32_t t = tok[j];
+        if (t < 0 || t >= vocab_) return false;
+        float lane_acc[32];
+        if (q4) {
+            const uint8_t* srow = succ_raw + static_cast<size_t>(t) * q4_row_bytes;
+            for (int lane = 0; lane < 32; ++lane) {
+                float a = 0.0f;
+                for (int e = 0; e < 8; ++e) a = std::fmaf(df2_q4_0_row_at_cpu(srow, lane * 8 + e), vp[lane * 8 + e], a);
+                lane_acc[lane] = a;
+            }
+        } else {
+            const uint16_t* srow = succ_bf16 + static_cast<size_t>(t) * static_cast<size_t>(rank_);
+            for (int lane = 0; lane < 32; ++lane) {
+                float a = 0.0f;
+                for (int e = 0; e < 8; ++e) a = std::fmaf(df2_bf16_to_fp32_cpu(srow[lane * 8 + e]), vp[lane * 8 + e], a);
+                lane_acc[lane] = a;
+            }
+        }
+        for (int s = 0; s < 16; ++s) lane_acc[s] += lane_acc[s + 16];
+        for (int s = 0; s < 8; ++s) lane_acc[s] += lane_acc[s + 8];
+        for (int s = 0; s < 4; ++s) lane_acc[s] += lane_acc[s + 4];
+        for (int s = 0; s < 2; ++s) lane_acc[s] += lane_acc[s + 2];
+        sc[j] = unary[j] + (lane_acc[0] + lane_acc[1]);
+    }
+    int ord[kernels::kDf2TopK];
+    std::iota(ord, ord + kernels::kDf2TopK, 0);
+    std::sort(ord, ord + kernels::kDf2TopK, [&](int a, int b) {
+        return sc[a] > sc[b];
+    });
+    const float bv = sc[ord[0]];
+    float z = 0.0f;
+    for (int j = 0; j < kernels::kDf2TopK; ++j) z += std::exp2f(0x1.715476p+0f * (sc[j] - bv));
+    const int n = std::min<int>(k_out, kernels::kDf2TopK);
+    for (int i = 0; i < n; ++i) {
+        out_toks[i] = tok[ord[i]];
+        out_probs[i] = std::exp2f(0x1.715476p+0f * (sc[ord[i]] - bv)) / z;
+    }
+    return true;
 }
 
 bool Dflash2Drafter::select_rewalk(int row0, int n_steps, int32_t anchor, int32_t* out_tok, float* out_prob, std::string& err) {
@@ -2895,6 +3199,10 @@ bool Dflash2Drafter::select_rewalk(int row0, int n_steps, int32_t anchor, int32_
     if (out_tok == nullptr) {
         err = "dflash2: select_rewalk null output";
         return false;
+    }
+    if (cpu_rewalk_) {
+        std::atomic_thread_fence(std::memory_order_acquire);
+        return cpu_rewalk_run(rslot, row0, n_steps, anchor, out_tok, out_prob, err);
     }
     const float* s_hsel = hsel_buf_[rslot];
     const float* s_topval = topval_buf_[rslot];
@@ -2931,6 +3239,369 @@ bool Dflash2Drafter::select_rewalk(int row0, int n_steps, int32_t anchor, int32_
     for (int i = 0; i < n_steps; ++i) {
         out_tok[i] = ((const volatile int32_t*) h_tok)[i];
         if (out_prob) out_prob[i] = ((const volatile float*) h_prob)[i];
+    }
+    return true;
+}
+
+bool Dflash2Drafter::run_v411_selftests(std::string& err) {
+    const bool test_conv = df2_conv_1launch_env();
+    const bool test_tail = df2_tail_fuse_env();
+    const bool test_attn = df2_attn_v5_f16kv_env();
+    const bool test_gemm = df2_q4_repack_v4_env();
+    const bool test_swiglu = df2_swiglu_fuse_v5_env();
+    const bool test_cpu_rw = cpu_rewalk_;
+    if (!test_conv && !test_tail && !test_attn && !test_gemm && !test_swiglu && !test_cpu_rw) return true;
+
+    const OnDevice on_device(device_);
+    auto h2d = [&](void* dst, const void* src, size_t bytes, const char* what) -> bool {
+        if (cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+            err = std::string("dflash2 selftest upload ") + what + ": " + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        return true;
+    };
+    auto d2h = [&](void* dst, const void* src, size_t bytes, const char* what) -> bool {
+        if (cudaStreamSynchronize(cs_) != cudaSuccess || cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            err = std::string("dflash2 selftest readback ") + what + ": " + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        return true;
+    };
+    auto fill_f32 = [](std::vector<float>& v, size_t n, int seed) {
+        v.resize(n);
+        for (size_t i = 0; i < n; ++i) {
+            const int m = static_cast<int>((i * 131u + static_cast<size_t>(seed) * 17u) % 257u) - 128;
+            v[i] = static_cast<float>(m) * 0.015625f;
+        }
+    };
+
+    try {
+        const int B = kRows;
+        const size_t xq_bytes_max = (size_t) B * (size_t) std::max({N_, NH_ * HD_, I_});
+        const size_t xd_floats_max = xq_bytes_max / 32;
+
+        if ((test_conv || test_tail) && N_ == 2048 && group_ == 16 && L_ > 0) {
+            const std::string p_last = "layers." + std::to_string(L_ - 1) + ".";
+            const float* base_ptr = f32(p_last + "mlp_conv.base_kernel") + 2 * N_;
+            const float* gamma_ptr = f32("norm.weight");
+            std::vector<float> h_mlp, h_dyn, h_h0;
+            fill_f32(h_mlp, (size_t) B * N_, 11);
+            fill_f32(h_dyn, (size_t) B * conv_stride(), 23);
+            fill_f32(h_h0, (size_t) B * N_, 37);
+            const size_t c_xq_bytes = (size_t) B * (size_t) N_;
+            const size_t c_xd_bytes = (size_t) B * (size_t) (N_ / 32) * sizeof(float);
+
+            if (test_conv) {
+                if (!h2d(mlp_, h_mlp.data(), h_mlp.size() * 4, "conv mlp") ||
+                    !h2d(dyn_, h_dyn.data(), h_dyn.size() * 4, "conv dyn") ||
+                    !h2d(h_, h_h0.data(), h_h0.size() * 4, "conv h0")) return false;
+                kernels::df2_conv_rms_quant_baseline_ex(mlp_, dyn_ + conv_stride() / 2, conv_stride(), base_ptr, h_, gamma_ptr, fn_, B, N_, group_, eps_, xqp_, xdp_, false, cs_);
+                std::vector<uint8_t> ref_h(h_h0.size() * 4), ref_fn(h_h0.size() * 4), ref_xq(c_xq_bytes), ref_xd(c_xd_bytes);
+                if (!d2h(ref_h.data(), h_, ref_h.size(), "conv ref h") ||
+                    !d2h(ref_fn.data(), fn_, ref_fn.size(), "conv ref fn") ||
+                    !d2h(ref_xq.data(), xqp_, ref_xq.size(), "conv ref xq") ||
+                    !d2h(ref_xd.data(), xdp_, ref_xd.size(), "conv ref xd")) return false;
+
+                if (!h2d(h_, h_h0.data(), h_h0.size() * 4, "conv h1")) return false;
+                kernels::df2_conv_rms_quant_ex(mlp_, dyn_ + conv_stride() / 2, conv_stride(), base_ptr, h_, gamma_ptr, fn_, B, N_, group_, eps_, xqp_, xdp_, false, cs_);
+                std::vector<uint8_t> got_h(ref_h.size()), got_fn(ref_fn.size()), got_xq(ref_xq.size()), got_xd(ref_xd.size());
+                if (!d2h(got_h.data(), h_, got_h.size(), "conv got h") ||
+                    !d2h(got_fn.data(), fn_, got_fn.size(), "conv got fn") ||
+                    !d2h(got_xq.data(), xqp_, got_xq.size(), "conv got xq") ||
+                    !d2h(got_xd.data(), xdp_, got_xd.size(), "conv got xd")) return false;
+                if (ref_h != got_h || ref_fn != got_fn || ref_xq != got_xq || ref_xd != got_xd) {
+                    err = "dflash2 selftest STRATA_DF2_CONV_1LAUNCH=1 FAILED (non-zero diff)";
+                    return false;
+                }
+                std::fprintf(stderr, "strata dflash2[dev=%d]: STRATA_DF2_CONV_1LAUNCH=1 selftest (rows=%d H=%d) 0-diff PASS\n", device_, B, N_);
+            }
+
+            if (test_tail) {
+                if (!h2d(mlp_, h_mlp.data(), h_mlp.size() * 4, "tail mlp") ||
+                    !h2d(dyn_, h_dyn.data(), h_dyn.size() * 4, "tail dyn") ||
+                    !h2d(h_, h_h0.data(), h_h0.size() * 4, "tail h0")) return false;
+                const size_t q81_bytes = kernels::native_q8_1_bytes(N_, ndraft_);
+                cudaMemsetAsync(xq_, 0, q81_bytes, cs_);
+                kernels::df2_conv_rms_quant_baseline_ex(mlp_, dyn_ + conv_stride() / 2, conv_stride(), base_ptr, h_, gamma_ptr, fn_, B, N_, group_, eps_, xqp_, xdp_, false, cs_);
+                kernels::native_quantize_q8_1(fn_ + N_, xq_, N_, ndraft_, cs_);
+                std::vector<uint8_t> ref_fn(h_h0.size() * 4), ref_xq(c_xq_bytes), ref_xd(c_xd_bytes), ref_q81(q81_bytes);
+                if (!d2h(ref_fn.data(), fn_, ref_fn.size(), "tail ref fn") ||
+                    !d2h(ref_xq.data(), xqp_, ref_xq.size(), "tail ref xq") ||
+                    !d2h(ref_xd.data(), xdp_, ref_xd.size(), "tail ref xd") ||
+                    !d2h(ref_q81.data(), xq_, ref_q81.size(), "tail ref q81")) return false;
+
+                if (!h2d(h_, h_h0.data(), h_h0.size() * 4, "tail h1")) return false;
+                cudaMemsetAsync(xq_, 0, q81_bytes, cs_);
+                kernels::df2_conv_rms_quant_head_q81_ex(mlp_, dyn_ + conv_stride() / 2, conv_stride(), base_ptr, h_, gamma_ptr, fn_, B, N_, group_, eps_, xqp_, xdp_, false, xq_, ndraft_, cs_);
+                std::vector<uint8_t> got_fn(ref_fn.size()), got_xq(ref_xq.size()), got_xd(ref_xd.size()), got_q81(q81_bytes);
+                if (!d2h(got_fn.data(), fn_, got_fn.size(), "tail got fn") ||
+                    !d2h(got_xq.data(), xqp_, got_xq.size(), "tail got xq") ||
+                    !d2h(got_xd.data(), xdp_, got_xd.size(), "tail got xd") ||
+                    !d2h(got_q81.data(), xq_, got_q81.size(), "tail got q81")) return false;
+                if (ref_fn != got_fn || ref_xq != got_xq || ref_xd != got_xd || ref_q81 != got_q81) {
+                    err = "dflash2 selftest STRATA_DF2_TAIL_FUSE=1 head_q81 FAILED (non-zero diff)";
+                    return false;
+                }
+            }
+        }
+
+        if (test_tail || test_cpu_rw) {
+            std::vector<float> h_hsel, h_topval((size_t) ndraft_ * kernels::kDf2TopK);
+            std::vector<int32_t> h_toptok((size_t) ndraft_ * kernels::kDf2TopK);
+            fill_f32(h_hsel, (size_t) ndraft_ * (size_t) rank_, 53);
+            const int32_t max_v = static_cast<int32_t>(std::max<int64_t>(1, vocab_));
+            for (int r = 0; r < ndraft_; ++r) {
+                for (int j = 0; j < kernels::kDf2TopK; ++j) {
+                    h_topval[(size_t) r * kernels::kDf2TopK + j] = -0.25f * static_cast<float>(j) + 0.05f * static_cast<float>((r + j) % 5);
+                    h_toptok[(size_t) r * kernels::kDf2TopK + j] = static_cast<int32_t>(((r * 37 + j * 13 + 3) % std::min<int32_t>(max_v, 1024)));
+                }
+            }
+            const int32_t anchor = static_cast<int32_t>(1 % max_v);
+            h_meta_[16] = anchor;
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
+            if (!h2d(hsel_buf_[0], h_hsel.data(), h_hsel.size() * 4, "sel hsel") ||
+                !h2d(topval_buf_[0], h_topval.data(), h_topval.size() * 4, "sel topval") ||
+                !h2d(toptok_buf_[0], h_toptok.data(), h_toptok.size() * 4, "sel toptok")) return false;
+            const Tensor& pred = find("candidate_selector.predecessor_codebook");
+            const Tensor& succ = find("candidate_selector.successor_codebook");
+            const auto* p_ptr = reinterpret_cast<const uint16_t*>(blob_ + pred.off);
+            const auto* s_ptr = reinterpret_cast<const uint16_t*>(blob_ + succ.off);
+            const bool cb_q4 = (pred.dtype == "q4_0");
+
+            if (test_tail) {
+                ((volatile int32_t*) h_sent_)[0] = 0;
+                kernels::df2_select(hsel_buf_[0], topval_buf_[0], toptok_buf_[0], p_ptr, s_ptr, rank_, ndraft_, d_meta_ + 16, out_tok_, out_prob_, cs_, cb_q4);
+                kernels::df2_write_sentinel(m_sent_, 1, cs_);
+                if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "dflash2 selftest tail ref sync"; return false; }
+                std::vector<int32_t> ref_tok((size_t) ndraft_);
+                std::vector<float> ref_prob((size_t) ndraft_);
+                for (int i = 0; i < ndraft_; ++i) { ref_tok[i] = h_out_[i]; ref_prob[i] = hp_out_[i]; }
+
+                ((volatile int32_t*) h_sent_)[0] = 0;
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                kernels::df2_select_ex(hsel_buf_[0], topval_buf_[0], toptok_buf_[0], p_ptr, s_ptr, rank_, ndraft_, d_meta_ + 16, out_tok_, out_prob_,
+                                       m_sent_, nullptr, nullptr, nullptr, cs_, cb_q4);
+                if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "dflash2 selftest tail fused sync"; return false; }
+                if (((const volatile int32_t*) h_sent_)[0] != 1) {
+                    err = "dflash2 selftest STRATA_DF2_TAIL_FUSE=1 sentinel not set";
+                    return false;
+                }
+                for (int i = 0; i < ndraft_; ++i) {
+                    if (h_out_[i] != ref_tok[i] || std::memcmp(&hp_out_[i], &ref_prob[i], sizeof(float)) != 0) {
+                        err = "dflash2 selftest STRATA_DF2_TAIL_FUSE=1 select output mismatch";
+                        return false;
+                    }
+                }
+                std::fprintf(stderr, "strata dflash2[dev=%d]: STRATA_DF2_TAIL_FUSE=1 selftest (head_q81+sentinel ndraft=%d) 0-diff PASS\n", device_, ndraft_);
+            }
+
+            if (test_cpu_rw) {
+                ((volatile int32_t*) h_sent_)[0] = 0;
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                kernels::df2_select_ex(hsel_buf_[0], topval_buf_[0], toptok_buf_[0], p_ptr, s_ptr, rank_, ndraft_, d_meta_ + 16, out_tok_, out_prob_,
+                                       m_sent_, m_rw_hsel_[0], m_rw_topval_[0], m_rw_toptok_[0], cs_, cb_q4);
+                if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "dflash2 selftest cpu_rewalk sync"; return false; }
+                std::atomic_thread_fence(std::memory_order_acquire);
+                if (std::memcmp(h_rw_hsel_[0], h_hsel.data(), h_hsel.size() * 4) != 0 ||
+                    std::memcmp(h_rw_topval_[0], h_topval.data(), h_topval.size() * 4) != 0 ||
+                    std::memcmp(h_rw_toptok_[0], h_toptok.data(), h_toptok.size() * 4) != 0) {
+                    err = "dflash2 selftest STRATA_DF2_CPU_REWALK=1 mapped copy mismatch";
+                    return false;
+                }
+                std::vector<int32_t> cpu_tok((size_t) ndraft_);
+                std::vector<float> cpu_prob((size_t) ndraft_);
+                if (!cpu_rewalk_run(0, 0, ndraft_, anchor, cpu_tok.data(), cpu_prob.data(), err)) return false;
+                float max_pdiff = 0.0f;
+                for (int i = 0; i < ndraft_; ++i) {
+                    if (cpu_tok[i] != h_out_[i]) {
+                        err = "dflash2 selftest STRATA_DF2_CPU_REWALK=1 token mismatch";
+                        return false;
+                    }
+                    max_pdiff = std::max(max_pdiff, std::fabs(cpu_prob[i] - hp_out_[i]));
+                }
+                if (ndraft_ >= 3) {
+                    const int row0 = 2, n_sub = ndraft_ - row0;
+                    const int32_t anchor2 = static_cast<int32_t>(3 % max_v);
+                    kernels::df2_select_rewalk(hsel_buf_[0] + (size_t) row0 * rank_, topval_buf_[0] + (size_t) row0 * kernels::kDf2TopK,
+                                               toptok_buf_[0] + (size_t) row0 * kernels::kDf2TopK, p_ptr, s_ptr, rank_, n_sub, anchor2, out_tok_, out_prob_, cs_, cb_q4);
+                    if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "dflash2 selftest cpu_rewalk partial sync"; return false; }
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    if (!cpu_rewalk_run(0, row0, n_sub, anchor2, cpu_tok.data(), cpu_prob.data(), err)) return false;
+                    for (int i = 0; i < n_sub; ++i) {
+                        if (cpu_tok[i] != h_out_[i]) {
+                            err = "dflash2 selftest STRATA_DF2_CPU_REWALK=1 partial rewalk token mismatch";
+                            return false;
+                        }
+                        max_pdiff = std::max(max_pdiff, std::fabs(cpu_prob[i] - hp_out_[i]));
+                    }
+                }
+                if (max_pdiff > 1e-5f) {
+                    err = "dflash2 selftest STRATA_DF2_CPU_REWALK=1 prob diff exceeded 1e-5";
+                    return false;
+                }
+                std::fprintf(stderr, "strata dflash2[dev=%d]: STRATA_DF2_CPU_REWALK=1 selftest (tok=0-diff prob_max_diff=%.2e) 0-diff PASS\n",
+                             device_, static_cast<double>(max_pdiff));
+            }
+        }
+
+        if (test_attn && half_kv_) {
+            std::vector<float> h_q, h_kb, h_vb;
+            fill_f32(h_q, (size_t) B * NH_ * HD_, 71);
+            fill_f32(h_kb, (size_t) B * NKV_ * HD_, 83);
+            fill_f32(h_vb, (size_t) B * NKV_ * HD_, 97);
+            std::vector<uint16_t> h_kr((size_t) kRing * NKV_ * HD_), h_vr((size_t) kRing * NKV_ * HD_);
+            for (size_t i = 0; i < h_kr.size(); ++i) {
+                const uint16_t sgn_k = (i % 3u == 0u) ? 0x8000u : 0u;
+                const uint16_t sgn_v = (i % 5u == 0u) ? 0x8000u : 0u;
+                h_kr[i] = static_cast<uint16_t>(sgn_k | (0x3000u + (i * 17u) % 0x0b00u));
+                h_vr[i] = static_cast<uint16_t>(sgn_v | (0x3100u + (i * 29u) % 0x0b00u));
+            }
+            if (!h2d(q_, h_q.data(), h_q.size() * 4, "attn q") ||
+                !h2d(kblk_, h_kb.data(), h_kb.size() * 4, "attn kb") ||
+                !h2d(v_, h_vb.data(), h_vb.size() * 4, "attn vb") ||
+                !h2d(kring_[0], h_kr.data(), h_kr.size() * 2, "attn kr") ||
+                !h2d(vring_[0], h_vr.data(), h_vr.size() * 2, "attn vr")) return false;
+            const size_t axq_bytes = (size_t) B * (size_t) NH_ * (size_t) HD_;
+            const size_t axd_bytes = (axq_bytes / 32) * sizeof(float);
+            for (int s_pos : {97, 2183}) {
+                std::vector<int64_t> tags(kRing, -1);
+                const int lo = std::max(0, s_pos - (window_ - 1));
+                for (int j = lo; j < s_pos; ++j) tags[j % kRing] = ((int64_t) (epoch_ - (j % 13 == 0 ? 1 : 0)) << 32) | j;
+                if (!h2d(tag_, tags.data(), tags.size() * sizeof(int64_t), "attn tags")) return false;
+                h_meta_[17] = s_pos;
+                h_meta_[18] = epoch_;
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
+                for (bool causal : {false, true}) {
+                    kernels::df2_attention_f16kv_v2_ref_ex(q_, kring_[0], vring_[0], kblk_, v_, d_meta_ + 17, kRing, window_, NH_, NKV_, part_, xqp_, xdp_, false, cs_, tag_, d_meta_ + 18, causal);
+                    std::vector<uint8_t> ref_xq(axq_bytes), ref_xd(axd_bytes);
+                    if (!d2h(ref_xq.data(), xqp_, ref_xq.size(), "attn ref xq") ||
+                        !d2h(ref_xd.data(), xdp_, ref_xd.size(), "attn ref xd")) return false;
+                    kernels::df2_attention_f16kv_ex(q_, kring_[0], vring_[0], kblk_, v_, d_meta_ + 17, kRing, window_, NH_, NKV_, part_, xqp_, xdp_, false, cs_, tag_, d_meta_ + 18, causal);
+                    std::vector<uint8_t> got_xq(axq_bytes), got_xd(axd_bytes);
+                    if (!d2h(got_xq.data(), xqp_, got_xq.size(), "attn got xq") ||
+                        !d2h(got_xd.data(), xdp_, got_xd.size(), "attn got xd")) return false;
+                    if (ref_xq != got_xq || ref_xd != got_xd) {
+                        err = "dflash2 selftest STRATA_DF2_ATTN_V5_F16KV=1 FAILED (non-zero diff)";
+                        return false;
+                    }
+                }
+            }
+            std::fprintf(stderr, "strata dflash2[dev=%d]: STRATA_DF2_ATTN_V5_F16KV=1 selftest (short+long causal+noncausal) 0-diff PASS\n", device_);
+        }
+
+        if (test_gemm && q4_ && L_ > 0) {
+            const Tensor& t_akp = find("layers.0.attention_conv.kernel_projection.weight");
+            const Tensor& t_qp = find("layers.0.self_attn.q_proj.weight");
+            const Tensor& t_kp = find("layers.0.self_attn.k_proj.weight");
+            const Tensor& t_vp = find("layers.0.self_attn.v_proj.weight");
+            const Tensor& t_gp = find("layers.0.mlp.gate_proj.weight");
+            const Tensor& t_up = find("layers.0.mlp.up_proj.weight");
+            const Tensor& t_dp = find("layers.0.mlp.down_proj.weight");
+            if (t_akp.q4_repack && t_qp.q4_repack && t_gp.q4_repack && t_dp.q4_repack) {
+                std::vector<float> h_xn, h_dn_in;
+                fill_f32(h_xn, (size_t) B * N_, 101);
+                fill_f32(h_dn_in, (size_t) B * I_, 109);
+
+                auto cmp_gemm = [&](std::initializer_list<const Tensor*> ts, std::initializer_list<float*> outs, int n_in, int ncols, const char* tag_name) -> bool {
+                    kernels::Df2Mat mats[3];
+                    int n = 0;
+                    auto o = outs.begin();
+                    for (const Tensor* t : ts) {
+                        mats[n++] = kernels::Df2Mat{blob_ + t->off, *o++, static_cast<int>(t->rows), true, true};
+                    }
+                    kernels::df2_gemm_repack_v1_ref_ex(mats, n, xqp_, xdp_, n_in, ncols, cs_);
+                    std::vector<std::vector<uint8_t>> refs(n);
+                    for (int i = 0; i < n; ++i) {
+                        refs[i].resize((size_t) ncols * mats[i].n_out * sizeof(float));
+                        if (!d2h(refs[i].data(), mats[i].y, refs[i].size(), tag_name)) return false;
+                    }
+                    kernels::df2_gemm_ex(mats, n, xqp_, xdp_, n_in, ncols, false, nullptr, cs_);
+                    for (int i = 0; i < n; ++i) {
+                        std::vector<uint8_t> got(refs[i].size());
+                        if (!d2h(got.data(), mats[i].y, got.size(), tag_name)) return false;
+                        if (got != refs[i]) {
+                            err = std::string("dflash2 selftest STRATA_DF2_Q4_REPACK_V4=1 FAILED on ") + tag_name;
+                            return false;
+                        }
+                    }
+                    return true;
+                };
+
+                if (!h2d(xn_, h_xn.data(), h_xn.size() * 4, "gemm x")) return false;
+                kernels::df2_quant_rows_ex(xn_, N_, B, xqp_, xdp_, false, cs_);
+                if (!cmp_gemm({&t_akp}, {dyn_}, N_, 3, "r512_c3")) return false;
+                if (!cmp_gemm({&t_akp}, {dyn_}, N_, 8, "r512_c8")) return false;
+                if (!cmp_gemm({&t_qp, &t_kp, &t_vp}, {q_, k_, v_}, N_, 8, "qkv_c8")) return false;
+                if (!cmp_gemm({&t_gp, &t_up}, {gate_, up_}, N_, 7, "mlp_c7")) return false;
+
+                if (!h2d(gate_, h_dn_in.data(), h_dn_in.size() * 4, "gemm down x")) return false;
+                kernels::df2_quant_rows_ex(gate_, I_, B, xqp_, xdp_, false, cs_);
+                if (!cmp_gemm({&t_dp}, {mlp_}, I_, 8, "down_c8")) return false;
+                std::fprintf(stderr, "strata dflash2[dev=%d]: STRATA_DF2_Q4_REPACK_V4=1 selftest (r512+qkv+mlp+down ncols=3,7,8) 0-diff PASS\n", device_);
+            }
+        }
+
+        if (test_swiglu && q4_ && L_ > 0 && N_ == 2048 && (I_ % 32 == 0) && xqp2_ != nullptr && xdp2_ != nullptr) {
+            const Tensor& t_gp = find("layers.0.mlp.gate_proj.weight");
+            const Tensor& t_up = find("layers.0.mlp.up_proj.weight");
+            std::vector<float> h_in;
+            fill_f32(h_in, (size_t) B * N_, 131);
+            if (!h2d(xn_, h_in.data(), h_in.size() * 4, "swiglu in")) return false;
+            kernels::df2_quant_rows_ex(xn_, N_, B, xqp2_, xdp2_, false, cs_);
+            const kernels::Df2Mat mats[2] = {
+                {blob_ + t_gp.off, gate_, I_, true, t_gp.q4_repack},
+                {blob_ + t_up.off, up_, I_, true, t_up.q4_repack},
+            };
+            for (int ncols : {5, 8}) {
+                if (t_gp.q4_repack && t_up.q4_repack) {
+                    kernels::df2_gemm_repack_v1_ref_ex(mats, 2, xqp2_, xdp2_, N_, ncols, cs_);
+                } else {
+                    kernels::df2_gemm_ex(mats, 2, xqp2_, xdp2_, N_, ncols, false, nullptr, cs_);
+                }
+                kernels::df2_swiglu_quant_ex(gate_, up_, ncols, I_, xqp_, xdp_, false, cs_);
+                std::vector<uint8_t> ref_xq((size_t) ncols * I_), ref_xd((size_t) ncols * (I_ / 32) * sizeof(float));
+                if (!d2h(ref_xq.data(), xqp_, ref_xq.size(), "swiglu ref xq") ||
+                    !d2h(ref_xd.data(), xdp_, ref_xd.size(), "swiglu ref xd")) return false;
+                kernels::df2_gemm_swiglu_quant_v5_ex(blob_ + t_gp.off, blob_ + t_up.off, xqp2_, xdp2_, xqp_, xdp_, I_, ncols, t_gp.q4_repack, false, cs_);
+                std::vector<uint8_t> got_xq(ref_xq.size()), got_xd(ref_xd.size());
+                if (!d2h(got_xq.data(), xqp_, got_xq.size(), "swiglu got xq") ||
+                    !d2h(got_xd.data(), xdp_, got_xd.size(), "swiglu got xd")) return false;
+                if (ref_xq != got_xq || ref_xd != got_xd) {
+                    err = "dflash2 selftest STRATA_DF2_SWIGLU_FUSE_V5=1 FAILED (non-zero diff)";
+                    return false;
+                }
+            }
+            std::fprintf(stderr, "strata dflash2[dev=%d]: STRATA_DF2_SWIGLU_FUSE_V5=1 selftest (I=%d ncols=5,8) 0-diff PASS\n", device_, I_);
+        }
+
+        // Restore touched device/mapped staging cleanly back to initial alloc() state.
+        std::memset(h_meta_, 0, 32 * sizeof(int32_t));
+        std::memset(h_out_, 0, 128 * sizeof(int32_t));
+        ((volatile int32_t*) h_sent_)[0] = 0;
+        for (int s = 0; s < 2; ++s) {
+            if (h_rw_hsel_[s] != nullptr) std::memset(h_rw_buf_[s], 0, (((size_t) kDrafts * rank_ * 4 + 63u) & ~size_t(63)) + 2 * (((size_t) kDrafts * kernels::kDf2TopK * 4 + 63u) & ~size_t(63)));
+        }
+        cudaMemsetAsync(d_meta_, 0, 32 * sizeof(int32_t), cs_);
+        cudaMemsetAsync(tag_, 0xff, (size_t) kRing * 8, cs_);
+        cudaMemsetAsync(xqp_, 0, xq_bytes_max + 4096, cs_);
+        cudaMemsetAsync(xdp_, 0, (xd_floats_max + 64) * (q4_repack_v3_blk_ ? 8u : 4u), cs_);
+        if (xqp2_) cudaMemsetAsync(xqp2_, 0, (size_t) B * N_ + 4096, cs_);
+        if (xdp2_) cudaMemsetAsync(xdp2_, 0, ((size_t) B * N_ / 32 + 64) * (q4_repack_v3_blk_ ? 8u : 4u), cs_);
+        cudaMemsetAsync(xq_, 0, kernels::native_q8_1_bytes(N_, kRows) + 4096, cs_);
+        const size_t top_blocks = (df2_head_fused_topk_env() || df2_head_repack_env() || df2_head_repack_v2_env() || df2_head_repack_v3_env()) ? std::max<size_t>(kernels::kDf2TopBlocks, 240) : (size_t) kernels::kDf2TopBlocks;
+        cudaMemsetAsync(topscratch_, 0, (size_t) kDrafts * top_blocks * kernels::kDf2TopK * 2 * sizeof(uint32_t), cs_);
+        const size_t ring_bytes = (size_t) kRing * NKV_ * HD_ * (half_kv_ ? 2 : 4);
+        cudaMemsetAsync(kring_[0], 0, ring_bytes, cs_);
+        cudaMemsetAsync(vring_[0], 0, ring_bytes, cs_);
+        if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+            err = std::string("dflash2 selftest cleanup sync: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+    } catch (const std::exception& e) {
+        err = std::string("dflash2 selftest exception: ") + e.what();
+        return false;
     }
     return true;
 }

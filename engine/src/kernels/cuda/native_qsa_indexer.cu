@@ -54,11 +54,63 @@ __device__ __forceinline__ void append_body(const float* __restrict__ raw, const
                         float* __restrict__ pooled, int32_t* __restrict__ block_pos,
                         int max_cells, float theta_scale, float freq_scale, float corr_low,
                         float corr_high, float ext_factor, float mscale,
-                        const int32_t* __restrict__ mtab, const RopeTab& rt) {
+                        const int32_t* __restrict__ mtab, const RopeTab& rt,
+                        const int32_t* __restrict__ t_main_d = nullptr,
+                        float* __restrict__ alt_pooled = nullptr) {
     __shared__ float values[D];
     __shared__ float partials[32];
     const int d = threadIdx.x;
-    for (int step_idx = 0; step_idx < n_steps; ++step_idx) {
+    const int tm = (t_main_d != nullptr) ? (*t_main_d < n_steps ? (*t_main_d > 0 ? *t_main_d : 0) : n_steps) : n_steps;
+    if (alt_pooled != nullptr && tm < n_steps) {
+        const int pos0 = pos_dev[0];
+        if (pos0 > 0 && pos0 < max_cells && (pos0 % R) == (R - 1)) {
+            const int b = pos0 / R;
+            const int rope_pos = pos_base + R * b;
+            for (int step_idx = tm; step_idx < n_steps; ++step_idx) {
+                const int apos = pos_dev[(std::size_t) step_idx * pos_stride];
+                if (apos >= 0 && apos < max_cells) {
+                    const float* raw_step = raw + (std::size_t) step_idx * D;
+                    float incoming = 0.0f;
+                    float mean = 0.0f;
+                    if (d < D) {
+                        incoming = __half2float(__float2half_rn(raw_step[d]));
+                        float sum = tail[d];
+#pragma unroll
+                        for (int j = 1; j < R; ++j)
+                            sum = __fadd_rn(sum, (j == R - 1) ? incoming : tail[j * D + d]);
+                        mean = __fmaf_rn(0.25f, sum, 0.0f);
+                    }
+                    float square_sum = 0.0f;
+                    if (d < D) square_sum += mean * mean;
+                    square_sum = warp_sum(square_sum);
+                    const int lane = d % 32;
+                    if (lane == 0) partials[d / 32] = square_sum;
+                    __syncthreads();
+                    square_sum = lane < THREADS / 32 ? partials[lane] : 0.0f;
+                    square_sum = warp_sum(square_sum);
+                    const float scale = rsqrtf(square_sum / D + epsilon);
+                    if (d < D) values[d] = scale * mean * gamma[d];
+                    __syncthreads();
+                    if (d < D) {
+                        float y = values[d];
+                        if (d < ROT) {
+                            const int pair = d % (ROT / 2);
+                            float c, s;
+                            if (!(TAB && rope_tab_cs(rt, mrope_pos(mtab, rope_pos, pair), pair, c, s))) {
+                                const float theta_extrap = mrope_pos(mtab, rope_pos, pair) * powf(theta_scale, float(pair));
+                                rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale, pair, c, s);
+                            }
+                            const float a = values[pair], z = values[pair + ROT / 2];
+                            y = d < ROT / 2 ? a * c - z * s : a * s + z * c;
+                        }
+                        alt_pooled[(std::size_t) step_idx * D + d] = y;
+                    }
+                    __syncthreads();
+                }
+            }
+        }
+    }
+    for (int step_idx = 0; step_idx < tm; ++step_idx) {
         const int pos = pos_dev[(std::size_t) step_idx * pos_stride];
         if (pos >= 0 && pos < max_cells) {
             const float* raw_step = raw + (std::size_t) step_idx * D;
@@ -114,7 +166,7 @@ __device__ __forceinline__ void append_body(const float* __restrict__ raw, const
                 }
             }
         }
-        if (n_steps > 1) __syncthreads();
+        if (tm > 1) __syncthreads();
     }
 }
 template <bool TAB>
@@ -125,9 +177,11 @@ __global__ void append(const float* __restrict__ raw, const int32_t* __restrict_
                         float* __restrict__ pooled, int32_t* __restrict__ block_pos,
                         int max_cells, float theta_scale, float freq_scale, float corr_low,
                         float corr_high, float ext_factor, float mscale,
-                        const int32_t* __restrict__ mtab, RopeTab rt) {
+                        const int32_t* __restrict__ mtab, RopeTab rt,
+                        const int32_t* __restrict__ t_main_d = nullptr,
+                        float* __restrict__ alt_pooled = nullptr) {
     append_body<TAB>(raw, pos_dev, pos_stride, n_steps, pos_base, gamma, epsilon, tail, dead, pooled, block_pos, max_cells,
-                     theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt);
+                     theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt, t_main_d, alt_pooled);
 }
 // engine-latency: the commit's appends of several QSA layers in one launch, one block per layer (blockIdx.x); each block
 // first restores its layer's tail from the window's snapshot (the commit's copy_from_mapped), then runs append's body
@@ -270,7 +324,8 @@ bool native_qsa_indexer_enabled() { return enabled.load(std::memory_order_relaxe
 void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_pos_device,
                                      int pos_stride, int n_steps, int32_t pos_base,
                                      const float* gamma, float epsilon, const QsaIndexerBuffers& b,
-                                     const QsaShapes& s, int64_t max_cells, const RopeScaling& scaling, void* stream) {
+                                     const QsaShapes& s, int64_t max_cells, const RopeScaling& scaling, void* stream,
+                                     const int32_t* t_main_d, float* alt_pooled) {
     if (n_steps <= 0) return;
     if (!stream || s.idx_dim != D || s.idx_block != R || s.n_rot != ROT ||
         max_cells < 1 || max_cells > INT32_MAX || pos_base < 0 || pos_base % R ||
@@ -283,17 +338,23 @@ void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_p
     for (const auto& span : spans) validate(span);
     for (int i = 0; i < 7; ++i) for (int j = i + 1; j < 7; ++j)
         if (overlaps(spans[i], spans[j])) throw std::invalid_argument("native QSA indexer buffers overlap");
+    if (alt_pooled != nullptr) {
+        const Span asp{alt_pooled, std::size_t(n_steps) * D * 4};
+        validate(asp);
+        for (int i = 0; i < 7; ++i)
+            if (overlaps(asp, spans[i])) throw std::invalid_argument("native QSA indexer alt_pooled overlaps buffer");
+    }
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / ROT);
     const RopeKernelArgs k = scaling.kernel_args(ROT);   // none: the identity constants
     const RopeTab rt = rope_table_for(scaling);
     if (rt.cos != nullptr)
         append<true><<<1,THREADS,0,static_cast<cudaStream_t>(stream)>>>(raw,relative_pos_device,pos_stride,n_steps,pos_base,gamma,epsilon,
             b.tail,b.dead,b.pooled,b.block_pos,int(max_cells),theta_scale,k.freq_scale,
-            k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt);
+            k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt,t_main_d,alt_pooled);
     else
         append<false><<<1,THREADS,0,static_cast<cudaStream_t>(stream)>>>(raw,relative_pos_device,pos_stride,n_steps,pos_base,gamma,epsilon,
             b.tail,b.dead,b.pooled,b.block_pos,int(max_cells),theta_scale,k.freq_scale,
-            k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt);
+            k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt,t_main_d,alt_pooled);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }

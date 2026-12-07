@@ -102,4 +102,10 @@ int fused_gr_variant();
 void fused_gr_persist_init();
 bool fused_gr_read_persist(const FusedGrArgs* a, int n_tok, void* stream);
 
+/// Opt-in STRATA_HC_V6=1 / STRATA_HC_V6_FUSE_NORM=1 (HIP, N=2048, D=8192, HC=4, LR=256):
+/// registers lazy side-buffer repacks for (w_down, w_inject) and (w_up) and runs a once-per-device
+/// pre-capture 0-diff self-test against launch_exact_v2.
+bool fused_gr_v6_prepare_and_selftest(int dev, const void* w_down, const void* w_inject, const void* w_up,
+                                      int n_in, int d_in, int hc, int lr, void* stream);
+
 }  // namespace strata::kernels

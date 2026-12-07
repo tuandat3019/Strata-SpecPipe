@@ -41,6 +41,7 @@ void native_ple_postops_batch(float* key, float* hidden, const float* value, flo
 /// as the per-token path's copies leave it for the commit.
 bool ple_fuse_v2_on();
 void native_ple_postops_batch_snap(float* key, float* hidden, const float* value, float* history, const PleWeights& w,
-                                   float* query_norm, float* gated, float* gate, int T, float* snap, void* stream);
+                                   float* query_norm, float* gated, float* gate, int T, float* snap, void* stream,
+                                   const int32_t* t_main_d = nullptr);
 
 } // namespace strata::kernels
