@@ -1,0 +1,1109 @@
+{
+  "description": "Prompt Processing / Prefill (PP tok/s) summary across Dual-GPU (Qwen4-35B-A3B-Heretic Q4_K_M [Q4]) and Single-GPU 16 GB (unsloth/Qwen4-35B-A3B-GGUF UD-IQ2_S [Q2]) on Windows 11 + NVMe SSD.",
+  "notes": {
+    "prompt_lengths_tokens": {
+      "tech": 97,
+      "code": 62,
+      "viet": 78,
+      "long": 1891
+    },
+    "single_gpu_64tok_threshold": "Prompts > 64 tokens (tech=97, long=1891) trigger prompt-path expert streaming on Single-GPU, whereas short <= 64-token prompts (code=62) complete directly without streaming borrow.",
+    "mi50_prefill_fp16": "On MI50 (gfx906), removing the 130W SPPT cap (Stock 190W No-Cap) lifts 97-tok FP16 prefill from ~10.6 tok/s to ~52.8 tok/s (~5x) by eliminating hipBLAS GEMM power throttling."
+  },
+  "dual_gpu_q4_pp": [
+    {
+      "arm_id": "upstream_baseline_serial_c17_long",
+      "label": "Upstream-Shape Serial Cut=17 (Plain/MTP base)",
+      "prompt_tag": "long",
+      "quant": "Qwen4-35B-A3B-Heretic Q4_K_M (Q4)",
+      "mi50_power_mode": "130W",
+      "pp_summary": {
+        "prompt_tokens": 1891,
+        "warmup_prompt_tps": 605.3,
+        "measured_runs": [
+          {
+            "prompt_tokens": 1891,
+            "reused": 0,
+            "read_tokens": 1891,
+            "prompt_ms": 2852.0,
+            "prompt_tps": 663.0
+          },
+          {
+            "prompt_tokens": 1891,
+            "reused": 0,
+            "read_tokens": 1891,
+            "prompt_ms": 2856.0,
+            "prompt_tps": 662.1
+          }
+        ],
+        "avg_prompt_ms": 2854.0,
+        "avg_prompt_tps": 662.55,
+        "best_prompt_tps": 663.0
+      }
+    },
+    {
+      "arm_id": "specpipe_serial_p1_c22_long",
+      "label": "SpecPipe Serial Cut=22 (Primary RX 6800 -> MI50)",
+      "prompt_tag": "long",
+      "quant": "Qwen4-35B-A3B-Heretic Q4_K_M (Q4)",
+      "mi50_power_mode": "130W",
+      "pp_summary": {
+        "prompt_tokens": 1891,
+        "warmup_prompt_tps": 712.2,
+        "measured_runs": [
+          {
+            "prompt_tokens": 1891,
+            "reused": 0,
+            "read_tokens": 1891,
+            "prompt_ms": 2450.0,
+            "prompt_tps": 771.7
+          },
+          {
+            "prompt_tokens": 1891,
+            "reused": 0,
+            "read_tokens": 1891,
+            "prompt_ms": 2454.0,
+            "prompt_tps": 770.7
+          }
+        ],
+        "avg_prompt_ms": 2452.0,
+        "avg_prompt_tps": 771.2,
+        "best_prompt_tps": 771.7
+      }
+    },
+    {
+      "arm_id": "specpipe_dual_130w_tech",
+      "label": "SpecPipe Dual-GPU Stage-0 DFlash2 (64k_envi)",
+      "prompt_tag": "tech",
+      "quant": "Qwen4-35B-A3B-Heretic Q4_K_M (Q4)",
+      "mi50_power_mode": "130W SPPT Cap",
+      "pp_summary": {
+        "prompt_tokens": 97,
+        "warmup_prompt_tps": 148.8,
+        "measured_runs": [
+          {
+            "prompt_tokens": 97,
+            "reused": 0,
+            "read_tokens": 97,
+            "prompt_ms": 560.0,
+            "prompt_tps": 173.1
+          },
+          {
+            "prompt_tokens": 97,
+            "reused": 0,
+            "read_tokens": 97,
+            "prompt_ms": 554.0,
+            "prompt_tps": 175.2
+          }
+        ],
+        "avg_prompt_ms": 557.0,
+        "avg_prompt_tps": 174.15,
+        "best_prompt_tps": 175.2
+      }
+    },
+    {
+      "arm_id": "specpipe_dual_130w_tech_72k",
+      "label": "SpecPipe Dual-GPU Stage-0 DFlash2 (72k_code_envi)",
+      "prompt_tag": "tech",
+      "quant": "Qwen4-35B-A3B-Heretic Q4_K_M (Q4)",
+      "mi50_power_mode": "130W SPPT Cap",
+      "pp_summary": {
+        "prompt_tokens": 97,
+        "warmup_prompt_tps": 148.5,
+        "measured_runs": [
+          {
+            "prompt_tokens": 97,
+            "reused": 0,
+            "read_tokens": 97,
+            "prompt_ms": 553.0,
+            "prompt_tps": 175.5
+          },
+          {
+            "prompt_tokens": 97,
+            "reused": 0,
+            "read_tokens": 97,
+            "prompt_ms": 552.0,
+            "prompt_tps": 175.8
+          }
+        ],
+        "avg_prompt_ms": 552.5,
+        "avg_prompt_tps": 175.65,
+        "best_prompt_tps": 175.8
+      }
+    },
+    {
+      "arm_id": "specpipe_dual_130w_code",
+      "label": "SpecPipe Dual-GPU Stage-0 DFlash2 (72k_code_envi)",
+      "prompt_tag": "code",
+      "quant": "Qwen4-35B-A3B-Heretic Q4_K_M (Q4)",
+      "mi50_power_mode": "130W SPPT Cap",
+      "pp_summary": {
+        "prompt_tokens": 62,
+        "warmup_prompt_tps": 116.1,
+        "measured_runs": [
+          {
+            "prompt_tokens": 62,
+            "reused": 0,
+            "read_tokens": 62,
+            "prompt_ms": 437.0,
+            "prompt_tps": 141.8
+          },
+          {
+            "prompt_tokens": 62,
+            "reused": 0,
+            "read_tokens": 62,
+            "prompt_ms": 446.0,
+            "prompt_tps": 139.1
+          }
+        ],
+        "avg_prompt_ms": 441.5,
+        "avg_prompt_tps": 140.45,
+        "best_prompt_tps": 141.8
+      }
+    },
+    {
+      "arm_id": "specpipe_dual_130w_long",
+      "label": "SpecPipe Dual-GPU Stage-0 DFlash2 (72k_code_envi)",
+      "prompt_tag": "long",
+      "quant": "Qwen4-35B-A3B-Heretic Q4_K_M (Q4)",
+      "mi50_power_mode": "130W SPPT Cap",
+      "pp_summary": {
+        "prompt_tokens": 1891,
+        "warmup_prompt_tps": 727.0,
+        "measured_runs": [
+          {
+            "prompt_tokens": 1891,
+            "reused": 0,
+            "read_tokens": 1891,
+            "prompt_ms": 2513.0,
+            "prompt_tps": 752.5
+          },
+          {
+            "prompt_tokens": 1891,
+            "reused": 0,
+            "read_tokens": 1891,
+            "prompt_ms": 2511.0,
+            "prompt_tps": 753.0
+          }
+        ],
+        "avg_prompt_ms": 2512.0,
+        "avg_prompt_tps": 752.75,
+        "best_prompt_tps": 753.0
+      }
+    },
+    {
+      "arm_id": "specpipe_dual_130w_viet",
+      "label": "SpecPipe Dual-GPU Stage-0 DFlash2 (72k_code_envi)",
+      "prompt_tag": "viet",
+      "quant": "Qwen4-35B-A3B-Heretic Q4_K_M (Q4)",
+      "mi50_power_mode": "130W SPPT Cap",
+      "pp_summary": {
+        "prompt_tokens": 78,
+        "warmup_prompt_tps": 127.8,
+        "measured_runs": [
+          {
+            "prompt_tokens": 78,
+            "reused": 0,
+            "read_tokens": 78,
+            "prompt_ms": 523.0,
+            "prompt_tps": 149.1
+          },
+          {
+            "prompt_tokens": 78,
+            "reused": 0,
+            "read_tokens": 78,
+            "prompt_ms": 520.0,
+            "prompt_tps": 149.9
+          }
+        ],
+        "avg_prompt_ms": 521.5,
+        "avg_prompt_tps": 149.5,
+        "best_prompt_tps": 149.9
+      }
+    },
+    {
+      "arm_id": "specpipe_dual_190w_tech",
+      "label": "SpecPipe Dual-GPU Stage-0 DFlash2 (64k_envi)",
+      "prompt_tag": "tech",
+      "quant": "Qwen4-35B-A3B-Heretic Q4_K_M (Q4)",
+      "mi50_power_mode": "Stock 190W No-Cap",
+      "pp_summary": {
+        "prompt_tokens": 97,
+        "warmup_prompt_tps": 149.8,
+        "measured_runs": [
+          {
+            "prompt_tokens": 97,
+            "reused": 0,
+            "read_tokens": 97,
+            "prompt_ms": 554.0,
+            "prompt_tps": 175.1
+          },
+          {
+            "prompt_tokens": 97,
+            "reused": 0,
+            "read_tokens": 97,
+            "prompt_ms": 545.0,
+            "prompt_tps": 177.8
+          }
+        ],
+        "avg_prompt_ms": 549.5,
+        "avg_prompt_tps": 176.45,
+        "best_prompt_tps": 177.8
+      }
+    },
+    {
+      "arm_id": "specpipe_dual_190w_tech_72k",
+      "label": "SpecPipe Dual-GPU Stage-0 DFlash2 (72k_code_envi)",
+      "prompt_tag": "tech",
+      "quant": "Qwen4-35B-A3B-Heretic Q4_K_M (Q4)",
+      "mi50_power_mode": "Stock 190W No-Cap",
+      "pp_summary": {
+        "prompt_tokens": 97,
+        "warmup_prompt_tps": 149.2,
+        "measured_runs": [
+          {
+            "prompt_tokens": 97,
+            "reused": 0,
+            "read_tokens": 97,
+            "prompt_ms": 544.0,
+            "prompt_tps": 178.2
+          },
+          {
+            "prompt_tokens": 97,
+            "reused": 0,
+            "read_tokens": 97,
+            "prompt_ms": 544.0,
+            "prompt_tps": 178.2
+          }
+        ],
+        "avg_prompt_ms": 544.0,
+        "avg_prompt_tps": 178.2,
+        "best_prompt_tps": 178.2
+      }
+    },
+    {
+      "arm_id": "specpipe_dual_190w_code",
+      "label": "SpecPipe Dual-GPU Stage-0 DFlash2 (72k_code_envi)",
+      "prompt_tag": "code",
+      "quant": "Qwen4-35B-A3B-Heretic Q4_K_M (Q4)",
+      "mi50_power_mode": "Stock 190W No-Cap",
+      "pp_summary": {
+        "prompt_tokens": 62,
+        "warmup_prompt_tps": 119.2,
+        "measured_runs": [
+          {
+            "prompt_tokens": 62,
+            "reused": 0,
+            "read_tokens": 62,
+            "prompt_ms": 430.0,
+            "prompt_tps": 144.2
+          },
+          {
+            "prompt_tokens": 62,
+            "reused": 0,
+            "read_tokens": 62,
+            "prompt_ms": 430.0,
+            "prompt_tps": 144.2
+          }
+        ],
+        "avg_prompt_ms": 430.0,
+        "avg_prompt_tps": 144.2,
+        "best_prompt_tps": 144.2
+      }
+    },
+    {
+      "arm_id": "specpipe_dual_190w_long",
+      "label": "SpecPipe Dual-GPU Stage-0 DFlash2 (72k_code_envi)",
+      "prompt_tag": "long",
+      "quant": "Qwen4-35B-A3B-Heretic Q4_K_M (Q4)",
+      "mi50_power_mode": "Stock 190W No-Cap",
+      "pp_summary": {
+        "prompt_tokens": 1891,
+        "warmup_prompt_tps": 771.8,
+        "measured_runs": [
+          {
+            "prompt_tokens": 1891,
+            "reused": 0,
+            "read_tokens": 1891,
+            "prompt_ms": 2355.0,
+            "prompt_tps": 803.0
+          },
+          {
+            "prompt_tokens": 1891,
+            "reused": 0,
+            "read_tokens": 1891,
+            "prompt_ms": 2353.0,
+            "prompt_tps": 803.5
+          }
+        ],
+        "avg_prompt_ms": 2354.0,
+        "avg_prompt_tps": 803.25,
+        "best_prompt_tps": 803.5
+      }
+    },
+    {
+      "arm_id": "specpipe_dual_190w_viet",
+      "label": "SpecPipe Dual-GPU Stage-0 DFlash2 (72k_code_envi)",
+      "prompt_tag": "viet",
+      "quant": "Qwen4-35B-A3B-Heretic Q4_K_M (Q4)",
+      "mi50_power_mode": "Stock 190W No-Cap",
+      "pp_summary": {
+        "prompt_tokens": 78,
+        "warmup_prompt_tps": 106.0,
+        "measured_runs": [
+          {
+            "prompt_tokens": 78,
+            "reused": 0,
+            "read_tokens": 78,
+            "prompt_ms": 527.0,
+            "prompt_tps": 148.1
+          },
+          {
+            "prompt_tokens": 78,
+            "reused": 0,
+            "read_tokens": 78,
+            "prompt_ms": 515.0,
+            "prompt_tps": 151.5
+          }
+        ],
+        "avg_prompt_ms": 521.0,
+        "avg_prompt_tps": 149.8,
+        "best_prompt_tps": 151.5
+      }
+    }
+  ],
+  "single_gpu_q2_short_pp": [
+    {
+      "arm_id": "upstream_v0228_rx6800_plain",
+      "prompt_tag": "tech",
+      "quant": "UD-IQ2_S (Q2)",
+      "power_mode": "default",
+      "avg_decode_tps": 86.257,
+      "pp_summary": {
+        "prompt_tokens": 97,
+        "warmup_prompt_tps": 101.6,
+        "measured_runs": [
+          {
+            "prompt_tokens": 97,
+            "reused": 0,
+            "read_tokens": 97,
+            "prompt_ms": 840.0,
+            "prompt_tps": 115.5
+          },
+          {
+            "prompt_tokens": 97,
+            "reused": 0,
+            "read_tokens": 97,
+            "prompt_ms": 847.0,
+            "prompt_tps": 114.5
+          }
+        ],
+        "avg_prompt_ms": 843.5,
+        "avg_prompt_tps": 115.0,
+        "best_prompt_tps": 115.5
+      }
+    },
+    {
+      "arm_id": "upstream_v0228_rx6800_plain",
+      "prompt_tag": "code",
+      "quant": "UD-IQ2_S (Q2)",
+      "power_mode": "default",
+      "avg_decode_tps": 81.236,
+      "pp_summary": {
+        "prompt_tokens": 62,
+        "warmup_prompt_tps": 183.3,
+        "measured_runs": [
+          {
+            "prompt_tokens": 62,
+            "reused": 0,
+            "read_tokens": 62,
+            "prompt_ms": 334.0,
+            "prompt_tps": 185.6
+          },
+          {
+            "prompt_tokens": 62,
+            "reused": 0,
+            "read_tokens": 62,
+            "prompt_ms": 334.0,
+            "prompt_tps": 185.7
+          }
+        ],
+        "avg_prompt_ms": 334.0,
+        "avg_prompt_tps": 185.65,
+        "best_prompt_tps": 185.7
+      }
+    },
+    {
+      "arm_id": "upstream_v0228_rx6800_mtp",
+      "prompt_tag": "tech",
+      "quant": "UD-IQ2_S (Q2)",
+      "power_mode": "default",
+      "avg_decode_tps": 52.524,
+      "pp_summary": {
+        "prompt_tokens": 97,
+        "warmup_prompt_tps": 10.8,
+        "measured_runs": [
+          {
+            "prompt_tokens": 97,
+            "reused": 0,
+            "read_tokens": 97,
+            "prompt_ms": 8391.0,
+            "prompt_tps": 11.6
+          },
+          {
+            "prompt_tokens": 97,
+            "reused": 0,
+            "read_tokens": 97,
+            "prompt_ms": 9394.0,
+            "prompt_tps": 10.3
+          }
+        ],
+        "avg_prompt_ms": 8892.5,
+        "avg_prompt_tps": 10.95,
+        "best_prompt_tps": 11.6
+      }
+    },
+    {
+      "arm_id": "upstream_v0228_rx6800_mtp",
+      "prompt_tag": "code",
+      "quant": "UD-IQ2_S (Q2)",
+      "power_mode": "default",
+      "avg_decode_tps": 53.245,
+      "pp_summary": {
+        "prompt_tokens": 62,
+        "warmup_prompt_tps": 92.5,
+        "measured_runs": [
+          {
+            "prompt_tokens": 62,
+            "reused": 0,
+            "read_tokens": 62,
+            "prompt_ms": 458.0,
+            "prompt_tps": 135.5
+          },
+          {
+            "prompt_tokens": 62,
+            "reused": 0,
+            "read_tokens": 62,
+            "prompt_ms": 449.0,
+            "prompt_tps": 138.0
+          }
+        ],
+        "avg_prompt_ms": 453.5,
+        "avg_prompt_tps": 136.75,
+        "best_prompt_tps": 138.0
+      }
+    },
+    {
+      "arm_id": "upstream_0173_rx6800_plain",
+      "prompt_tag": "tech",
+      "quant": "UD-IQ2_S (Q2)",
+      "power_mode": "default",
+      "avg_decode_tps": 87.837,
+      "pp_summary": {
+        "prompt_tokens": 97,
+        "warmup_prompt_tps": 105.9,
+        "measured_runs": [
+          {
+            "prompt_tokens": 97,
+            "reused": 0,
+            "read_tokens": 97,
+            "prompt_ms": 905.0,
+            "prompt_tps": 107.1
+          },
+          {
+            "prompt_tokens": 97,
+            "reused": 0,
+            "read_tokens": 97,
+            "prompt_ms": 900.0,
+            "prompt_tps": 107.7
+          }
+        ],
+        "avg_prompt_ms": 902.5,
+        "avg_prompt_tps": 107.4,
+        "best_prompt_tps": 107.7
+      }
+    },
+    {
+      "arm_id": "upstream_0173_rx6800_plain",
+      "prompt_tag": "code",
+      "quant": "UD-IQ2_S (Q2)",
+      "power_mode": "default",
+      "avg_decode_tps": 82.477,
+      "pp_summary": {
+        "prompt_tokens": 62,
+        "warmup_prompt_tps": 184.4,
+        "measured_runs": [
+          {
+            "prompt_tokens": 62,
+            "reused": 0,
+            "read_tokens": 62,
+            "prompt_ms": 334.0,
+            "prompt_tps": 185.8
+          },
+          {
+            "prompt_tokens": 62,
+            "reused": 0,
+            "read_tokens": 62,
+            "prompt_ms": 338.0,
+            "prompt_tps": 183.2
+          }
+        ],
+        "avg_prompt_ms": 336.0,
+        "avg_prompt_tps": 184.5,
+        "best_prompt_tps": 185.8
+      }
+    },
+    {
+      "arm_id": "specpipe_rx6800_plain",
+      "prompt_tag": "tech",
+      "quant": "UD-IQ2_S (Q2)",
+      "power_mode": "default",
+      "avg_decode_tps": 90.641,
+      "pp_summary": {
+        "prompt_tokens": 97,
+        "warmup_prompt_tps": 84.6,
+        "measured_runs": [
+          {
+            "prompt_tokens": 97,
+            "reused": 0,
+            "read_tokens": 97,
+            "prompt_ms": 982.0,
+            "prompt_tps": 98.8
+          },
+          {
+            "prompt_tokens": 97,
+            "reused": 0,
+            "read_tokens": 97,
+            "prompt_ms": 991.0,
+            "prompt_tps": 97.9
+          }
+        ],
+        "avg_prompt_ms": 986.5,
+        "avg_prompt_tps": 98.35,
+        "best_prompt_tps": 98.8
+      }
+    },
+    {
+      "arm_id": "specpipe_rx6800_plain",
+      "prompt_tag": "code",
+      "quant": "UD-IQ2_S (Q2)",
+      "power_mode": "default",
+      "avg_decode_tps": 83.406,
+      "pp_summary": {
+        "prompt_tokens": 62,
+        "warmup_prompt_tps": 214.5,
+        "measured_runs": [
+          {
+            "prompt_tokens": 62,
+            "reused": 0,
+            "read_tokens": 62,
+            "prompt_ms": 284.0,
+            "prompt_tps": 218.2
+          },
+          {
+            "prompt_tokens": 62,
+            "reused": 0,
+            "read_tokens": 62,
+            "prompt_ms": 285.0,
+            "prompt_tps": 217.9
+          }
+        ],
+        "avg_prompt_ms": 284.5,
+        "avg_prompt_tps": 218.05,
+        "best_prompt_tps": 218.2
+      }
+    },
+    {
+      "arm_id": "specpipe_mi50_130w_plain",
+      "prompt_tag": "tech",
+      "quant": "UD-IQ2_S (Q2)",
+      "power_mode": "130w_sppt_cap",
+      "avg_decode_tps": 75.016,
+      "pp_summary": {
+        "prompt_tokens": 97,
+        "warmup_prompt_tps": 10.4,
+        "measured_runs": [
+          {
+            "prompt_tokens": 97,
+            "reused": 0,
+            "read_tokens": 97,
+            "prompt_ms": 9307.0,
+            "prompt_tps": 10.4
+          },
+          {
+            "prompt_tokens": 97,
+            "reused": 0,
+            "read_tokens": 97,
+            "prompt_ms": 9564.0,
+            "prompt_tps": 10.1
+          }
+        ],
+        "avg_prompt_ms": 9435.5,
+        "avg_prompt_tps": 10.25,
+        "best_prompt_tps": 10.4
+      }
+    },
+    {
+      "arm_id": "specpipe_mi50_130w_plain",
+      "prompt_tag": "code",
+      "quant": "UD-IQ2_S (Q2)",
+      "power_mode": "130w_sppt_cap",
+      "avg_decode_tps": 75.689,
+      "pp_summary": {
+        "prompt_tokens": 62,
+        "warmup_prompt_tps": 171.2,
+        "measured_runs": [
+          {
+            "prompt_tokens": 62,
+            "reused": 0,
+            "read_tokens": 62,
+            "prompt_ms": 353.0,
+            "prompt_tps": 175.5
+          },
+          {
+            "prompt_tokens": 62,
+            "reused": 0,
+            "read_tokens": 62,
+            "prompt_ms": 354.0,
+            "prompt_tps": 174.9
+          }
+        ],
+        "avg_prompt_ms": 353.5,
+        "avg_prompt_tps": 175.2,
+        "best_prompt_tps": 175.5
+      }
+    },
+    {
+      "arm_id": "specpipe_mi50_130w_dflash2",
+      "prompt_tag": "tech",
+      "quant": "UD-IQ2_S (Q2)",
+      "power_mode": "130w_sppt_cap",
+      "avg_decode_tps": 110.895,
+      "pp_summary": {
+        "prompt_tokens": 97,
+        "warmup_prompt_tps": 10.6,
+        "measured_runs": [
+          {
+            "prompt_tokens": 97,
+            "reused": 0,
+            "read_tokens": 97,
+            "prompt_ms": 8980.0,
+            "prompt_tps": 10.8
+          },
+          {
+            "prompt_tokens": 97,
+            "reused": 0,
+            "read_tokens": 97,
+            "prompt_ms": 9144.0,
+            "prompt_tps": 10.6
+          }
+        ],
+        "avg_prompt_ms": 9062.0,
+        "avg_prompt_tps": 10.7,
+        "best_prompt_tps": 10.8
+      }
+    },
+    {
+      "arm_id": "specpipe_mi50_130w_dflash2",
+      "prompt_tag": "code",
+      "quant": "UD-IQ2_S (Q2)",
+      "power_mode": "130w_sppt_cap",
+      "avg_decode_tps": 95.411,
+      "pp_summary": {
+        "prompt_tokens": 62,
+        "warmup_prompt_tps": 182.1,
+        "measured_runs": [
+          {
+            "prompt_tokens": 62,
+            "reused": 0,
+            "read_tokens": 62,
+            "prompt_ms": 337.0,
+            "prompt_tps": 184.2
+          },
+          {
+            "prompt_tokens": 62,
+            "reused": 0,
+            "read_tokens": 62,
+            "prompt_ms": 338.0,
+            "prompt_tps": 183.3
+          }
+        ],
+        "avg_prompt_ms": 337.5,
+        "avg_prompt_tps": 183.75,
+        "best_prompt_tps": 184.2
+      }
+    },
+    {
+      "arm_id": "specpipe_rx6800_dflash2",
+      "prompt_tag": "tech",
+      "quant": "UD-IQ2_S (Q2)",
+      "power_mode": "default",
+      "avg_decode_tps": 155.422,
+      "pp_summary": {
+        "prompt_tokens": 97,
+        "warmup_prompt_tps": 90.6,
+        "measured_runs": [
+          {
+            "prompt_tokens": 97,
+            "reused": 0,
+            "read_tokens": 97,
+            "prompt_ms": 932.0,
+            "prompt_tps": 104.1
+          },
+          {
+            "prompt_tokens": 97,
+            "reused": 0,
+            "read_tokens": 97,
+            "prompt_ms": 955.0,
+            "prompt_tps": 101.6
+          }
+        ],
+        "avg_prompt_ms": 943.5,
+        "avg_prompt_tps": 102.85,
+        "best_prompt_tps": 104.1
+      }
+    },
+    {
+      "arm_id": "specpipe_rx6800_dflash2",
+      "prompt_tag": "code",
+      "quant": "UD-IQ2_S (Q2)",
+      "power_mode": "default",
+      "avg_decode_tps": 125.689,
+      "pp_summary": {
+        "prompt_tokens": 62,
+        "warmup_prompt_tps": 256.5,
+        "measured_runs": [
+          {
+            "prompt_tokens": 62,
+            "reused": 0,
+            "read_tokens": 62,
+            "prompt_ms": 237.0,
+            "prompt_tps": 261.2
+          },
+          {
+            "prompt_tokens": 62,
+            "reused": 0,
+            "read_tokens": 62,
+            "prompt_ms": 238.0,
+            "prompt_tps": 260.3
+          }
+        ],
+        "avg_prompt_ms": 237.5,
+        "avg_prompt_tps": 260.75,
+        "best_prompt_tps": 261.2
+      }
+    },
+    {
+      "arm_id": "specpipe_mi50_stock190w_plain",
+      "prompt_tag": "tech",
+      "quant": "UD-IQ2_S (Q2)",
+      "power_mode": "stock_190w_no_cap",
+      "avg_decode_tps": 82.805,
+      "pp_summary": {
+        "prompt_tokens": 97,
+        "warmup_prompt_tps": 50.7,
+        "measured_runs": [
+          {
+            "prompt_tokens": 97,
+            "reused": 0,
+            "read_tokens": 97,
+            "prompt_ms": 1836.0,
+            "prompt_tps": 52.8
+          },
+          {
+            "prompt_tokens": 97,
+            "reused": 0,
+            "read_tokens": 97,
+            "prompt_ms": 1860.0,
+            "prompt_tps": 52.1
+          }
+        ],
+        "avg_prompt_ms": 1848.0,
+        "avg_prompt_tps": 52.45,
+        "best_prompt_tps": 52.8
+      }
+    },
+    {
+      "arm_id": "specpipe_mi50_stock190w_dflash2",
+      "prompt_tag": "tech",
+      "quant": "UD-IQ2_S (Q2)",
+      "power_mode": "stock_190w_no_cap",
+      "avg_decode_tps": 132.618,
+      "pp_summary": {
+        "prompt_tokens": 97,
+        "warmup_prompt_tps": 52.4,
+        "measured_runs": [
+          {
+            "prompt_tokens": 97,
+            "reused": 0,
+            "read_tokens": 97,
+            "prompt_ms": 1836.0,
+            "prompt_tps": 52.8
+          },
+          {
+            "prompt_tokens": 97,
+            "reused": 0,
+            "read_tokens": 97,
+            "prompt_ms": 1832.0,
+            "prompt_tps": 52.9
+          }
+        ],
+        "avg_prompt_ms": 1834.0,
+        "avg_prompt_tps": 52.85,
+        "best_prompt_tps": 52.9
+      }
+    },
+    {
+      "arm_id": "specpipe_mi50_stock190w_plain",
+      "prompt_tag": "code",
+      "quant": "UD-IQ2_S (Q2)",
+      "power_mode": "stock_190w_no_cap",
+      "avg_decode_tps": 78.175,
+      "pp_summary": {
+        "prompt_tokens": 62,
+        "warmup_prompt_tps": 185.6,
+        "measured_runs": [
+          {
+            "prompt_tokens": 62,
+            "reused": 0,
+            "read_tokens": 62,
+            "prompt_ms": 322.0,
+            "prompt_tps": 192.5
+          },
+          {
+            "prompt_tokens": 62,
+            "reused": 0,
+            "read_tokens": 62,
+            "prompt_ms": 321.0,
+            "prompt_tps": 193.3
+          }
+        ],
+        "avg_prompt_ms": 321.5,
+        "avg_prompt_tps": 192.9,
+        "best_prompt_tps": 193.3
+      }
+    },
+    {
+      "arm_id": "specpipe_mi50_stock190w_dflash2",
+      "prompt_tag": "code",
+      "quant": "UD-IQ2_S (Q2)",
+      "power_mode": "stock_190w_no_cap",
+      "avg_decode_tps": 110.875,
+      "pp_summary": {
+        "prompt_tokens": 62,
+        "warmup_prompt_tps": 218.7,
+        "measured_runs": [
+          {
+            "prompt_tokens": 62,
+            "reused": 0,
+            "read_tokens": 62,
+            "prompt_ms": 281.0,
+            "prompt_tps": 220.7
+          },
+          {
+            "prompt_tokens": 62,
+            "reused": 0,
+            "read_tokens": 62,
+            "prompt_ms": 281.0,
+            "prompt_tps": 220.5
+          }
+        ],
+        "avg_prompt_ms": 281.0,
+        "avg_prompt_tps": 220.6,
+        "best_prompt_tps": 220.7
+      }
+    }
+  ],
+  "single_gpu_q2_long_pp": [
+    {
+      "name": "pp1891_upstream_0173_rx6800_plain",
+      "arm_id": "upstream_0173_rx6800_plain",
+      "quant": "UD-IQ2_S (Q2)",
+      "error": null,
+      "gpu_verified": true,
+      "ready_line": "READY 32768 stop hold holdb",
+      "blobs": [
+        "0/0",
+        "0/0"
+      ],
+      "all_resident_vram": true,
+      "err_lines": [],
+      "bad_lines": [],
+      "pp_summary": {
+        "prompt_tokens": 1891,
+        "warmup_prompt_tps": 732.7,
+        "measured_runs": [
+          {
+            "prompt_tokens": 1891,
+            "reused": 0,
+            "read_tokens": 1891,
+            "prompt_ms": 2774.0,
+            "prompt_tps": 681.6
+          },
+          {
+            "prompt_tokens": 1891,
+            "reused": 0,
+            "read_tokens": 1891,
+            "prompt_ms": 2531.0,
+            "prompt_tps": 747.2
+          }
+        ],
+        "avg_prompt_ms": 2652.5,
+        "avg_prompt_tps": 714.4,
+        "best_prompt_tps": 747.2
+      }
+    },
+    {
+      "name": "pp1891_specpipe_rx6800_plain",
+      "arm_id": "specpipe_rx6800_plain",
+      "quant": "UD-IQ2_S (Q2)",
+      "error": null,
+      "gpu_verified": true,
+      "ready_line": "READY 32768 stop hold holdb",
+      "blobs": [
+        "0/0",
+        "0/0"
+      ],
+      "all_resident_vram": true,
+      "err_lines": [],
+      "bad_lines": [],
+      "pp_summary": {
+        "prompt_tokens": 1891,
+        "warmup_prompt_tps": 692.9,
+        "measured_runs": [
+          {
+            "prompt_tokens": 1891,
+            "reused": 0,
+            "read_tokens": 1891,
+            "prompt_ms": 2532.0,
+            "prompt_tps": 746.8
+          },
+          {
+            "prompt_tokens": 1891,
+            "reused": 0,
+            "read_tokens": 1891,
+            "prompt_ms": 2531.0,
+            "prompt_tps": 747.1
+          }
+        ],
+        "avg_prompt_ms": 2531.5,
+        "avg_prompt_tps": 746.95,
+        "best_prompt_tps": 747.1
+      }
+    },
+    {
+      "name": "pp1891_specpipe_rx6800_dflash2",
+      "arm_id": "specpipe_rx6800_dflash2",
+      "quant": "UD-IQ2_S (Q2)",
+      "error": null,
+      "gpu_verified": true,
+      "ready_line": "READY 32768 stop hold holdb",
+      "blobs": [
+        "0/0",
+        "0/0"
+      ],
+      "all_resident_vram": true,
+      "err_lines": [],
+      "bad_lines": [],
+      "pp_summary": {
+        "prompt_tokens": 1891,
+        "warmup_prompt_tps": 172.8,
+        "measured_runs": [
+          {
+            "prompt_tokens": 1891,
+            "reused": 0,
+            "read_tokens": 1891,
+            "prompt_ms": 10692.0,
+            "prompt_tps": 176.9
+          },
+          {
+            "prompt_tokens": 1891,
+            "reused": 0,
+            "read_tokens": 1891,
+            "prompt_ms": 10665.0,
+            "prompt_tps": 177.3
+          }
+        ],
+        "avg_prompt_ms": 10678.5,
+        "avg_prompt_tps": 177.1,
+        "best_prompt_tps": 177.3
+      }
+    },
+    {
+      "name": "pp1891_specpipe_mi50_130w_plain",
+      "arm_id": "specpipe_mi50_130w_plain",
+      "quant": "UD-IQ2_S (Q2)",
+      "error": null,
+      "gpu_verified": true,
+      "ready_line": "READY 32768 stop hold holdb",
+      "blobs": [
+        "0/0",
+        "0/0"
+      ],
+      "all_resident_vram": true,
+      "err_lines": [],
+      "bad_lines": [],
+      "pp_summary": {
+        "prompt_tokens": 1891,
+        "warmup_prompt_tps": 396.7,
+        "measured_runs": [
+          {
+            "prompt_tokens": 1891,
+            "reused": 0,
+            "read_tokens": 1891,
+            "prompt_ms": 4788.0,
+            "prompt_tps": 395.0
+          },
+          {
+            "prompt_tokens": 1891,
+            "reused": 0,
+            "read_tokens": 1891,
+            "prompt_ms": 4768.0,
+            "prompt_tps": 396.6
+          }
+        ],
+        "avg_prompt_ms": 4778.0,
+        "avg_prompt_tps": 395.8,
+        "best_prompt_tps": 396.6
+      }
+    },
+    {
+      "name": "pp1891_specpipe_mi50_130w_dflash2",
+      "arm_id": "specpipe_mi50_130w_dflash2",
+      "quant": "UD-IQ2_S (Q2)",
+      "error": null,
+      "gpu_verified": true,
+      "ready_line": "READY 32768 stop hold holdb",
+      "blobs": [
+        "0/0",
+        "0/0"
+      ],
+      "all_resident_vram": true,
+      "err_lines": [],
+      "bad_lines": [],
+      "pp_summary": {
+        "prompt_tokens": 1891,
+        "warmup_prompt_tps": 396.2,
+        "measured_runs": [
+          {
+            "prompt_tokens": 1891,
+            "reused": 0,
+            "read_tokens": 1891,
+            "prompt_ms": 4802.0,
+            "prompt_tps": 393.8
+          },
+          {
+            "prompt_tokens": 1891,
+            "reused": 0,
+            "read_tokens": 1891,
+            "prompt_ms": 4767.0,
+            "prompt_tps": 396.7
+          }
+        ],
+        "avg_prompt_ms": 4784.5,
+        "avg_prompt_tps": 395.25,
+        "best_prompt_tps": 396.7
+      }
+    }
+  ]
+}
