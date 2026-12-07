@@ -25,6 +25,7 @@
 
 #include "strata/core/expert_source.hpp"
 #include "strata/core/flag_order.hpp"
+#include "strata/core/host_graph_launch.hpp"   // #5042: the window launch off the serving thread
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
 #ifdef STRATA_WITH_LOOP
@@ -40,6 +41,7 @@
 #include <chrono>
 #include <functional>
 #include <map>
+#include <memory>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -231,6 +233,19 @@ public:
     void set_handoff_flags(uint32_t* in_host, uint32_t* in_dev, uint32_t* out_host, uint32_t* out_dev) {
         hflag_in_h_ = in_host; hflag_in_d_ = in_dev; hflag_out_h_ = out_host; hflag_out_d_ = out_dev;
     }
+    /// Monotonic generation hand-off words (STRATA_OSP_COHERENT_SYNC=1 / STRATA_OSP_LAUNCH_ORDER_V2>=2):
+    /// mapped device pointers read by wait_handoff_gen / handoff_publish_gen inside captured graphs.
+    void set_handoff_gen_ptrs(uint32_t* in_exp_dev, uint32_t* out_exp_dev, uint32_t* out_exp_host = nullptr) {
+        hflag_in_exp_d_ = in_exp_dev;
+        hflag_out_exp_d_ = out_exp_dev;
+        hflag_out_exp_h_ = out_exp_host;
+    }
+    void set_expected_handoff_gen(uint32_t in_gen, uint32_t out_gen) {
+        expected_in_gen_ = in_gen;
+        expected_out_gen_ = out_gen;
+    }
+    void set_expected_in_gen(uint32_t in_gen) { expected_in_gen_ = in_gen; }
+    void set_expected_out_gen(uint32_t out_gen) { expected_out_gen_ = out_gen; }
     /// The next stage: `run` and `commit` continue into it (its pool calls get `next_user`); sampling settings
     /// and `final_R` are the last stage's.
     void set_next(Verifier* next, void* next_user) { next_ = next; next_user_ = next_user; }
@@ -427,7 +442,10 @@ public:
     void set_pl_self_commit(bool on) { pl_self_commit_ = on; }
     /// The commit without a host sync; `ss.ple_prev` advances now (host side).  A second call for the same window
     /// (after its state was restored) replays it with another count.
-    bool pl_commit_async(int n_keep, std::string& err);
+    bool pl_commit_async(int n_keep, std::string& err, bool flush = true);
+    /// Re-append QSA KV cache rows [from_row, keep_rows) from the retained per-layer kcur_L_/vcur_L_ of the last
+    /// window on this stage (used on prefix-branch rollback when a later branch overwrote tail cells).
+    bool pl_restore_kv(int from_row, int keep_rows, std::string& err);
     /// Fold another verifier's counters and GPU profile into this one's (the two verifiers of one stage report once).
     void absorb_stats(Verifier& o);
     /// The watchdog's line for a pipelined verifier: in flight, layers served, the GPU's ring and flags, its events.
@@ -459,6 +477,7 @@ public:
     /// STRATA_TAP_FILE (research dump) turns the same buffer on without this call.  See core/tap_plan.hpp for the mapping.
     void set_taps(const std::vector<int>& layers, bool block_input = false) { tap_req_ = layers; tap_block_ = block_input; }
     const float* tap_dev() const { return tap_dev_; }
+    cudaEvent_t done_event() const { return ev_done_; }
     bool tapping() const { return tap_on_; }
     bool tap_block_input() const { return tap_block_; }
     /// Batch windows tap too (default off: the graphs of --batch windows carry no tap kernels): the slot drafters of DFlash2 read rows of tap_dev().  Before init.
@@ -475,6 +494,21 @@ public:
     /// The same into pinned HOST memory ([rows][tap_total()][n_embd] floats at `dst`): the rows are final when this returns (the stages' tap streams are synchronised).
     bool gather_taps_host(float* dst, int row0, int rows, std::string& err);
     bool gather_taps(float* landing, int landing_device, int row0, int rows, int dst_row0, cudaStream_t wait_stream, std::string& err);
+    bool tap_uses_bounce(int landing_device) const;
+    /// Launch an asynchronous D2H copy of this stage's `[0, n_rows)` taps into `tap_bounce_h_` on `tap_cs_`
+    /// after `done_event()`, without synchronizing the host (opt-in via `STRATA_DF2_TAP_ASYNC=1`).
+    bool pl_tap_d2h_async(int n_rows, std::string& err);
+    /// Opt-in (`STRATA_DF2_EARLY_L36=1`) pipelined D2H tap bounce right after the last tapped
+    /// layer finishes inside the pipelined Stage 1 graph, signaling `tap_ready_h_`.
+    bool tap_early_d2h_enabled() const;
+    bool tap_early_d2h_ready() const;
+    uint32_t* tap_bounce_ready_reset();
+    /// Zero-copy tap bypass (`STRATA_DF2_TAP_DEV`, default 1): when a single stage holds ALL requested taps
+    /// (e.g. Qwen4 cut <= 20 where all taps live on CUDA1) and resides on `target_device`, returns its
+    /// `tap_dev_` pointer at `row0` so DFlash2 reads the verifier's own device buffer without copying; returns nullptr otherwise.
+    const float* direct_tap_dev(int target_device, int row0 = 0) const;
+    int64_t tap_row_stride() const;
+    int direct_tap_device() const;
 
     /// The GPU plan the pool writes each layer (VRAM hits + the PCIe share of the misses); give it to the
     /// dispatch (`ExpertDispatch::plan`) before the first `run`.
@@ -523,6 +557,7 @@ public:
 
 private:
     RemoteExpertOpt* remote_opt_ = nullptr;
+    void prepare_repack_sh9(cudaStream_t cs);
     bool capture(int T, std::string& err);
     // batch windows (see init_slots)
     std::vector<SessionState*> slots_;
@@ -620,7 +655,7 @@ private:
     bool always_publish_ = false;
     bool adapt_gate_wait(int32_t layer, std::string& err);
     AdaptGate* adapt_gate_ = nullptr;     ///< 0.1.43: STRATA_ADAPT_OVERLAP's gate (null: off)
-    void pl_stage(int T, const int32_t* tokens, int64_t pos0, const int32_t ple_prev[2]);
+    void pl_stage(int T, const int32_t* tokens, int64_t pos0, const int32_t ple_prev[2], bool reset_handoff = true);
     cudaEvent_t ev_done_ = nullptr, ev_commit_ = nullptr;
     cudaEvent_t ev_r_fork_ = nullptr, ev_r_join_ = nullptr;
     unsigned long long* prof_pin_ = nullptr;   ///< pinned host copy of the stamps (pipelined windows)
@@ -628,9 +663,13 @@ private:
     bool pl_R_copy_ = false;
     bool pl_R_in_graph_[2][strata::kernels::kVerifyLongT + 1] = {};
     bool pl_early_abort_ = false;
-    bool fl_active_ = false, fl_prof_ = false, fl_ple_ = false, commit_live_ = false, pl_prestaged_ = false, pl_self_commit_ = false;
-    bool fl_aborted_ = false;
+    bool fl_active_ = false, fl_prof_ = false, fl_ple_ = false, commit_live_ = false, commit_covered_ = false,
+         pl_prestaged_ = false, pl_self_commit_ = false;
+    bool fl_aborted_ = false, sentinel_armed_ = false;
     int fl_T_ = 0, fl_chunk_ = -1, fl_sl_ = 0;
+    int pl_win_T_ = 0;
+    int64_t pl_win_pos0_ = 0;
+    int32_t pl_win_tokens_[strata::kernels::kVerifyLongT] = {};
     int64_t chunk_mid_ = 0;
     int64_t fl_k_ = 0, fl_total_ = 0;
     double fl_since_ms_ = 0, fl_flush_ms_ = 0, fl_launch_ms_ = 0;
@@ -659,6 +698,20 @@ private:
     int device_ = -1;                    ///< the device `init` ran on: run/commit switch to it (layer split)
     unsigned long long* rr_stats_ = nullptr;   ///< STRATA_ROUTE_RESIDENT's counters on device_ (#1578); null: none
     std::atomic<bool> released_{false};  ///< #267: release_gpu_waits ran (maybe on the watchdog thread): no more windows
+    /// #5042: the window graph's launcher (launch_window): inline, or on its persistent worker when the launch may block
+    /// (HIP, a graph that may not fit the hardware queue).  While a threaded launch is pending the stream cs_ is
+    /// locked by the runtime, so the serving code polls with window_query() and joins (window_launched) before it
+    /// syncs or enqueues on cs_.  Null until the first launch.
+    mutable std::unique_ptr<GraphLauncher> launcher_;
+    std::map<cudaGraphExec_t, size_t> graph_nodes_;   ///< #5042: each instantiated graph's node count (launch_threaded)
+    bool launch_pending() const { return launcher_ != nullptr && launcher_->pending(); }
+    cudaError_t launch_window(cudaGraphExec_t graph, cudaGraphExec_t then = nullptr);
+    bool launch_would_thread(cudaGraphExec_t graph, cudaGraphExec_t then = nullptr) const;   ///< launch_window's choice
+    cudaError_t window_query() const;
+    cudaError_t window_launched() const;
+    cudaError_t window_sync() const;                       ///< window_launched, then cudaStreamSynchronize(cs_)
+    cudaError_t stream_op(std::function<cudaError_t()> fn);   ///< a cs_ operation behind a pending launch (its thread)
+    cudaError_t commit_launch(cudaGraphExec_t graph);         ///< stream_op(the commit graph)
     bool all_resident_ = false;           ///< 100% of experts in [lb_, le_) resident in VRAM: zero-doorbell graph
     /// #871: the zero-doorbell graph plans from the device residency table alone, so it is only right while every
     /// expert of the stage is in VRAM.  A prompt loan, a VRAM shrink or an adaptive swap marks some -1 for a while:
@@ -687,6 +740,11 @@ private:
     uint32_t* hflag_in_d_ = nullptr;
     uint32_t* hflag_out_h_ = nullptr;    ///< ... and the outgoing one's
     uint32_t* hflag_out_d_ = nullptr;
+    uint32_t* hflag_in_exp_d_ = nullptr;  ///< set_handoff_gen_ptrs: mapped expected gen word (incoming / outgoing)
+    uint32_t* hflag_out_exp_d_ = nullptr;
+    uint32_t* hflag_out_exp_h_ = nullptr; ///< optional host pointer for outgoing expected gen word
+    uint32_t expected_in_gen_ = 0;        ///< expected monotonic gen for current window's incoming hand-off
+    uint32_t expected_out_gen_ = 0;       ///< expected monotonic gen for current window's outgoing hand-off
     uint32_t* hcount_d_ = nullptr;       ///< handoff_publish's block counter (device memory)
     uint32_t* herr_h_ = nullptr;         ///< the bounded hand-off wait gave up (mapped; the reading stage's)
     uint32_t* herr_d_ = nullptr;
@@ -734,7 +792,7 @@ private:
     float* m_cd_omega_ = nullptr;
 #endif
     bool ple_stage() const { return lb_ <= 1 && 1 < le_; }   ///< holds layer 1, where the PLE block runs
-    void stage_inputs(int T, const int32_t* tokens, int64_t pos0);
+    void stage_inputs(int T, const int32_t* tokens, int64_t pos0, bool reset_handoff = true);
     bool staged_ = false;
     bool copy_used_ = false;
     bool capture_commit(std::string& err);
@@ -823,6 +881,20 @@ private:
     float* tap_scratch_ = nullptr;                ///< one row's streams, [hc][n_embd]
     cudaStream_t tap_cs_ = nullptr;               ///< gather_taps: this stage's copies of its taps (lazily created on device_)
     cudaEvent_t tap_ev_ = nullptr;
+    float* tap_bounce_h_ = nullptr;               ///< gather_taps: portable pinned bounce buffer when peer access is off
+    size_t tap_bounce_bytes_ = 0;
+    cudaEvent_t tap_bounce_ev_ = nullptr;         ///< completion of the last H2D bounce copy on landing_device
+    int tap_bounce_ev_dev_ = -1;
+    int tap_peer_dev_ = -1;                       ///< cached peer-access target device (-1 = unprobed)
+    int tap_can_peer_ = 0;
+    bool tap_d2h_pending_ = false;
+    int tap_d2h_rows_ = 0;
+    bool tap_ev_live_ = false;
+    uint32_t* tap_ready_h_ = nullptr;             ///< mapped coherent host flag written on early tap D2H completion
+    uint32_t* tap_ready_d_ = nullptr;             ///< device alias of tap_ready_h_
+    int tap_early_max_layer_ = -1;                ///< highest tapped layer index handled by this stage
+    cudaEvent_t tap_early_fork_ev_ = nullptr;     ///< early tap D2H fork event recorded on cs_ inside record_window
+    cudaEvent_t tap_early_join_ev_ = nullptr;     ///< early tap D2H join event recorded on tap_cs_ to join back into cs_
     float* h_tap_ = nullptr;     float* m_tap_ = nullptr;       ///< the mapped copy of tap_dev_
     std::FILE* tap_file_ = nullptr;
     bool tap_split_ = false;                      ///< STRATA_TAP_FILE on a layer split - this (first) stage gathers the chain's taps to the host
@@ -896,11 +968,16 @@ private:
 #endif
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;
     uint8_t* xq_ = nullptr;                                   // T columns of q8_1
+    uint8_t* head_xq_ = nullptr;                              // full T columns of q8_1 for decoupled LM head (alias of xq_ when T <= kVerifyMaxT)
     uint8_t* xil_ = nullptr;                                  // fork F4: the interleaved copy of xq_'s 2-4 columns
     uint8_t* sh_xq_ = nullptr;                                // T columns of q8_1 for shared expert branch
     float *qkv_L_ = nullptr, *h_L_ = nullptr, *gate_L_ = nullptr, *beta_L_ = nullptr;   // per GDN layer
     float *z_ = nullptr, *y_ = nullptr, *y_dummy_ = nullptr;
+    int* gdn_done_ = nullptr;                                 // pre-zeroed completion counter [32] for gdn_step_norm_multi
+    uint32_t* router_done_ = nullptr;                         // pre-zeroed completion counters [n_layers] for bf16_router_fused_plan_256x8
     float *qfull_ = nullptr, *qcur_ = nullptr, *kcur_ = nullptr, *vcur_ = nullptr, *idx_raw_L_ = nullptr;
+    float *kcur_L_ = nullptr, *vcur_L_ = nullptr;   ///< per-QSA-layer K/V retention on pipelined front stages
+    int64_t kcur_L_slots_ = 0;
     float *qidx_ = nullptr, *scores_ = nullptr, *attn_ = nullptr, *attn32_ = nullptr, *attn_scratch_ = nullptr;
     float* tail_snap_ = nullptr;                              // per QSA layer
     int32_t* sel_ = nullptr;
@@ -922,6 +999,7 @@ private:
     float *head_mixed_ = nullptr, *head_inj_ = nullptr, *head_logits_ = nullptr;
     uint16_t* sh_bf16_ = nullptr;
     uint8_t* arg_scratch_ = nullptr;   ///< argmax_rows' partials and counters
+    unsigned long long* head_argmax_u64_ = nullptr;
     int32_t* one_ = nullptr;           ///< device {1}: the n_keep of a one-token window, which commits itself
     float *sh_gate_ = nullptr, *sh_up_ = nullptr, *sh_g_ = nullptr;
     float* hist_snap_ = nullptr;                              // T * NG_HIST * NG_HC_DIM

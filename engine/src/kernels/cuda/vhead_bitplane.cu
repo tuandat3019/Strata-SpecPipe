@@ -601,10 +601,35 @@ __global__ void __launch_bounds__(128) vhead_stage1_tc_kernel(
 }
 
 #if defined(__HIPCC__)
+template <bool USE_NT>
+__device__ __forceinline__ uint2 vhead_ld_hi2(const uint2* p) {
+#if defined(__GFX10__)
+    if constexpr (USE_NT) {
+        const uint64_t v = __builtin_nontemporal_load(reinterpret_cast<const uint64_t*>(p));
+        return make_uint2((uint32_t) (v & 0xFFFFFFFFull), (uint32_t) (v >> 32));
+    } else
+#endif
+    {
+        return *p;
+    }
+}
+
+template <bool USE_NT>
+__device__ __forceinline__ uint32_t vhead_ld_hi1(const uint32_t* p) {
+#if defined(__GFX10__)
+    if constexpr (USE_NT) {
+        return __builtin_nontemporal_load(p);
+    } else
+#endif
+    {
+        return *p;
+    }
+}
+
 // ---- HIP Stage 1 Screen: High-occupancy K-chunked sdot4/sudot4 streaming over hi_tiled (~1.4-5.7 KB smem) ----
 // 4 logical warps (128 threads) per block, 4 tiles (64 output rows) per block. Supports both gfx906 (wave64) and
 // gfx1030/gfx11/gfx12 (wave32) via lane = threadIdx.x & 31 and STRATA_DP4A.
-template <bool IS_Q6K, int MAX_T>
+template <bool IS_Q6K, int MAX_T, bool USE_NT = true>
 __global__ void __launch_bounds__(128) vhead_stage1_hip_kernel(
     const void* __restrict__ hi_tiled, const uint16_t* __restrict__ d_tiled, const float* __restrict__ rho,
     const Q81Block* __restrict__ xq, const float* __restrict__ x_norm, const float* __restrict__ x_sum,
@@ -672,7 +697,7 @@ __global__ void __launch_bounds__(128) vhead_stage1_hip_kernel(
             if constexpr (!IS_Q6K) {
 #pragma unroll
                 for (int b = 0; b < 8; ++b) {
-                    const uint2 pk = hi2_base[(size_t) (k_blk0 + b) * 32u];
+                    const uint2 pk = vhead_ld_hi2<USE_NT>(hi2_base + (size_t) (k_blk0 + b) * 32u);
                     const uint32_t a0 = unpack_s4x4((uint16_t) (pk.x & 0xFFFFu));
                     const uint32_t a1 = unpack_s4x4((uint16_t) (pk.x >> 16));
                     const uint32_t a2 = unpack_s4x4((uint16_t) (pk.y & 0xFFFFu));
@@ -700,7 +725,7 @@ __global__ void __launch_bounds__(128) vhead_stage1_hip_kernel(
                     const int b = sb >> 1;
                     const int half16 = sb & 1;
                     const int gsub = k_blk0 * 2 + sb;
-                    const uint32_t pk = hi1_base[(size_t) gsub * 32u];
+                    const uint32_t pk = vhead_ld_hi1<USE_NT>(hi1_base + (size_t) gsub * 32u);
                     const uint32_t a0 = unpack_s4x4((uint16_t) (pk & 0xFFFFu));
                     const uint32_t a1 = unpack_s4x4((uint16_t) (pk >> 16));
                     const uint16_t* db = dt_base + (size_t) gsub * 16u;
@@ -863,14 +888,16 @@ __global__ void vhead_extract_tokens_kernel(const unsigned long long* __restrict
     const int t = (int) threadIdx.x;
     if (t < T) {
         const unsigned long long packed = d_best[t];
-        out_tokens[t] = (int32_t) (0xFFFFFFFFu - (uint32_t) (packed & 0xFFFFFFFFull));
         if (out_nonfinite != nullptr && nf_stride > 0) {
             const float best_v = ordered_to_float((int32_t) ((uint32_t) (packed >> 32) ^ 0x80000000u));
             const uint32_t bad = (packed != 0ull && isfinite(d_x_norm[t]) && isfinite(best_v)) ? 0u : 1u;
             uint32_t* dst = out_nonfinite + (size_t) t * (size_t) nf_stride;
             dst[0] = bad;
             for (int b = 1; b < nf_stride; ++b) dst[b] = 0u;
+            __threadfence_system();
         }
+        out_tokens[t] = (int32_t) (0xFFFFFFFFu - (uint32_t) (packed & 0xFFFFFFFFull));
+        __threadfence_system();
     }
 }
 
@@ -889,6 +916,32 @@ int current_cc() {
     return mj * 10 + mn;
 #endif
 }
+
+#if defined(__HIPCC__)
+template <bool IS_Q6K, bool USE_NT>
+void launch_vhead_stage1_hip(const BitplaneHeadHandle* h, const Q81Block* xq, int T, unsigned grid_s1, cudaStream_t s) {
+    if (T == 1)
+        vhead_stage1_hip_kernel<IS_Q6K, 1, USE_NT><<<grid_s1, 128, 0, s>>>(
+            h->hi_tiled, h->d_tiled, h->rho, xq, h->d_x_norm, h->d_x_sum, h->n_in, h->n_out, T, h->d_max_lo,
+            h->d_tile_hi);
+    else if (T == 2)
+        vhead_stage1_hip_kernel<IS_Q6K, 2, USE_NT><<<grid_s1, 128, 0, s>>>(
+            h->hi_tiled, h->d_tiled, h->rho, xq, h->d_x_norm, h->d_x_sum, h->n_in, h->n_out, T, h->d_max_lo,
+            h->d_tile_hi);
+    else if (T <= 4)
+        vhead_stage1_hip_kernel<IS_Q6K, 4, USE_NT><<<grid_s1, 128, 0, s>>>(
+            h->hi_tiled, h->d_tiled, h->rho, xq, h->d_x_norm, h->d_x_sum, h->n_in, h->n_out, T, h->d_max_lo,
+            h->d_tile_hi);
+    else if (T <= 8)
+        vhead_stage1_hip_kernel<IS_Q6K, 8, USE_NT><<<grid_s1, 128, 0, s>>>(
+            h->hi_tiled, h->d_tiled, h->rho, xq, h->d_x_norm, h->d_x_sum, h->n_in, h->n_out, T, h->d_max_lo,
+            h->d_tile_hi);
+    else
+        vhead_stage1_hip_kernel<IS_Q6K, 16, USE_NT><<<grid_s1, 128, 0, s>>>(
+            h->hi_tiled, h->d_tiled, h->rho, xq, h->d_x_norm, h->d_x_sum, h->n_in, h->n_out, T, h->d_max_lo,
+            h->d_tile_hi);
+}
+#endif
 
 }  // namespace
 
@@ -1005,38 +1058,16 @@ bool vhead_bitplane_argmax(BitplaneHeadHandle* h, const void* x_q8_1, int T, int
 
     const unsigned grid_s1 = (unsigned) ((h->n_tiles + 3) / 4);
 #if defined(__HIPCC__)
+    static const bool use_nt = [] {
+        const char* v = std::getenv("STRATA_VHEAD_NT");
+        return !(v != nullptr && *v != '\0' && std::atoi(v) == 0);
+    }();
     if (is_q6k) {
-        if (T == 1)
-            vhead_stage1_hip_kernel<true, 1><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, h->rho, xq, h->d_x_norm,
-                                                                     h->d_x_sum, h->n_in, h->n_out, T, h->d_max_lo, h->d_tile_hi);
-        else if (T == 2)
-            vhead_stage1_hip_kernel<true, 2><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, h->rho, xq, h->d_x_norm,
-                                                                     h->d_x_sum, h->n_in, h->n_out, T, h->d_max_lo, h->d_tile_hi);
-        else if (T <= 4)
-            vhead_stage1_hip_kernel<true, 4><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, h->rho, xq, h->d_x_norm,
-                                                                     h->d_x_sum, h->n_in, h->n_out, T, h->d_max_lo, h->d_tile_hi);
-        else if (T <= 8)
-            vhead_stage1_hip_kernel<true, 8><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, h->rho, xq, h->d_x_norm,
-                                                                     h->d_x_sum, h->n_in, h->n_out, T, h->d_max_lo, h->d_tile_hi);
-        else
-            vhead_stage1_hip_kernel<true, 16><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, h->rho, xq, h->d_x_norm,
-                                                                      h->d_x_sum, h->n_in, h->n_out, T, h->d_max_lo, h->d_tile_hi);
+        if (use_nt) launch_vhead_stage1_hip<true, true>(h, xq, T, grid_s1, s);
+        else launch_vhead_stage1_hip<true, false>(h, xq, T, grid_s1, s);
     } else {
-        if (T == 1)
-            vhead_stage1_hip_kernel<false, 1><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, h->rho, xq, h->d_x_norm,
-                                                                      h->d_x_sum, h->n_in, h->n_out, T, h->d_max_lo, h->d_tile_hi);
-        else if (T == 2)
-            vhead_stage1_hip_kernel<false, 2><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, h->rho, xq, h->d_x_norm,
-                                                                      h->d_x_sum, h->n_in, h->n_out, T, h->d_max_lo, h->d_tile_hi);
-        else if (T <= 4)
-            vhead_stage1_hip_kernel<false, 4><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, h->rho, xq, h->d_x_norm,
-                                                                      h->d_x_sum, h->n_in, h->n_out, T, h->d_max_lo, h->d_tile_hi);
-        else if (T <= 8)
-            vhead_stage1_hip_kernel<false, 8><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, h->rho, xq, h->d_x_norm,
-                                                                      h->d_x_sum, h->n_in, h->n_out, T, h->d_max_lo, h->d_tile_hi);
-        else
-            vhead_stage1_hip_kernel<false, 16><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, h->rho, xq, h->d_x_norm,
-                                                                       h->d_x_sum, h->n_in, h->n_out, T, h->d_max_lo, h->d_tile_hi);
+        if (use_nt) launch_vhead_stage1_hip<false, true>(h, xq, T, grid_s1, s);
+        else launch_vhead_stage1_hip<false, false>(h, xq, T, grid_s1, s);
     }
 #else
     const int ntiles = T <= 8 ? 1 : 2;

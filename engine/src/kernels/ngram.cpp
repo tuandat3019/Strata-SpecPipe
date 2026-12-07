@@ -43,6 +43,15 @@ namespace strata::kernels {
 namespace {
 /// The A/B arm.  Host-token-path only, so it needs no atomics; see the note on `ple_prefetch_enable`.
 bool g_ple_prefetch = true;
+
+/// Runtime A/B switch for the small-batch in-RAM gather fast path (#7842, default on; 0 disables).
+bool ple_ram_fast_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PLE_RAM_FAST");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return on;
+}
 }  // namespace
 
 void ple_prefetch_enable(bool on) { g_ple_prefetch = on; }
@@ -303,6 +312,27 @@ struct PleTable::Impl {
     float scale = 1.0f;               // the FP8 table's one scale
     uint32_t rb = PLE_ROW_BYTES;      // bytes per row
     void decode(const uint8_t* row, float* out160) const { fmt->dequant(row, scale, out160); }
+    bool fast_ram_ready() const {
+        return (locked || faulted) && data != nullptr && fmt != nullptr && fmt->dequant != nullptr &&
+               rb == fmt->row_bytes;
+    }
+    uint64_t decode_rows_locked(const uint32_t* r, size_t n, float* out) const {
+        uint64_t ok = 0;
+        const uint8_t* const base = data;
+        const uint64_t nrows = n_rows;
+        const size_t row_bytes = rb;
+        for (size_t i = 0; i < n; ++i) {
+            const uint32_t row = r[i];
+            float* const dst = out + i * PLE_HEAD_DIM;
+            if (row >= nrows) {
+                std::memset(dst, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
+            } else {
+                decode(base + (size_t) row * row_bytes, dst);
+                ++ok;
+            }
+        }
+        return ok;
+    }
     // STRATA_PLE_CHECK=1 (a diagnostic for #3602, off by default): the file and the table's offset, to re-read a row whose decoded
     // values are not plausible and compare the bytes the direct reader delivered with the file's own
     std::string path;
@@ -567,7 +597,7 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
         return;
     }
 #if defined(_WIN32)
-    if (impl_->data != nullptr && g_ple_prefetch) {
+    if (impl_->data != nullptr && g_ple_prefetch && !(ple_ram_fast_enabled() && impl_->fast_ram_ready())) {
         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
         ULONG_PTR n = 0;
         for (int h = 0; h < PLE_N_HEADS; ++h) {
@@ -647,7 +677,7 @@ bool PleTable::issue(const uint32_t* rows16) {
         return true;
     }
 #if defined(_WIN32)
-    if (impl_->data != nullptr && g_ple_prefetch) {
+    if (impl_->data != nullptr && g_ple_prefetch && !(ple_ram_fast_enabled() && impl_->fast_ram_ready())) {
         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
         ULONG_PTR n = 0;
         for (int h = 0; h < PLE_N_HEADS; ++h) {
@@ -675,6 +705,10 @@ bool PleTable::collect(float* out2560, std::string& err) {
             for (int h = 0; h < PLE_N_HEADS; ++h)
                 impl_->check_row("collect", impl_->rows[h], impl_->raw + (size_t) h * impl_->rb, out2560 + (size_t) h * PLE_HEAD_DIM);
         impl_->bytes_read += (uint64_t) PLE_N_HEADS * impl_->rb;
+        return true;
+    }
+    if (ple_ram_fast_enabled() && impl_->fast_ram_ready()) {
+        impl_->bytes_read += impl_->decode_rows_locked(impl_->rows, PLE_N_HEADS, out2560) * (uint64_t) impl_->rb;
         return true;
     }
     for (int h = 0; h < PLE_N_HEADS; ++h) read_row(impl_->rows[h], out2560 + (size_t) h * PLE_HEAD_DIM);
@@ -761,25 +795,25 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         }
 #endif
     };
+    const bool in_ram = impl_->fast_ram_ready();
+    // #7842: when pages are already locked/faulted in RAM, decode small windows (16..1024 rows) directly under
+    // the already-held lock without hint() syscalls or per-row recursive mutex lock/unlocks.
+    const unsigned max_thr = std::thread::hardware_concurrency();
+    if (in_ram && (n < 2048 || max_thr <= 1) && ple_ram_fast_enabled()) {
+        impl_->bytes_read += impl_->decode_rows_locked(rows, n, out) * (uint64_t) impl_->rb;
+        if (n > 0) strata::core::progress_beat();
+        return true;
+    }
     // Parallelize large in-memory/mmap prompt batches (n >= 2048 rows = >= 128 tokens) across up to 8 CPU threads:
     // each row reads immutable `impl_->data` and writes disjoint `out + i * PLE_HEAD_DIM` via `impl_->decode`, so the
     // decoded floats are bit-for-bit identical to the serial loop while eliminating the ~40 ms single-thread FP8/BF16
     // PLE dequant stall on NVFP4 and non-IQ4_NL tables.
-    const unsigned max_thr = std::thread::hardware_concurrency();
-    const unsigned n_thr = (impl_->data != nullptr && n >= 2048 && max_thr > 1) ? std::min(8u, max_thr) : 1u;
+    const unsigned n_thr = (impl_->data != nullptr && impl_->fmt != nullptr && impl_->fmt->dequant != nullptr &&
+                            n >= 2048 && max_thr > 1)
+                               ? std::min(8u, max_thr)
+                               : 1u;
     if (n_thr > 1u) {
-        const bool in_ram = impl_->locked || impl_->faulted;
-        const uint8_t* data = impl_->data;
-        const uint64_t n_rows = impl_->n_rows;
         const size_t rb = impl_->rb;
-        const auto decode_fn = [&](uint32_t row, float* dst) {
-            if (row >= n_rows) {
-                std::memset(dst, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
-                return false;
-            }
-            impl_->decode(data + (size_t) row * rb, dst);
-            return true;
-        };
         std::atomic<uint64_t> valid_rows{0};
         if (in_ram) {
             // --ple-io ram already faulted/locked every page into RAM: skip 32K+ per-row madvise syscalls and run ONE
@@ -790,8 +824,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
             auto work = [&](unsigned tid) {
                 const size_t lo = (n * tid) / use_thr;
                 const size_t hi = (n * (tid + 1u)) / use_thr;
-                uint64_t ok = 0;
-                for (size_t i = lo; i < hi; ++i) ok += decode_fn(rows[i], out + i * PLE_HEAD_DIM) ? 1u : 0u;
+                const uint64_t ok = impl_->decode_rows_locked(rows + lo, hi - lo, out + lo * PLE_HEAD_DIM);
                 valid_rows.fetch_add(ok, std::memory_order_relaxed);
             };
             for (unsigned tid = 1u; tid < use_thr; ++tid) workers.emplace_back(work, tid);
@@ -808,17 +841,15 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
             const size_t cnt = e - w;
             const unsigned use_thr = std::min<unsigned>(n_thr, (unsigned) ((cnt + 255) / 256));
             if (use_thr <= 1u) {
-                uint64_t ok = 0;
-                for (size_t i = w; i < e; ++i) ok += decode_fn(rows[i], out + i * PLE_HEAD_DIM) ? 1u : 0u;
-                valid_rows.fetch_add(ok, std::memory_order_relaxed);
+                valid_rows.fetch_add(impl_->decode_rows_locked(rows + w, cnt, out + w * PLE_HEAD_DIM),
+                                     std::memory_order_relaxed);
             } else {
                 std::vector<std::thread> workers;
                 workers.reserve(use_thr - 1u);
                 auto work = [&](unsigned tid) {
                     const size_t lo = w + (cnt * tid) / use_thr;
                     const size_t hi = w + (cnt * (tid + 1u)) / use_thr;
-                    uint64_t ok = 0;
-                    for (size_t i = lo; i < hi; ++i) ok += decode_fn(rows[i], out + i * PLE_HEAD_DIM) ? 1u : 0u;
+                    const uint64_t ok = impl_->decode_rows_locked(rows + lo, hi - lo, out + lo * PLE_HEAD_DIM);
                     valid_rows.fetch_add(ok, std::memory_order_relaxed);
                 };
                 for (unsigned tid = 1u; tid < use_thr; ++tid) workers.emplace_back(work, tid);
@@ -889,6 +920,10 @@ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
             std::fprintf(stderr, "PleTable::gather: %s\n", err.empty() ? "a token is already in flight" : err.c_str());
             std::memset(out2560, 0, (size_t) NG_N_EMBD * sizeof(float));
         }
+        return;
+    }
+    if (ple_ram_fast_enabled() && impl_->fast_ram_ready()) {
+        impl_->bytes_read += impl_->decode_rows_locked(rows16, PLE_N_HEADS, out2560) * (uint64_t) impl_->rb;
         return;
     }
     // ================================ SIXTEEN SERIAL PAGE FAULTS, MEASURED ================================

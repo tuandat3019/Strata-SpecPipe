@@ -6,6 +6,7 @@
 #include <hip/hip_version.h>
 
 #include <cstdint>
+#include <type_traits>
 
 #include "dp4a_rdna1.hpp"
 
@@ -77,7 +78,8 @@ __device__ __forceinline__ int vsubss4(int a, int b) {
     const uint32_t ub = static_cast<uint32_t>(b);
     const uint32_t d = static_cast<uint32_t>(vsub4(a, b));
     const uint32_t overflow = (ua ^ ub) & (ua ^ d) & kHigh;
-    const uint32_t mask = (overflow >> 7) * 0xffu;
+    const uint32_t bit = overflow >> 7;
+    const uint32_t mask = (bit << 8) - bit;
     const uint32_t bound = 0x7f7f7f7fu + ((ua & kHigh) >> 7);
     return static_cast<int>((d & ~mask) | (bound & mask));
 }
@@ -87,7 +89,8 @@ __device__ __forceinline__ int vsubss4(int a, int b) {
 __device__ __forceinline__ int vcmpne4(int a, int b) {
     const uint32_t t = static_cast<uint32_t>(a) ^ static_cast<uint32_t>(b);
     const uint32_t nonzero = (((t & ~kHigh) + ~kHigh) | t) & kHigh;
-    return static_cast<int>((nonzero >> 7) * 0xffu);
+    const uint32_t bit = nonzero >> 7;
+    return static_cast<int>((bit << 8) - bit);
 }
 
 // CUDA's mask argument describes participating lanes. The current kernel set uses full
@@ -107,10 +110,67 @@ __device__ __forceinline__ void syncwarp(uint32_t mask = 0xffffffffu) {
 }
 #endif
 
+#if defined(__gfx906__)
+__device__ __forceinline__ int strata_dpp_xor_i32(int x, int mask) {
+    if (mask == 1) return __builtin_amdgcn_update_dpp(0, x, 0xB1, 0xf, 0xf, false);
+    if (mask == 2) return __builtin_amdgcn_update_dpp(0, x, 0x4E, 0xf, 0xf, false);
+    if (mask == 4) return __builtin_amdgcn_ds_swizzle(x, 0x101f);
+    if (mask == 8) return __builtin_amdgcn_update_dpp(0, x, 0x128, 0xf, 0xf, false);
+    return __builtin_amdgcn_ds_swizzle(x, 0x401f);
+}
+
+template <typename T>
+__device__ __forceinline__ T strata_shfl_xor(T val, int mask, int width = 64) {
+    if (__builtin_constant_p(mask) && __builtin_constant_p(width) &&
+        width > 0 && (width & (width - 1)) == 0 && mask > 0 && mask < width) {
+        if (mask == 32) {
+            return __shfl_xor(val, 32, 64);
+        }
+        if (mask == 1 || mask == 2 || mask == 4 || mask == 8 || mask == 16) {
+            if constexpr (std::is_same_v<T, float>) {
+                return __int_as_float(strata_dpp_xor_i32(__float_as_int(val), mask));
+            } else if constexpr (sizeof(T) == 4 && std::is_integral_v<T>) {
+                return static_cast<T>(strata_dpp_xor_i32(static_cast<int>(val), mask));
+            }
+        }
+    }
+    return __shfl_xor(val, mask, width);
+}
+#elif defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx906__) && !defined(__GFX9__) && \
+      (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__))
+__device__ __forceinline__ int strata_dpp_xor_i32_rdna2(int x, int mask) {
+    if (mask == 1) return __builtin_amdgcn_update_dpp(0, x, 0x161, 0xf, 0xf, false);
+    if (mask == 2) return __builtin_amdgcn_update_dpp(0, x, 0x162, 0xf, 0xf, false);
+    if (mask == 4) return __builtin_amdgcn_update_dpp(0, x, 0x164, 0xf, 0xf, false);
+    if (mask == 8) return __builtin_amdgcn_update_dpp(0, x, 0x168, 0xf, 0xf, false);
+    return __builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false);
+}
+
+template <typename T>
+__device__ __forceinline__ T strata_shfl_xor(T val, int mask, int width = 32) {
+    if (__builtin_constant_p(mask) && __builtin_constant_p(width) &&
+        width > 0 && width <= 32 && (width & (width - 1)) == 0 &&
+        mask > 0 && mask < width && (mask & (mask - 1)) == 0) {
+        if constexpr (std::is_same_v<T, float>) {
+            return __int_as_float(strata_dpp_xor_i32_rdna2(__float_as_int(val), mask));
+        } else if constexpr (sizeof(T) == 4 && std::is_integral_v<T>) {
+            return static_cast<T>(strata_dpp_xor_i32_rdna2(static_cast<int>(val), mask));
+        }
+    }
+    return __shfl_xor(val, mask, width);
+}
+#endif
+
 template <typename T>
 __device__ __forceinline__ T shfl_xor_sync(uint32_t mask, T value, int lane_mask, int width = 32) {
     require_full_wave_mask(mask);
+#if defined(__gfx906__) || \
+    (defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx906__) && !defined(__GFX9__) && \
+     (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__)))
+    return strata_shfl_xor(value, lane_mask, width);
+#else
     return __shfl_xor(value, lane_mask, width);
+#endif
 }
 
 template <typename T>

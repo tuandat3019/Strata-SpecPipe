@@ -54,6 +54,7 @@ struct NativeExpertLayout {
     bool gu_nib = false;                // STRATA_EXPERT_NIBBLE: gate/up as 4-bit codes (strata/core/expert_nibble.hpp's
                                         // slot); set only by native_expert_layout_nib
     const float* d_signs = nullptr;
+    int8_t repack_hint = 0; // 0 = auto/mixed safe default, 1 = all repacked arena (vram hits), -1 = all raw (PCIe/MTP)
 };
 NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff);
 /// STRATA_EXPERT_NIBBLE: a converted VRAM slot - gate/up as 4-bit codes, scales and d (expert_nibble.hpp's layout:
@@ -86,6 +87,20 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
                            int64_t grid_groups = 0);
+/// Opt-in HIP coalesced Wave64/Wave32 MoE path with 9th-route shared expert fused into blockIdx.y == 0
+/// (STRATA_MOE_SH9=1 or STRATA_MOE_SH9_EXACT=1, q4_lite n_embd=2048, n_ff=512, gu/down in {Q4_K, Q5_K, Q6_K, Q4_0, Q8_0}).
+bool native_expert_sh9_hip_enabled() noexcept;
+bool native_expert_sh9_exact_on() noexcept;
+bool native_expert_sh9_hip_supported(int gu_type, int d_type, int sh_gu_type, int sh_d_type,
+                                     int64_t n_embd, int64_t n_ff) noexcept;
+void native_expert_grouped_sh9(const NativeExpertLayout& L, const unsigned long long* grp_ptr,
+                               const int32_t* grp_start, const int32_t* n_groups,
+                               const int32_t* ent_dst, const int32_t* ent_tok,
+                               int64_t cap_groups, int64_t cap_entries,
+                               const void* x_q8_1, void* scratch, float* out,
+                               const void* sh_gate, const void* sh_up, const void* sh_down,
+                               float* sh_out, int n_tok, void* stream, int64_t grid_groups = 0,
+                               int sh_d_type = -1);
 /// OWN-I8 (research, off by default): the same call as `native_expert_grouped` on our own int8 dot-product kernels - a tile of
 /// 64 weight rows x 32..64 entries per block, each weight sub-block decoded once per tile into int8 in shared memory, `dp4a`
 /// products, SwiGLU and the q8_1 quantization of H in the gate/up epilogue (gate/up never go to memory).  For cards with no
@@ -193,5 +208,19 @@ bool gemm_iq_f16_grouped(int ty, const void* W, size_t expert_bytes, int n_out, 
                          const int32_t* bounds, int n_experts, int max_rows, float* Y, int ldy, void* stream);
 void iq_set_old_kernels(bool old);
 bool iq_old_kernels();
+
+/// Sixvolts ExpertCache SoA repack helpers (pack-trunk40: Q4_K GU, Q4_K/Q6_K Down, 2048x512).
+void register_expert_cache_repack(const void* base, size_t total_bytes, int repack_mode, int device);
+void unregister_expert_cache_repack(const void* base);
+bool repack_expert_slot(int repack_mode, int gu_type, int d_type, int64_t n_embd, int64_t n_ff,
+                        const void* raw_dev, void* repacked_dev, void* stream);
+bool unrepack_expert_slot(int repack_mode, int gu_type, int d_type, int64_t n_embd, int64_t n_ff,
+                          const void* repacked_dev, void* raw_dev, void* stream);
+bool unrepack_blobs_to_gguf(int gu_type, int d_type, int64_t n_embd, int64_t n_ff,
+                            const uint8_t* const* in_blobs, const uint8_t** out_blobs, int count,
+                            void* scratch_dev, size_t scratch_bytes, void* stream);
+
+void prepare_expert_sh9_repack(const NativeExpertLayout& L, const void* sh_gate, const void* sh_up,
+                               const void* sh_down, int sh_d_type, void* stream);
 
 }  // namespace strata::kernels

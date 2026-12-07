@@ -16,6 +16,7 @@
 // block; the host stages the positions and the anchor and waits for the 7 drafts.
 #pragma once
 #include <cstdlib>
+#include <cstring>
 
 #include "strata/core/session.hpp"
 
@@ -53,7 +54,22 @@ public:
     /// copied over once, so the drafter can sit on the first stage's card.
     bool bind(const WeightTable& wt, const NativeHead* head, const std::string& vocab_file, std::string& err, int head_device = -1);
     /// STRATA_DF2_HEAD=native (CUDA / HIP): bind() ignores the vocabulary file and runs the draft head on the target's whole head (no pruned copy).
-    static bool head_native() { const char* e = std::getenv("STRATA_DF2_HEAD"); return e != nullptr && e[0] == 'n'; }
+    static bool head_native() { const char* e = std::getenv("STRATA_DF2_HEAD"); return e != nullptr && std::strncmp(e, "native", 6) == 0; }
+    /// STRATA_DF2_HEAD_Q4=1 or STRATA_DF2_HEAD=q4 / native_q4: quantize/run the draft LM head in Q4_0 (--df2-head-q4).
+    static bool head_q4_env() {
+        if (const char* q = std::getenv("STRATA_DF2_HEAD_Q4")) return q[0] == '1';
+        const char* e = std::getenv("STRATA_DF2_HEAD");
+        return e != nullptr && (std::strcmp(e, "q4") == 0 || std::strcmp(e, "native_q4") == 0);
+    }
+    void set_head_q4(bool on) {
+        head_q4_ = on;
+        if (const char* q = std::getenv("STRATA_DF2_HEAD_Q4")) head_q4_ = (q[0] == '1');
+    }
+    bool head_q4() const { return head_q4_; }
+    /// STRATA_DF2_HEAD_OFF=1: skip the draft LM head, top-k and selector in the block forward (isolates block/context or external head use).
+    static bool head_off_env() { const char* e = std::getenv("STRATA_DF2_HEAD_OFF"); return e != nullptr && e[0] == '1'; }
+    void set_head_off(bool off);
+    bool head_off() const { return head_off_; }
     /// DF-05: before bind, the MTP drafter's gathered draft-head rows and vocabulary (device pointers it keeps owning) when they are the same bytes this
     /// drafter would gather; bind then uses them instead of a second copy (about 213 MiB on Flash-Next) and checks the vocabulary against the file.
     struct SharedHead { const uint8_t* rows = nullptr; const int32_t* vocab_dev = nullptr; const std::vector<int32_t>* vocab_host = nullptr; int64_t n = 0; int type = -1; };
@@ -72,9 +88,28 @@ public:
     /// A fixed device buffer [kRows][taps][n_embd] on this drafter's card: where a layer split's stages land their taps (Verifier::gather_taps) and the
     /// graphs are captured on it.  Allocated at load.
     float* landing() const { return landing_; }
+    /// Copies [n_rows][n_taps][n_embd] tap floats into landing_ + dst_row0 * n_taps * n_embd.
+    /// Same-device uses zero-bounce D2D copy; cross-device without P2P uses pinned host bounce (or P2P when supported and STRATA_DF2_NO_P2P != 1).
+    bool update_taps(const float* src_taps, int src_device, int n_rows, int dst_row0, cudaStream_t src_stream, std::string& err);
+    /// Registers per-tap device source buffers tap_ptrs[0..n_taps-1] (row-strided by `row_stride` floats on device_) for zero-copy tap gather.
+    bool set_tap_dev_ptrs(const float* const* tap_ptrs, int n_taps, int64_t row_stride, std::string& err);
+    void clear_tap_dev_ptrs();
+    bool has_tap_dev_ptrs() const { return d_tap_ptrs_ != nullptr; }
+    /// Gathers `n_rows` from registered `set_tap_dev_ptrs` into `landing_` starting at `dst_row0` (waits on `wait_stream` if non-null).
+    bool gather_tap_dev_ptrs(int n_rows, int dst_row0, cudaStream_t wait_stream, std::string& err);
+    /// Appends `n` tap rows already on device_ into the context ring after waiting on `ready_ev` (if non-null).
+    bool ctx_append(const float* taps_dev, int64_t n, int64_t pos0, std::string& err, cudaEvent_t ready_ev = nullptr);
+    /// Runs one complete draft step from device taps (if taps_dev == nullptr, gathers from set_tap_dev_ptrs into landing_), waiting on `ready_ev` first.
+    bool step_from_dev(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, int32_t* drafts, float* probs, std::string& err,
+                       cudaEvent_t ready_ev = nullptr);
+    /// Launches only the block graph (exec_[0], 0 new context rows) for an already-updated context at `anchor_pos`; follow with draft_finish().
+    bool draft_block_launch(int64_t anchor_pos, int32_t anchor, std::string& err);
     int device() const { return device_; }
     int n_taps() const { return (int) taps_.size(); }
+    int n_layers() const { return L_; }
+    int n_kv_heads() const { return NKV_; }
     int64_t ring_hi() const { return ring_hi_; }
+    void rewind_ring_hi(int64_t new_hi);
 
     /// DEFERRED CONTEXT (batch slots): a round with no spare window rows needs no draft, so a slot's drafter skips its forward work for that round.  The committed
     /// rows' taps wait in a pinned host buffer instead (last 2048 positions of one contiguous run, 51 KB a row, allocated at the first deferral); catch_up replays
@@ -132,7 +167,8 @@ public:
     /// waits first) finds them done.  The taps must stay as they are until then.  --draft auto keeps the idle drafter current this way, overlapped with the other's draft.
     bool context_async(const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
     bool context_wait(std::string& err);
-    /// One round: the new context rows (n_new in 1..8: the committed window rows, taps device [n_new][5 * n_embd], positions pos0 ...),
+    /// One round: the new context rows (n_new >= 0: the committed window rows, taps device [n_new][taps][n_embd], positions pos0 ...;
+    /// n_new > kRows commits the context first via context() and then runs the block-only graph exec_[0]),
     /// then the block for `anchor` (the last committed token, at pos0 + n_new).  `drafts` / `probs` get kDrafts entries (the
     /// selector's pick and its probability).  The taps pointer must be the same device buffer on every call (graphs are captured on it).
     bool draft(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, int32_t* drafts, float* probs, std::string& err);
@@ -140,9 +176,17 @@ public:
     /// draft() in two halves: draft_launch queues the round's graph and returns, draft_finish waits and reads the picks.  Several drafters (batch slots, each on its
     /// own stream) can launch first and finish after, so their graphs run at the same time.
     bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err);
+    /// Non-blocking poll for an in-flight draft_launch(): 0 = still running, 1 = complete (ready for draft_finish), -1 = error (`err`).
+    int draft_poll(std::string& err);
     bool draft_finish(int32_t* drafts, float* probs, std::string& err);
+    bool select_rewalk(int row0, int n_steps, int32_t anchor,
+                       int32_t* out_tok, float* out_prob, std::string& err);
+    bool hsel_dbuf_enabled() const noexcept { return hsel_dbuf_; }
+    int active_hsel_slot() const noexcept { return active_hsel_slot_; }
+    void set_hsel_write_slot(int slot) noexcept;
+    void commit_hsel_slot(int slot) noexcept;
 
-    /// Captures the eight round graphs (n_new = 1..8) on `taps` now, so no round pays for a capture.
+    /// Captures the round graphs (n_new = 0..kRows) on `taps` now, so no round pays for a capture.
     bool prepare(const float* taps_dev, std::string& err);
 
     /// The most drafts a window will use (the engine's widest window - 1, 1..kDrafts; default kDrafts).  The head, the top-k and the selector's walk run for that
@@ -165,15 +209,17 @@ public:
     int64_t rounds = 0;
 
 private:
-    struct Tensor { std::string name, dtype; int64_t rows = 0, cols = 0; uint64_t off = 0, bytes = 0; };
+    struct Tensor { std::string name, dtype; int64_t rows = 0, cols = 0; uint64_t off = 0, bytes = 0; bool q4_repack = false; };
     const Tensor& find(const std::string& name) const;
     const void* q8(const std::string& name) const { return blob_ + find(name).off; }
     const float* f32(const std::string& name) const { return reinterpret_cast<const float*>(blob_ + find(name).off); }
     /// planar Q8 matrices (1..3 of them, same input width) times the planar activations in xqp_ / xdp_ (ncols columns)
-    void gemm(std::initializer_list<const char*> names, std::initializer_list<float*> outs, int ncols, cudaStream_t cs, const uint8_t* xq, const float* xd);
+    void gemm(std::initializer_list<const char*> names, std::initializer_list<float*> outs, int ncols, cudaStream_t cs, const uint8_t* xq, const float* xd, bool xd_pair = false);
     bool record_context(const float* taps, int n, cudaStream_t cs, std::string& err, bool rope = true);
-    bool record_block(cudaStream_t cs, std::string& err, bool rope = true);
+    bool record_block(cudaStream_t cs, std::string& err, bool rope = true, int hsel_slot = -1);
     bool capture(int n, const float* taps, std::string& err);
+    bool capture_slot(int slot, int n, const float* taps, std::string& err);
+    bool capture_ctx(int n, const float* taps, std::string& err);
     bool alloc(std::string& err);
     struct Prof;
     Prof* prof_ = nullptr;
@@ -182,12 +228,19 @@ private:
     void prof_report() const;
     void prof_free();
 
+    static constexpr int kMaxLayers = 8;
+    int conv_stride() const { return 4 * (N_ / group_); }
     int device_ = -1;
     cudaStream_t cs_ = nullptr;
     std::vector<Tensor> tensors_;
     uint8_t* blob_ = nullptr;
     bool blob_shared_ = false;      ///< blob_ (and the bound head) belong to the parent drafter (clone_for_slot)
     float* landing_ = nullptr;
+    float* tap_bounce_ = nullptr;   ///< pinned host bounce staging for cross-GPU non-P2P update_taps
+    size_t tap_bounce_floats_ = 0;
+    const float** d_tap_ptrs_ = nullptr;
+    int n_tap_ptrs_ = 0;
+    int64_t tap_ptr_stride_ = 0;
     float* dpend_ = nullptr;        ///< pinned host: deferred taps, row = position % kRing2048
     int64_t dpend_lo_ = 0, dpend_hi_ = 0;
     bool make_streams(std::string& err);
@@ -205,9 +258,17 @@ private:
     int64_t n_dvocab_ = 0;
     int32_t* dvocab_ = nullptr;
     uint8_t* dhead_ = nullptr;      ///< the draft vocabulary's head rows (owned), or null with head_w_ the whole head
+    uint8_t* head_q_ = nullptr;     ///< repacked Wave32 SoA Q4_K head nibbles (STRATA_DF2_HEAD_REPACK=1)
+    uint32_t* head_dm_ = nullptr;   ///< repacked Wave32 SoA Q4_K head __half2 (d*sc, dmin*m)
+    uint8_t* head_qdm_ = nullptr;   ///< repacked Wave32 interleaved Q4_K head [n_dvocab, 1280 B] (STRATA_DF2_HEAD_REPACK_V3=1)
     SharedHead shared_;             ///< offered by the MTP drafter (DF-05)
     bool dhead_shared_ = false;     ///< dhead_ / dvocab_ are the MTP drafter's, not freed here
+    bool head_repack_shared_ = false;
     bool bound_ = false;
+    bool head_q4_ = head_q4_env();
+    bool head_off_ = head_off_env();
+    bool head_repack_active() const { return ((head_q_ != nullptr && head_dm_ != nullptr) || head_qdm_ != nullptr) && N_ == 2048 && ndraft_ >= 1 && ndraft_ <= kDrafts; }
+    static bool hsel_dbuf_env() { const char* e = std::getenv("STRATA_DF2_HSEL_DBUF"); return e != nullptr && e[0] != '\0' && std::atoi(e) != 0; }
 
     // device buffers
     int32_t* d_meta_ = nullptr;     ///< [0..7] context positions, [8..15] block positions, [16] anchor token, [17] anchor position, [24..31] block tokens
@@ -215,7 +276,10 @@ private:
     int32_t* m_meta_ = nullptr;
     int32_t* h_out_ = nullptr;      ///< pinned: 7 draft tokens then 7 probabilities
     float* hp_out_ = nullptr;
-    float *kring_[8] = {}, *vring_[8] = {};
+    int32_t* h_sent_ = nullptr;     ///< mapped host sentinel (64 B): set to 1 by df2_write_sentinel after graph writes complete
+    int32_t* m_sent_ = nullptr;     ///< device alias of h_sent_
+    float *kring_[kMaxLayers] = {}, *vring_[kMaxLayers] = {};
+    bool half_kv_ = false;          ///< STRATA_DF2_ATTN_V2=1: kring_ / vring_ hold fp16 elements (half size)
     float *rt_ctx_ = nullptr, *rt_blk_ = nullptr;   ///< rope tables of the context rows and of the block rows: one allocation, rt_blk_ = rt_ctx_ + 8 * 128
     double* rope_inv_ = nullptr;   ///< theta^(-2 i / 128), once
     cudaEvent_t ev_hs_[2] = {};     ///< the selector's projection runs beside the head
@@ -223,18 +287,43 @@ private:
     uint8_t* xil_ = nullptr;        ///< their interleaved copy (the head's native_mmvq_il kernel, CUDA)
     uint8_t* xqp_ = nullptr;        ///< planar activations of the drafter's own GEMMs (kernels/dflash2.hpp)
     float* xdp_ = nullptr;
+    uint8_t* xqp2_ = nullptr;       ///< non-overlapping planar scratch for fused conv_quant -> qp/gp (STRATA_DF2_FUSE_OPS=1)
+    float* xdp2_ = nullptr;
     uint8_t* xqc_ = nullptr;        ///< the same for the context update, which runs beside the block
     float* xdc_ = nullptr;
     cudaStream_t cs2_ = nullptr;    ///< the context update's branch of the round graph
-    cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr, ev_ctx_[8] = {};
+    cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr, ev_ctx_[kMaxLayers] = {};
     bool fork_ = false;             ///< recording the forked graph: layer l's attention waits for ev_ctx_[l]
     float *fcy_ = nullptr, *hctx_ = nullptr, *kc_ = nullptr, *vc_ = nullptr;
+    uint8_t* akp_conv_[kMaxLayers] = {};   ///< conv-tiled Q4_0 akp/mkp weights (STRATA_DF2_FUSE_OPS_V2=1)
+    uint8_t* mkp_conv_[kMaxLayers] = {};
+    uint8_t* ctx_kv_all_ = nullptr;        ///< fused [2 * L_ * kv_dim, N_] K+V weights (STRATA_DF2_CTX_FUSE=1)
+    float* ctx_kv_out_ = nullptr;          ///< fused context K+V projection output buffer
+    bool ctx_kv_q4_ = false;
+    bool ctx_kv_repack_ = false;
+    float* part_ss_ = nullptr;             ///< deterministic partial sums of squares [kRows][256] (STRATA_DF2_FUSE_OPS_V4=1)
+    float* splitk_part_ = nullptr;         ///< Split-K=3 FP32 partials [3][kRows][N_] (STRATA_DF2_Q4_REPACK_V3=1)
+    float* logd_dev_ = nullptr;            ///< plain d device buffer when xdc_ holds float2 and ring log uses async D2H
+    bool q4_repack_v3_blk_ = false;
+    bool q4_repack_v3_fc_ = false;
+    bool q4_repack_v3_kv_ = false;
     float *h_ = nullptr, *xn_ = nullptr, *xc_ = nullptr, *dyn_ = nullptr, *q_ = nullptr, *qn_ = nullptr, *k_ = nullptr, *v_ = nullptr, *kblk_ = nullptr;
     float *ao_ = nullptr, *o_ = nullptr, *gate_ = nullptr, *up_ = nullptr, *mlp_ = nullptr, *part_ = nullptr, *fn_ = nullptr;
     float *logits_ = nullptr, *topval_ = nullptr, *hsel_ = nullptr, *out_prob_ = nullptr;
     int32_t *toptok_ = nullptr, *out_tok_ = nullptr;
+    float *topval_buf_[2] = {}, *hsel_buf_[2] = {};
+    int32_t* toptok_buf_[2] = {};
+    bool hsel_dbuf_ = hsel_dbuf_env();
+    int active_hsel_slot_ = 0;
+    int write_hsel_slot_ = 0;
+    cudaStream_t cs_rw_ = nullptr;
+    int32_t* h_rw_out_ = nullptr;
+    float* hp_rw_out_ = nullptr;
+    int32_t* rw_out_tok_ = nullptr;
+    float* rw_out_prob_ = nullptr;
     uint32_t* topscratch_ = nullptr;
-    cudaGraphExec_t exec_[kRows + 1] = {};
+    cudaGraphExec_t exec_slot_[2][kRows + 1] = {};
+    cudaGraphExec_t ctx_exec_[kRows + 1] = {};
     const float* graph_taps_ = nullptr;
     int ndraft_ = kDrafts;          ///< drafts a window can use (set_max_drafts)
     int64_t have_ctx_ = 0;
@@ -246,15 +335,17 @@ private:
         std::vector<std::shared_ptr<LogChunk>> chunks;    ///< the activation rows by position / 256 (copy on write: a stashed copy shares them)
         bool logged(int64_t pos) const;
         uint64_t bytes() const;
-        void truncate(int64_t keep);                      ///< forget the rows of positions >= keep
-        LogChunk& writable(size_t chunk);                 ///< the chunk, allocated or un-shared first
+        void truncate(int64_t keep, int width);            ///< forget the rows of positions >= keep
+        LogChunk& writable(size_t chunk, int width);       ///< the chunk, allocated or un-shared first
     };
     Lineage cur_;                                         ///< the lineage the ring belongs to
     std::deque<Lineage> stash_;                           ///< parked lineages, newest last
     bool log_on_ = false;           ///< set by init_ring_log() once the pinned staging exists
     uint64_t stash_budget_ = 256ull << 20;
-    int8_t* h_logq_ = nullptr;      ///< pinned: the last update's codes [8][2560] ...
-    float* h_logd_ = nullptr;       ///< ... and scales [8][80], filled by the update's graph
+    int8_t* h_logq_ = nullptr;      ///< pinned: the last update's codes [8][N_] ...
+    float* h_logd_ = nullptr;       ///< ... and scales [8][N_/32], filled by the update's graph
+    int8_t* m_logq_ = nullptr;      ///< mapped device alias of h_logq_ (null: copy via cudaMemcpyAsync D2H)
+    float* m_logd_ = nullptr;       ///< mapped device alias of h_logd_
     int64_t pend_pos0_ = -1;        ///< positions the update in flight will leave in h_log*
     int pend_n_ = 0;
     int64_t slot_pos_[kRing] = {};  ///< host shadow of the device ring tags: (epoch << 32 | position) of the row each slot holds, -1 none
@@ -263,12 +354,13 @@ private:
     int32_t* rb_pos_ = nullptr;
     uint64_t rb_bytes_ = 0;
     void log_stage(int64_t pos0, int n);       ///< an update of rows [pos0, pos0 + n) is queued: remember where its h_log* rows go, mark the slots
+    void log_rows(int64_t pos0, int n, const int8_t* q, const float* d);   ///< stores already-retrieved rows synchronously into the lineage's log
     void log_flush();                          ///< after the stream sync: move the staged rows into the lineage's log
     bool log_row(int64_t pos, const int8_t** q, const float** d) const;
     bool rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* missing, std::string& err);
     void stash_push(Lineage&& l);
     void invalidate_ring();                    ///< a new epoch: every slot is stale, the shadow forgets them
-    bool record_kv(int n, cudaStream_t cs, const uint8_t* xq, const float* xd, const int32_t* pos, std::string& err);
+    bool record_kv(int n, cudaStream_t cs, const uint8_t* xq, const float* xd, const int32_t* pos, std::string& err, bool xd_pair = false);
     int64_t ring_hi_ = 0;           ///< one past the highest position written in this epoch
     bool ctx_pending_ = false;      ///< context_async() queued rows nobody has waited for yet
     int32_t epoch_ = 0;             ///< stamped into the ring tags: a new epoch makes every older slot invalid
@@ -279,6 +371,7 @@ private:
     int launch_n_ = 0;
     int64_t launch_pos0_ = 0;
     std::chrono::steady_clock::time_point launch_t0_{};
+    std::chrono::steady_clock::time_point launch_flush_t0_{};
     // Lazy batched context scratch (kCtxBatch = 64 rows, ~2.2 MiB) for fast zero-sync prompt context updates
     struct CtxBatch;
     CtxBatch* ctx_batch_ = nullptr;

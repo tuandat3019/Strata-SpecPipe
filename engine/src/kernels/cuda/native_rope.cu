@@ -67,7 +67,28 @@ __global__ void apply(const float* x, float* out, int rows, int width,
     out[start + pair + n_rot / 2] = a * s + b * c;
 }
 
-template <bool TAB>
+__device__ __forceinline__ float rope_wsum32(float v) {
+#if defined(__gfx906__)
+    v += __shfl_xor_sync(0xffffffffu, v, 16, 32);
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x128, 0xf, 0xf, false));
+    v += __shfl_xor_sync(0xffffffffu, v, 4, 32);
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x4E, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0xB1, 0xf, 0xf, false));
+#elif defined(__HIPCC__)
+    v += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xf, 0xf, false));
+#else
+#pragma unroll
+    for (int offset = 16; offset; offset >>= 1)
+        v += __shfl_xor_sync(0xffffffffu, v, offset, 32);
+#endif
+    return v;
+}
+
+template <bool TAB, bool DPP = true>
 __global__ void norm_rope_kernel(const float* x, int in_stride, const float* __restrict__ gamma, float* out,
                                  int n_cols, int n_rot, float epsilon, float theta_scale,
                                  float freq_scale, float corr_low, float corr_high,
@@ -86,16 +107,24 @@ __global__ void norm_rope_kernel(const float* x, int in_stride, const float* __r
     const float x_tid = tid < n_cols ? in_row[tid] : 0.0f;
     const float x_hi  = tid < half_rot ? in_row[tid + half_rot] : 0.0f;
     __shared__ float sums[32];
+    if constexpr (DPP) {
+        partial = rope_wsum32(partial);
+    } else {
 #pragma unroll
-    for (int offset = 16; offset; offset >>= 1)
-        partial += __shfl_xor_sync(0xffffffffu, partial, offset, 32);
+        for (int offset = 16; offset; offset >>= 1)
+            partial += __shfl_xor_sync(0xffffffffu, partial, offset, 32);
+    }
     const int lane = tid % 32;
     if (lane == 0) sums[tid / 32] = partial;
     __syncthreads();
     partial = lane < 256 / 32 ? sums[lane] : 0.0f;
+    if constexpr (DPP) {
+        partial = rope_wsum32(partial);
+    } else {
 #pragma unroll
-    for (int offset = 16; offset; offset >>= 1)
-        partial += __shfl_xor_sync(0xffffffffu, partial, offset, 32);
+        for (int offset = 16; offset; offset >>= 1)
+            partial += __shfl_xor_sync(0xffffffffu, partial, offset, 32);
+    }
     const float mean = partial / n_cols;
     const float scale = rsqrtf(mean + epsilon);
     if (tid >= n_rot && tid < n_cols) {
@@ -177,13 +206,23 @@ RopeTab rope_table_for(const RopeScaling& scaling) {
 }
 void native_rope_set_enabled(bool value) { enabled.store(value, std::memory_order_relaxed); }
 bool native_rope_enabled() { return enabled.load(std::memory_order_relaxed); }
+namespace {
+bool rope_dpp_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_ROPE_DPP");
+        return v == nullptr || *v == '\0' || std::atoi(v) != 0;
+    }();
+    return on;
+}
+}  // namespace
+
 bool native_norm_rope_usable(int head_dim, int n_rot) {
     static const bool on = [] {
         const char* off = std::getenv("STRATA_NO_NORM_ROPE");
-        if (off != nullptr && off[0] != '\0' && off[0] != '0') return false;
+        if (off != nullptr && off[0] != '\0' && std::atoi(off) != 0) return false;
 #if defined(__HIPCC__)
         const char* v = std::getenv("STRATA_NORM_ROPE");   // AMD: opt in until rope_parity check 6 passes there
-        return v != nullptr && v[0] != '\0' && v[0] != '0';
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
 #else
         return true;
 #endif
@@ -222,6 +261,17 @@ void native_rope_apply(const float* x, float* out, int rows, int head_dim,
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 
+namespace {
+template <bool TAB, bool DPP>
+void launch_norm_rope(const float* x, int in_stride, const float* gamma, float* out,
+                      int rows, int head_dim, int n_rot, float epsilon, float theta_scale,
+                      const RopeKernelArgs& k, const int* positions, const RopeTab& rt, cudaStream_t st) {
+    norm_rope_kernel<TAB, DPP><<<unsigned(rows), 256, 0, st>>>(
+        x, in_stride, gamma, out, head_dim, n_rot, epsilon, theta_scale,
+        k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, positions, mrope_table(), rt);
+}
+}  // namespace
+
 void native_qsa_rms_norm_rope(const float* x, int in_stride, const float* gamma, float* out,
                               int rows, int head_dim, int n_rot, float epsilon,
                               const RopeScaling& scaling, const int* positions, void* stream) {
@@ -236,14 +286,20 @@ void native_qsa_rms_norm_rope(const float* x, int in_stride, const float* gamma,
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / n_rot);
     const RopeKernelArgs k = scaling.kernel_args(n_rot);
     const RopeTab rt = rope_table_for(scaling);
-    if (rt.cos != nullptr)
-        norm_rope_kernel<true><<<unsigned(rows), 256, 0, static_cast<cudaStream_t>(stream)>>>(
-            x, in_stride, gamma, out, head_dim, n_rot, epsilon, theta_scale,
-            k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, positions, mrope_table(), rt);
-    else
-        norm_rope_kernel<false><<<unsigned(rows), 256, 0, static_cast<cudaStream_t>(stream)>>>(
-            x, in_stride, gamma, out, head_dim, n_rot, epsilon, theta_scale,
-            k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, positions, mrope_table(), rt);
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+#if defined(__HIPCC__)
+    const bool dpp = rope_dpp_on();
+    if (rt.cos != nullptr) {
+        if (dpp) launch_norm_rope<true, true>(x, in_stride, gamma, out, rows, head_dim, n_rot, epsilon, theta_scale, k, positions, rt, st);
+        else launch_norm_rope<true, false>(x, in_stride, gamma, out, rows, head_dim, n_rot, epsilon, theta_scale, k, positions, rt, st);
+    } else {
+        if (dpp) launch_norm_rope<false, true>(x, in_stride, gamma, out, rows, head_dim, n_rot, epsilon, theta_scale, k, positions, rt, st);
+        else launch_norm_rope<false, false>(x, in_stride, gamma, out, rows, head_dim, n_rot, epsilon, theta_scale, k, positions, rt, st);
+    }
+#else
+    if (rt.cos != nullptr) launch_norm_rope<true, false>(x, in_stride, gamma, out, rows, head_dim, n_rot, epsilon, theta_scale, k, positions, rt, st);
+    else launch_norm_rope<false, false>(x, in_stride, gamma, out, rows, head_dim, n_rot, epsilon, theta_scale, k, positions, rt, st);
+#endif
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }

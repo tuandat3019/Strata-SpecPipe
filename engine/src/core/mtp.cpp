@@ -39,6 +39,7 @@
 #include "strata/kernels/gfx_arch.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -46,7 +47,9 @@
 #include <cstring>
 #include <exception>
 #include <fstream>
+#include <mutex>
 #include <sstream>
+#include <unordered_map>
 #include <vector>
 #include "strata/platform/cpu_relax.hpp"
 
@@ -116,6 +119,88 @@ bool osp_mapped_r_enabled() {
 #endif
     }();
     return on;
+}
+constexpr int kFusedChainMaxOut = 7;
+
+int mtp_fused_chain_max_out() {
+    static const int cap = [] {
+        int out = 0;
+        const char* v = std::getenv("STRATA_MTP_FUSED_CHAIN");
+        if (v != nullptr && v[0] != '\0') {
+            const int val = std::atoi(v);
+            if (val <= 0) return 0;
+            out = (val == 1) ? kFusedChainMaxOut : std::min(val, kFusedChainMaxOut);
+        } else {
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+            out = kFusedChainMaxOut;
+#else
+            out = 0;
+#endif
+        }
+        if (out > 0) {
+            if (const char* mv = std::getenv("STRATA_MTP_FUSED_CHAIN_MAX"); mv != nullptr && mv[0] != '\0') {
+                const int mval = std::atoi(mv);
+                out = mval <= 0 ? 0 : std::min(mval, kFusedChainMaxOut);
+            }
+        }
+        return out;
+    }();
+    return cap;
+}
+
+bool mtp_fused_chain_enabled() { return mtp_fused_chain_max_out() > 0; }
+
+// MtpDrafter::chain_exec_[9][4] in mtp.hpp covers n_out <= 3; store n_out in [4, kFusedChainMaxOut]
+// here so we never access out of bounds while preserving the header layout.
+struct ExtraChainSlots {
+    std::array<std::array<cudaGraphExec_t, kFusedChainMaxOut - 3>, 9> exec{};
+};
+
+struct ExtraChainRegistry {
+    std::mutex mu;
+    std::unordered_map<const MtpDrafter*, ExtraChainSlots> map;
+    bool alive = true;
+    ~ExtraChainRegistry() { alive = false; }
+};
+
+ExtraChainRegistry& extra_chain_registry() {
+    static ExtraChainRegistry reg;
+    return reg;
+}
+
+cudaGraphExec_t extra_chain_get(const MtpDrafter* self, int T, int n_out) {
+    if (T < 1 || T >= 9 || n_out < 4 || n_out > kFusedChainMaxOut) return nullptr;
+    auto& reg = extra_chain_registry();
+    if (!reg.alive) return nullptr;
+    std::lock_guard<std::mutex> lk(reg.mu);
+    const auto it = reg.map.find(self);
+    if (it == reg.map.end()) return nullptr;
+    return it->second.exec[T][n_out - 4];
+}
+
+void extra_chain_set(const MtpDrafter* self, int T, int n_out, cudaGraphExec_t exec) {
+    if (exec == nullptr || T < 1 || T >= 9 || n_out < 4 || n_out > kFusedChainMaxOut) return;
+    auto& reg = extra_chain_registry();
+    if (!reg.alive) return;
+    std::lock_guard<std::mutex> lk(reg.mu);
+    cudaGraphExec_t& slot = reg.map[self].exec[T][n_out - 4];
+    if (slot != nullptr) {
+        if (slot != exec) cudaGraphExecDestroy(exec);
+        return;
+    }
+    slot = exec;
+}
+
+void extra_chain_destroy(const MtpDrafter* self) {
+    auto& reg = extra_chain_registry();
+    if (!reg.alive) return;
+    std::lock_guard<std::mutex> lk(reg.mu);
+    const auto it = reg.map.find(self);
+    if (it == reg.map.end()) return;
+    for (auto& row : it->second.exec)
+        for (auto& e : row)
+            if (e) cudaGraphExecDestroy(e);
+    reg.map.erase(it);
 }
 // STRATA_MTP_Q8_SM60=1 (opt-in, with STRATA_Q8_SM60=1): the drafter's own Q8_0 matrices (the draft head's subset,
 // the projections) run on the Pascal GEMV too (the drafts differ in rounding only: the Pascal kernel sums in another
@@ -218,12 +303,82 @@ bool file_size_bytes(const std::string& path, uint64_t& out_bytes) {
     return true;
 }
 
+bool mtp_q4_experts_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_MTP_Q4_EXPERTS");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+
+#ifdef STRATA_MTP_Q4
+bool mtp_convert_q8_expert(const uint8_t* src, uint8_t* dst,
+                           const strata::kernels::NativeExpertLayout& src_L,
+                           const strata::kernels::NativeExpertLayout& dst_L,
+                           int64_t n_embd, int64_t n_ff,
+                           std::vector<float>& row_embd, std::vector<float>& row_ff) {
+    for (int64_t r = 0; r < n_ff; ++r) {
+        if (!mtp_to_float(GGML_Q8_0, src + (size_t) r * src_L.gu_row, row_embd.data(), n_embd)) return false;
+        mtp_quant_q4_0(row_embd.data(), dst + (size_t) r * dst_L.gu_row, n_embd);
+        if (!mtp_to_float(GGML_Q8_0, src + src_L.up_off + (size_t) r * src_L.gu_row, row_embd.data(), n_embd)) return false;
+        mtp_quant_q4_0(row_embd.data(), dst + dst_L.up_off + (size_t) r * dst_L.gu_row, n_embd);
+    }
+    for (int64_t r = 0; r < n_embd; ++r) {
+        if (!mtp_to_float(GGML_Q8_0, src + src_L.down_off + (size_t) r * src_L.d_row, row_ff.data(), n_ff)) return false;
+        mtp_quant_q4_0(row_ff.data(), dst + dst_L.down_off + (size_t) r * dst_L.d_row, n_ff);
+    }
+    return true;
+}
+
+bool mtp_stream_q4_experts(std::FILE* f, int64_t n_expert, int64_t n_embd, int64_t n_ff,
+                           const strata::kernels::NativeExpertLayout& src_L,
+                           const strata::kernels::NativeExpertLayout& dst_L,
+                           uint8_t*& experts_dev, std::string& err) {
+    const uint64_t src_bytes = (uint64_t) n_expert * src_L.bytes;
+    const uint64_t dst_bytes = (uint64_t) n_expert * dst_L.bytes;
+    if (cudaMalloc((void**) &experts_dev, dst_bytes) != cudaSuccess) {
+        err = "mtp: the Q4_0 experts do not fit in VRAM";
+        return false;
+    }
+    const int64_t batch = std::min<int64_t>(16, n_expert);
+    std::vector<uint8_t> src_buf((size_t) batch * src_L.bytes);
+    std::vector<uint8_t> dst_buf((size_t) batch * dst_L.bytes);
+    std::vector<float> row_embd((size_t) n_embd), row_ff((size_t) n_ff);
+    for (int64_t e0 = 0; e0 < n_expert; e0 += batch) {
+        const int64_t cnt = std::min<int64_t>(batch, n_expert - e0);
+        const size_t read_bytes = (size_t) cnt * src_L.bytes;
+        if (std::fread(src_buf.data(), 1, read_bytes, f) != read_bytes) {
+            err = "mtp: experts.bin is truncated";
+            return false;
+        }
+        for (int64_t j = 0; j < cnt; ++j) {
+            if (!mtp_convert_q8_expert(src_buf.data() + (size_t) j * src_L.bytes,
+                                       dst_buf.data() + (size_t) j * dst_L.bytes,
+                                       src_L, dst_L, n_embd, n_ff, row_embd, row_ff)) {
+                err = "mtp: STRATA_MTP_Q4_EXPERTS failed to dequantize Q8_0 experts";
+                return false;
+            }
+        }
+        cudaMemcpy(experts_dev + (uint64_t) e0 * dst_L.bytes, dst_buf.data(),
+                   (size_t) cnt * dst_L.bytes, cudaMemcpyHostToDevice);
+    }
+    std::fprintf(stderr, "strata mtp: STRATA_MTP_Q4_EXPERTS=1: %lld experts as Q4_0/Q4_0 (%.1f MiB, was %.1f)\n",
+                 (long long) n_expert, (double) dst_bytes / 1048576.0, (double) src_bytes / 1048576.0);
+    return true;
+}
+#endif
+
 }  // namespace
 
 int64_t MtpDrafter::reserve_mib(const std::string& rt_dir, int64_t base_mib) {
     if (rt_dir.empty()) return base_mib;
     uint64_t exp_bytes = 0;
     if (!file_size_bytes(rt_dir + "/experts.bin", exp_bytes)) return base_mib;
+#ifdef STRATA_MTP_Q4
+    if (mtp_q4_experts_enabled()) {
+        exp_bytes = ((exp_bytes * 18ull + 33ull) / 34ull) + (16ull << 20);
+    }
+#endif
     const uint64_t s2_bytes = 512ull * strata::kernels::cpu::BLOB;
     if (exp_bytes <= s2_bytes) return base_mib;
     const uint64_t extra_mib = ((exp_bytes - s2_bytes) + (1ull << 20) - 1ull) >> 20;
@@ -238,6 +393,9 @@ MtpDrafter::~MtpDrafter() {
     if (dense4_) cudaFree(dense4_);
     for (auto& e : round_exec_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : step_exec_) if (e) cudaGraphExecDestroy(e);
+    for (auto& row : chain_exec_)
+        for (auto& e : row) if (e) cudaGraphExecDestroy(e);
+    extra_chain_destroy(this);
     for (auto& e : round_exec_c_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : step_exec_c_) if (e) cudaGraphExecDestroy(e);
     for (auto& kv : bm_graphs_) if (kv.second) cudaGraphExecDestroy(kv.second);
@@ -398,6 +556,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         experts_ = shared->experts_;
         native_experts_ = shared->native_experts_;
         expert_layout_ = shared->expert_layout_;
+        expert_layout_.repack_hint = -1;
         expert_blob_bytes_ = shared->expert_blob_bytes_;
         tensors_ = shared->tensors_;
         owns_weights_ = false;
@@ -484,6 +643,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                     return false;
                 }
                 expert_layout_ = strata::kernels::native_expert_layout(gu_type, d_type, g.n_embd, g.n_ff);
+                expert_layout_.repack_hint = -1;
                 if (f_blob > 0 && f_blob != expert_layout_.bytes) {
                     err = "mtp: experts.txt blob_bytes (" + std::to_string(f_blob) + ") does not match layout (" +
                           std::to_string(expert_layout_.bytes) + ")";
@@ -512,18 +672,33 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             FILE* f;
             ~Closer() { if (f != nullptr) std::fclose(f); }
         } closer{f};
-        if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the 512 experts do not fit in VRAM"; return false; }
 #if !defined(_WIN32)
         strata::platform::advise_willneed(fileno(f), 0, bytes);
 #endif
-        std::vector<uint8_t> chunk(64u << 20);
-        for (uint64_t off = 0; off < bytes;) {
-            const uint64_t n = std::min<uint64_t>(chunk.size(), bytes - off);
-            if (std::fread(chunk.data(), 1, (size_t) n, f) != (size_t) n) { err = "mtp: experts.bin is truncated"; return false; }
-            cudaMemcpy(experts_ + off, chunk.data(), n, cudaMemcpyHostToDevice);
-            off += n;
+#ifdef STRATA_MTP_Q4
+        if (native_experts_ && mtp_q4_experts_enabled() && expert_layout_.gu_type == GGML_Q8_0 &&
+            expert_layout_.d_type == GGML_Q8_0 && (g.n_embd % 32) == 0 && (g.n_ff % 32) == 0 &&
+            strata::kernels::native_expert_supported(GGML_Q4_0, GGML_Q4_0, g.n_embd, g.n_ff)) {
+            const auto dst_L = strata::kernels::native_expert_layout(GGML_Q4_0, GGML_Q4_0, g.n_embd, g.n_ff);
+            if (!mtp_stream_q4_experts(f, g.n_expert, g.n_embd, g.n_ff, expert_layout_, dst_L, experts_, err))
+                return false;
+            expert_layout_ = dst_L;
+            expert_layout_.repack_hint = -1;
+            expert_blob_bytes_ = dst_L.bytes;
+            vram_ += (uint64_t) g.n_expert * dst_L.bytes;
+        } else
+#endif
+        {
+            if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the 512 experts do not fit in VRAM"; return false; }
+            std::vector<uint8_t> chunk(64u << 20);
+            for (uint64_t off = 0; off < bytes;) {
+                const uint64_t n = std::min<uint64_t>(chunk.size(), bytes - off);
+                if (std::fread(chunk.data(), 1, (size_t) n, f) != (size_t) n) { err = "mtp: experts.bin is truncated"; return false; }
+                cudaMemcpy(experts_ + off, chunk.data(), n, cudaMemcpyHostToDevice);
+                off += n;
+            }
+            vram_ += bytes;
         }
-        vram_ += bytes;
     }
     const char* required[] = {"fc_embedding.weight", "fc_hidden.weight", "self_attn.q_proj.weight", "self_attn.k_proj.weight",
                               "self_attn.v_proj.weight", "self_attn.o_proj.weight", "mlp.shared_expert.gate_proj.weight",
@@ -966,6 +1141,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
     return true;
 #endif
     const OnDevice on_device(device_);
+    if (const NativeEmbed* ne = native_embed()) ne->register_device(device_);
     wt_ = &wt;
     head_ = head;
     window_R_ = window_R;
@@ -1657,14 +1833,9 @@ bool MtpDrafter::capture_prefill_dev(int T, std::string& err) {
     return finish_capture(cs_, ok, prefill_dev_exec_[T], "prefill (device inputs)", err);
 }
 
-bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
-    cudaGraphExec_t& exec = coupled ? round_exec_c_[T] : round_exec_[T];
-    if (exec) return true;
+bool MtpDrafter::record_round_body(int T, bool coupled, std::string& err) {
     using namespace strata::kernels;
     const int64_t HCN = g_->hc * g_->n_embd;
-    g_mp.init();   // (its allocation before the capture)
-    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
-    g_mp.base = 0;
     bool ok = true;
     // coupled: the request's chain and the penalty history's base, for this round's drafts
     if (coupled) coupled_draft_stage(m_cparams_, m_chist_, cparams_, cring_, kCoupledHistCap, cs_);
@@ -1699,8 +1870,35 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
     }
     if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, 0, cs_, probs_, m_prob_);
     if (ok) g_mp.stamp(16, cs_);
-    g_mp.base = -1;
     if (ok && force_on_ && !coupled) force_token(tok_, m_force_, 0, cs_);   // chain_launch: step 1's input
+    return ok;
+}
+
+bool MtpDrafter::record_step_body(int j, bool coupled, std::string& err) {
+    using namespace strata::kernels;
+    const int64_t HCN = g_->hc * g_->n_embd;
+    const int row = max_t_ + j - 1;
+    const MappedCopy in[2] = {{step_ + row * 4, m_step_ + row * 4, 4},
+                              {pos_ + row * g_->n_head, m_pos_ + row * g_->n_head, g_->n_head}};
+    copy_from_mapped_multi(in, 2, cs_);
+    coupled_rec_ = coupled;
+    coupled_j_ = j;
+    bool ok = record_forward(1, row, cs_, err);
+    coupled_rec_ = false;
+    if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, j, cs_, probs_, m_prob_);
+    if (ok) g_mp.stamp(16, cs_);
+    if (ok && force_on_ && !coupled) force_token(tok_, m_force_, j, cs_);   // chain_launch: step j+1's input
+    return ok;
+}
+
+bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
+    cudaGraphExec_t& exec = coupled ? round_exec_c_[T] : round_exec_[T];
+    if (exec) return true;
+    g_mp.init();   // (its allocation before the capture)
+    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
+    g_mp.base = 0;
+    const bool ok = record_round_body(T, coupled, err);
+    g_mp.base = -1;
     return finish_capture(cs_, ok, exec, coupled ? "round (coupled)" : "round", err);
 }
 
@@ -1709,24 +1907,39 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
 bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
     cudaGraphExec_t& exec = coupled ? step_exec_c_[j] : step_exec_[j];
     if (exec) return true;
-    using namespace strata::kernels;
-    const int64_t HCN = g_->hc * g_->n_embd;
-    const int row = max_t_ + j - 1;
     g_mp.init();
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
-    const MappedCopy in[2] = {{step_ + row * 4, m_step_ + row * 4, 4},
-                              {pos_ + row * g_->n_head, m_pos_ + row * g_->n_head, g_->n_head}};
-    copy_from_mapped_multi(in, 2, cs_);
-    coupled_rec_ = coupled;
-    coupled_j_ = j;
     g_mp.base = j < kMpGraphs ? j : -1;
-    bool ok = record_forward(1, row, cs_, err);
-    coupled_rec_ = false;
-    if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, j, cs_, probs_, m_prob_);
-    if (ok) g_mp.stamp(16, cs_);
+    const bool ok = record_step_body(j, coupled, err);
     g_mp.base = -1;
-    if (ok && force_on_ && !coupled) force_token(tok_, m_force_, j, cs_);   // chain_launch: step j+1's input
     return finish_capture(cs_, ok, exec, coupled ? "step (coupled)" : "step", err);
+}
+
+bool MtpDrafter::capture_chain(int T, int n_out, std::string& err) {
+    if (T < 1 || T > max_t_ || T >= 9 || n_out < 1 || n_out > kFusedChainMaxOut || n_out > max_t_ - 1) {
+        err = "mtp: fused chain arguments out of range";
+        return false;
+    }
+    if (n_out <= 3) {
+        if (chain_exec_[T][n_out]) return true;
+    } else {
+        if (extra_chain_get(this, T, n_out)) return true;
+    }
+    g_mp.init();
+    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
+    g_mp.base = 0;
+    bool ok = record_round_body(T, false, err);
+    for (int j = 1; ok && j < n_out; ++j) {
+        g_mp.base = j < kMpGraphs ? j : -1;
+        ok = record_step_body(j, false, err);
+    }
+    g_mp.base = -1;
+    const std::string label = "chain(" + std::to_string(T) + "," + std::to_string(n_out) + ")";
+    if (n_out <= 3) return finish_capture(cs_, ok, chain_exec_[T][n_out], label.c_str(), err);
+    cudaGraphExec_t exec = nullptr;
+    if (!finish_capture(cs_, ok, exec, label.c_str(), err)) return false;
+    extra_chain_set(this, T, n_out, exec);
+    return true;
 }
 
 void MtpDrafter::kv_restore(int64_t upto) {
@@ -2265,6 +2478,13 @@ bool MtpDrafter::prepare_chain(std::string& err) {
         if (!capture_round(T, false, err)) return false;
     for (int j = 1; j <= max_t_ - 2; ++j)
         if (!capture_step(j, false, err)) return false;
+    const int fused_cap = mtp_fused_chain_max_out();
+    if (fused_cap > 0) {
+        const int max_fused = std::min(fused_cap, max_t_ - 1);
+        for (int T = 1; T <= max_t_; ++T)
+            for (int n_out = 1; n_out <= max_fused; ++n_out)
+                if (!capture_chain(T, n_out, err)) return false;
+    }
     if (ev_chain_ == nullptr && cudaEventCreateWithFlags(&ev_chain_, cudaEventDisableTiming) != cudaSuccess) {
         err = "mtp: event creation failed";
         return false;
@@ -2289,9 +2509,16 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
         return false;
     }
     const int T_cu = mtp_catchup_all() ? T : std::min(T, a + 1);
-    if (round_exec_[T_cu] == nullptr) { err = "mtp: chain graphs not prepared"; return false; }
-    for (int j = 1; j < n_out; ++j)
-        if (step_exec_[j] == nullptr) { err = "mtp: chain graphs not prepared"; return false; }
+    const int fused_cap = mtp_fused_chain_max_out();
+    cudaGraphExec_t fused_exec = nullptr;
+    if (fused_cap > 0 && T_cu >= 1 && T_cu < 9 && n_out >= 1 && n_out <= fused_cap)
+        fused_exec = (n_out <= 3) ? chain_exec_[T_cu][n_out] : extra_chain_get(this, T_cu, n_out);
+    const bool use_fused = fused_exec != nullptr;
+    if (!use_fused) {
+        if (round_exec_[T_cu] == nullptr) { err = "mtp: chain graphs not prepared"; return false; }
+        for (int j = 1; j < n_out; ++j)
+            if (step_exec_[j] == nullptr) { err = "mtp: chain graphs not prepared"; return false; }
+    }
     const Clock::time_point t0 = Clock::now();
     const int64_t NH = g_->n_head;
     auto put = [&](int row, int64_t cell) {
@@ -2309,17 +2536,23 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
     // every step's cell, staged at once: the ones launched now and the ones chain_extend may add
     for (int j = 1; j < max_t_ - 1; ++j) put(max_t_ + j - 1, p + a + j);
     for (int j = 0; j < 16; ++j) h_force_[j] = j < n_force ? force[j] : -1;
-    for (int j = 0; j < n_out; ++j) h_out_[j] = -1;
+    for (int j = 0; j < n_out; ++j) ((volatile int32_t*) h_out_)[j] = -1;
     h_row_[0] = a;
     h_row_[1] = 0;
     if (!stage_source_R(T_cu, err)) return false;
     std::atomic_thread_fence(std::memory_order_seq_cst);
+    strata_store_fence();
     chain_early_ = std::max(0, std::min(n_early, n_out));
-    bool ok = cudaGraphLaunch(round_exec_[T_cu], cs_) == cudaSuccess;
-    if (ok && chain_early_ >= 1) ok = cudaEventRecord(ev_step_[0], cs_) == cudaSuccess;
-    for (int j = 1; ok && j < n_out; ++j) {
-        ok = cudaGraphLaunch(step_exec_[j], cs_) == cudaSuccess;
-        if (ok && j < chain_early_) ok = cudaEventRecord(ev_step_[j], cs_) == cudaSuccess;
+    bool ok = false;
+    if (use_fused) {
+        ok = cudaGraphLaunch(fused_exec, cs_) == cudaSuccess;
+    } else {
+        ok = cudaGraphLaunch(round_exec_[T_cu], cs_) == cudaSuccess;
+        if (ok && chain_early_ >= 1) ok = cudaEventRecord(ev_step_[0], cs_) == cudaSuccess;
+        for (int j = 1; ok && j < n_out; ++j) {
+            ok = cudaGraphLaunch(step_exec_[j], cs_) == cudaSuccess;
+            if (ok && j < chain_early_) ok = cudaEventRecord(ev_step_[j], cs_) == cudaSuccess;
+        }
     }
     if (!ok || cudaEventRecord(ev_chain_, cs_) != cudaSuccess) {
         err = std::string("mtp chain: ") + cudaGetErrorString(cudaGetLastError());
@@ -2328,6 +2561,7 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
     (void) cudaStreamQuery(cs_);   // WDDM: submit now
     chain_flush_t0_ = Clock::now();
     steps_seen_ = 0;
+    chain_fused_ = use_fused;
     chain_live_ = true;
     chain_n_ = n_out;
     ms_draft += ms_since(t0);
@@ -2344,11 +2578,14 @@ bool MtpDrafter::chain_extend(int n_out, std::string& err) {
         if (step_exec_[j] == nullptr) { err = "mtp: chain graphs not prepared"; return false; }
     const Clock::time_point t0 = Clock::now();
     if (!chain_live_) steps_seen_ = chain_n_;   // an ended chain's outputs are all in chain_tok_ (chain_poll)
-    for (int j = chain_n_; j < n_out; ++j) h_out_[j] = -1;
+    for (int j = chain_n_; j < n_out; ++j) ((volatile int32_t*) h_out_)[j] = -1;
     std::atomic_thread_fence(std::memory_order_seq_cst);
+    strata_store_fence();
     bool ok = true;
-    for (int j = chain_n_; ok && j < n_out; ++j)
-        ok = cudaGraphLaunch(step_exec_[j], cs_) == cudaSuccess && cudaEventRecord(ev_step_[j], cs_) == cudaSuccess;
+    for (int j = chain_n_; ok && j < n_out; ++j) {
+        ok = cudaGraphLaunch(step_exec_[j], cs_) == cudaSuccess;
+        if (ok && !chain_fused_) ok = cudaEventRecord(ev_step_[j], cs_) == cudaSuccess;
+    }
     if (!ok || cudaEventRecord(ev_chain_, cs_) != cudaSuccess) {
         err = std::string("mtp chain: ") + cudaGetErrorString(cudaGetLastError());
         return false;
@@ -2365,6 +2602,34 @@ bool MtpDrafter::chain_extend(int n_out, std::string& err) {
 int MtpDrafter::chain_outputs_ready(std::string& err) {
     if (!chain_live_) return chain_n_;
     const double flush_ms = wddm_flush_ms();
+    if (chain_fused_) {
+        while (steps_seen_ < chain_early_) {
+            const int32_t tok = ((volatile int32_t*) h_out_)[steps_seen_];
+            if (tok < 0) {
+                if (ms_since(chain_flush_t0_) <= flush_ms) break;
+                const OnDevice on_device(device_);
+                const cudaError_t q = cudaEventQuery(ev_chain_);
+                if (q == cudaErrorNotReady) {
+                    chain_flush_t0_ = Clock::now();
+                    (void) cudaStreamQuery(cs_);
+                    break;
+                }
+                if (q != cudaSuccess) { err = std::string("mtp chain: ") + cudaGetErrorString(q); return -1; }
+                strata_load_fence();
+                const int32_t tok2 = ((volatile int32_t*) h_out_)[steps_seen_];
+                if (tok2 < 0) break;
+                chain_tok_[steps_seen_] = tok2;
+                chain_prob_[steps_seen_] = ((volatile float*) h_prob_)[steps_seen_];
+                ++steps_seen_;
+                continue;
+            }
+            strata_load_fence();
+            chain_tok_[steps_seen_] = tok;
+            chain_prob_[steps_seen_] = ((volatile float*) h_prob_)[steps_seen_];
+            ++steps_seen_;
+        }
+        return steps_seen_;
+    }
     if (steps_seen_ < chain_early_ && ((volatile int32_t*) h_out_)[steps_seen_] == -1) {
         if (ms_since(chain_flush_t0_) <= flush_ms) return steps_seen_;
     }
@@ -2403,6 +2668,7 @@ int MtpDrafter::chain_poll(std::string& err) {
     }
     chain_live_ = false;
     if (q != cudaSuccess) { err = std::string("mtp chain: ") + cudaGetErrorString(q); return -1; }
+    strata_load_fence();
     for (int j = 0; j < chain_n_; ++j) {
         chain_tok_[j] = ((volatile int32_t*) h_out_)[j];
         chain_prob_[j] = ((volatile float*) h_prob_)[j];

@@ -33,7 +33,9 @@
 >
 > - **Sequential Layer Split** (`--layer-split K --pipeline-windows 0`): `66.23 t/s`
 > - **Host-Synced Speculative Pipeline** (`--layer-split K --pipeline-windows 2`): `87.6–87.9 t/s`
-> - **SpecPipe** (`--spec-pipe K`): **`94.35–95.40 t/s`** (`95.10 t/s` clean peak on 2-GPU non-P2P MI50 + RX 6800)
+> - **SpecPipe** (`--spec-pipe K`, MTP baseline): **`94.35–95.40 t/s`** (`95.10 t/s` clean peak on 2-GPU non-P2P MI50 + RX 6800)
+> - **SpecPipe + DFlash2 + Repacked Wave64/Wave32 HIP Kernels (Wave 4.10 lossless, canonical `96k_envi` vocab, `K=22`, `STRATA_PRIMARY_DEVICE=1`, `384/384` greedy exact match)**: **`167.40 avg / 170.40 best tok/s`** (`tech` peak; multi-prompt `tech 165.98 / 168.59`, `code 158.69 / 161.94`, `long 138.07 / 140.38`; separate vocab A/B `latin62k 169.84 / 174.01`, `en40k 170.08 / 173.11`)
+> - **Opt-in Wave 4.1–4.10 optimizations**: DFlash2 `Q4_0`/`Q4_K` repacked Stage-0 split-pipeline (`STRATA_DF2_SPLIT_PIPE=1`, `STRATA_DF2_CTX_FUSE=1`, `STRATA_DF2_HEAD_REPACK_V2=1`, `STRATA_DF2_ATTN_V2=1`), OSP bonus-undo skip & prefix branching (`STRATA_OSP_BONUS_UNDO_SKIP=1`, `STRATA_OSP_PREFIX_BRANCH=1`), repacked MoE expert caches (`STRATA_EXPERT_REPACK_W64=1` on `gfx906`, `STRATA_EXPERT_REPACK_W32=1` + `NT` + `STRATA_MOE_SH9_EXACT=1` on `gfx1030` with strict-alignment 2B load/store guard), `STRATA_W64_HEAD_V2=1` + `STRATA_Q6K_REPACK_W64=1` + `STRATA_HEAD_FUSED_ARGMAX=1`, `STRATA_ROUTER_FUSED_V3=1`, `STRATA_QSA_ATTN_V3=1`, and `STRATA_GDN_COMMIT_BATCH=1` — all opt-in with `--pipeline-windows 0` isolated and 0 VGPR spills on both `gfx906` and `gfx1030`.
 > - **Heterogeneous HIP COv5 + Reversed Split**: [`tools/build_hetero_hip57.cmd`](tools/build_hetero_hip57.cmd) builds native wave64 (`gfx906`) + wave32 (`gfx1030`) in one COv5 fatbin against HIP 5.7, with `STRATA_PRIMARY_DEVICE` layer splits, HIP `STRATA_Q4_OPT` (`route_and_plan_256x8`), HIP bit-plane LM head (`STRATA_VHEAD_BITPLANE=1`), Stage-1 `T=1` self-commit, and `STRATA_SNAP_NO_FLUSH`.
 >
 > Distributed under the same upstream [MIT License](LICENSE).

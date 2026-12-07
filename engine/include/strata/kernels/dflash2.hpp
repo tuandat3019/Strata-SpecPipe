@@ -39,17 +39,24 @@ void df2_norm_rope(const float* in, int in_stride, const float* gamma, const int
 /// out[slot(r)][c] = in[r][c], slot as above (the value half of the ring write).
 void df2_copy_rows(const float* in, float* out, const int32_t* pos, int slot_mod, int rows, int cols, void* stream);
 
-/// Attention of the block's 8 query rows (q: [8][32][128], already normed and rotated) over the context ring (kring, vring:
-/// head-major [8][ring_slots][128]) and the block's own keys (kblk, vblk: [8][8][128]).  Row i at position s + i sees context position j when
-/// s + i - j < window (j in [max(0, s - window + 1), s - 1], slot j % ring_slots) and every block key.  `s` is read from *anchor_pos
-/// on the device.  Partials in `part` ([kDf2MaxChunks][8][32][130] floats) are combined and the 8 output rows (4096 wide) written planar-quantized to xq / xd.
+/// Attention of the block's 8 query rows (q: [8][q_heads][128], already normed and rotated) over the context ring (kring, vring:
+/// head-major [kv_heads][ring_slots][128]) and the block's own keys (kblk, vblk: [8][kv_heads][128]).  Row i at position s + i sees context position j when
+/// s + i - j < window (j in [max(0, s - window + 1), s - 1], slot j % ring_slots) and the visible block keys (`!causal || key <= query`).  `s` is read from *anchor_pos
+/// on the device.  Partials in `part` ([kDf2MaxChunks][8][q_heads][130] floats) are combined and the 8 output rows (q_heads * 128 wide) written planar-quantized to xq / xd.
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
-                   int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag = nullptr, const int32_t* epoch = nullptr);
+                   int ring_slots, int window, int q_heads, int kv_heads, float* part, void* xq, float* xd, void* stream,
+                   const int64_t* tag = nullptr, const int32_t* epoch = nullptr, bool causal = false);
+inline void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
+                          int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag = nullptr, const int32_t* epoch = nullptr,
+                          bool causal = false) {
+    df2_attention(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, 32, 8, part, xq, xd, stream, tag, epoch, causal);
+}
 
 /// The Q8 GEMM the drafter's matrices run on.  A weight matrix is TILED (see the layout note in dflash2.cu; df2_q8_tile makes it from GGUF Q8_0 blocks):
 /// the int8 plane at `w` (n_out * n_in bytes) then the fp16 scale plane.  Activations are planar (df2_quant_rows and the fused quantizers below):
-/// xq is int8 [col][n_in] (8 columns of n_in bytes), xd float [col][n_in / 32].  Up to 3 matrices that share the input run in one launch; y (matrix i)
-/// is [ncols][n_out].  n_in a multiple of 512, n_out of 16, ncols 1..8 (the other columns of xq are read and dropped).
+/// xq is int8 [col][n_in] (up to kDf2GemmMaxCols columns of n_in bytes), xd float [col][n_in / 32].  Up to 3 matrices that share the input run in one launch; y (matrix i)
+/// is [ncols][n_out].  n_in a multiple of 512, n_out of 16, ncols 1..kDf2GemmMaxCols (the other columns of xq are read and dropped).
+constexpr int kDf2GemmMaxCols = 16;
 /// Bench only: pick a GEMM kernel variant (0 = the default).
 /// df2_rope_table with the inverse frequencies computed once (df2_rope_inv: the same double-precision pow per i), so a round pays no pow: the same table, bitwise.
 void df2_rope_inv(float theta, double* inv, void* stream);
@@ -64,7 +71,7 @@ void df2_attention_variant(int v);
 /// Bench only (SYCL): keys per attention work-group, 64 or 128 (0 = the default).
 void df2_attention_chunk(int ck);
 /// q4: the weights are the Q4_0 nibble plane (n_out * n_in / 2 bytes, see gemm4_kernel in dflash2.cu) then the fp16 scale plane (df2_q4_tile); all matrices of a launch share the format.
-struct Df2Mat { const void* w; float* y; int n_out; bool q4 = false; };
+struct Df2Mat { const void* w; float* y; int n_out; bool q4 = false; bool q4_repack = false; };
 void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream);
 /// Planar quantization of rows x[ncols][K].
 void df2_quant_rows(const float* x, int K, int ncols, void* xq, float* xd, void* stream);
@@ -78,6 +85,10 @@ void df2_swiglu_quant(const float* gate, const float* up, int rows, int I, void*
 void df2_q8_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t count, void* stream);
 /// ggml Q4_0 blocks (18 bytes) of a matrix with rows of n_in -> the tiled nibble plane (n_out * n_in / 2 bytes) and the tiled d plane (Df2Mat::q4).
 void df2_q4_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t count, void* stream);
+/// Repacks GGML Q4_0 blocks (`n_out` % 4 == 0, `n_in` % 1024 == 0) in-size (0 extra bytes) into [n_out/4][n_in/1024] tiles of uint4[4][32] + __half2[2][32].
+void df2_q4_repack(const void* blocks, void* out, int n_out, int n_in, void* stream);
+/// Repacks a [512 x 2048] GGML Q4_0 akp/mkp matrix into conv-block tiles for df2_gemm_conv_quant_v2.
+void df2_q4_conv_repack(const void* blocks, void* out, void* stream);
 
 /// h += conv(x) (the finish convolution with the residual), then the RMS norm of the new h (weights gamma) -> xn (optional) and the planar quantization.
 /// rows <= 8, H <= 3072 (H a multiple of 32).
@@ -93,7 +104,9 @@ void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int3
 
 /// Top-16 per row of logits [rows][n] (value-descending; ties to the lower index).  idx_map (optional) maps a column to a token id.
 /// scratch: rows * kDf2TopBlocks * 16 * 2 words.  Outputs val[rows][16] and tok[rows][16].  n <= 4096 * kDf2TopBlocks.
-void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, void* stream);
+/// `scratch_zeroed`: when true (caller keeps the first word per row zeroed before first use; the single-pass kernel resets it), uses a single-pass atomic merge.
+void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, void* stream,
+              bool scratch_zeroed = false);
 
 /// The candidate selector's walk: for row i = 0..rows-1 the 16 candidates' scores are unary[i][j] + dot(succ[tok[i][j]],
 /// pred[prev] * hp[i]) over `rank` values (codebooks are bf16 rows of `rank`), the pick is the argmax, prev = the pick.  Writes
@@ -102,6 +115,8 @@ void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint
 /// value i + 16 in the high nibble; NOT tiled like the matrices), dequantized to fp32 ((q - 8) * d) before the same dot; default: bf16 rows.
 void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
                 const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4 = false);
+void df2_select_rewalk(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
+                       int32_t anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4 = false);
 
 /// The verify window's tap: out[r][d] = mean over the hc streams c of (R[r][c][d] + bo[r][d] * 2 * sigmoid(inject[r][c] / hc)) - the layer output with
 /// its pending FFN write (gr_write) applied, averaged over the streams.  R rows are `R_stride` floats apart, bo rows `bo_stride`, inject rows
@@ -111,5 +126,48 @@ void df2_tap_gr(const float* R, int64_t R_stride, const float* bo, int64_t bo_st
 
 /// out[r][:n_embd] = the mean of the hc streams of row r of R ([rows][hc][n_embd]) written to out + r * out_stride (a tap slot).
 void df2_tap_rows(const float* R, float* out, int64_t out_stride, int64_t n_embd, int hc, int rows, void* stream);
+
+/// Gather per-tap device buffers `tap_ptrs[0..n_taps-1]` (each [rows][row_stride]) into interleaved `out + (dst_row0 + r) * n_taps * n_embd`.
+void df2_gather_tap_ptrs(const float* const* tap_ptrs, int n_taps, int64_t row_stride, int rows, int n_embd, float* out, int dst_row0, void* stream);
+
+/// Opt-in (STRATA_DF2_FUSE_OPS=1): fused Q4_0 kernel projection (akp/mkp, n_in == 2048, n_out == 4 * (H / group), H == 2048, group == 16, ncols <= 8) +
+/// prepare 2-tap conv + planar quantization into out_xq/out_xd, while writing finish dyn rows to `dyn` (caller ensures out_xq != in_xq).
+void df2_gemm_conv_quant(const void* w_q4, const float* x, const void* in_xq, const float* in_xd, float* dyn, int dyn_stride, const float* base,
+                         void* out_xq, float* out_xd, int ncols, int H, int group, void* stream);
+
+/// Opt-in (STRATA_DF2_FUSE_OPS=1): fused Q4_0 gate_proj + up_proj (n_in == 2048, n_out == I, I % 32 == 0, ncols <= 8) + silu(gate)*up + planar quantization
+/// into out_xq/out_xd (caller ensures out_xq != in_xq).
+void df2_gemm_swiglu_quant(const void* w_gate_q4, const void* w_up_q4, const void* in_xq, const float* in_xd, void* out_xq, float* out_xd,
+                           int I, int ncols, void* stream);
+
+/// Opt-in (STRATA_DF2_HEAD_FUSED_TOPK=1): Wave32 RDNA persistent head GEMV + per-CTA top-16 + merge (zero logits buffer).
+/// Returns true if supported on the current device and shape (Wave32 RDNA, n_in == 2048, ncols == 7, ggml_type in {2, 12, 14}).
+bool df2_head_fused_topk_supported(int ggml_type, int n_in, int ncols);
+bool df2_head_fused_topk(int ggml_type, const void* weights, const void* x_q8_1, const int32_t* idx_map, int n_in, int n_out, int ncols,
+                         uint32_t* scratch, float* val, int32_t* tok, void* stream);
+
+/// Opt-in (STRATA_DF2_ATTN_V2=1): half-precision KV ring writer and RDNA2 fdot2 chunk-64/32 attention.
+void df2_kv_ring_f16(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table, void* kring_h, void* vring_h,
+                     int slots, int rows, int heads, float eps, void* stream, int64_t* tag = nullptr, const int32_t* epoch = nullptr);
+void df2_attention_f16kv(const float* q, const void* kring_h, const void* vring_h, const float* kblk, const float* vblk,
+                         const int32_t* anchor_pos, int ring_slots, int window, int q_heads, int kv_heads, float* part, void* xq, float* xd,
+                         void* stream, const int64_t* tag = nullptr, const int32_t* epoch = nullptr, bool causal = false);
+
+/// Opt-in (STRATA_DF2_HEAD_REPACK=1): Wave32 SoA Q4_K head repack (n_in == 2048) + 0-barrier persistent per-wave register top-16.
+bool df2_head_repack_supported(int ggml_type, int n_in);
+void df2_head_repack_q4k(const void* w_q4k, void* head_q, void* head_dm, int n_in, int n_out, void* stream);
+bool df2_head_repack_fused_topk(const void* head_q, const void* head_dm, const void* x_q8_1, const int32_t* idx_map, int n_in, int n_out,
+                                int ncols, uint32_t* scratch, float* val, int32_t* tok, void* stream);
+
+/// Opt-in (STRATA_DF2_FUSE_OPS_V2=1): v2 conv-tiled akp/mkp + conv_quant, and <=16 KiB SwiGLU+quant (compatible with Q4_0 and Q4_REPACK).
+void df2_gemm_conv_quant_v2(const void* w_conv_q4, const float* x, const void* in_xq, const float* in_xd, float* dyn, int dyn_stride,
+                            const float* base, void* out_xq, float* out_xd, int ncols, int H, int group, void* stream);
+void df2_gemm_swiglu_quant_v2(const void* w_gate_q4, const void* w_up_q4, const void* in_xq, const float* in_xd, void* out_xq, float* out_xd,
+                              int I, int ncols, bool q4_repack, void* stream);
+
+/// Opt-in (STRATA_DF2_CTX_FUSE=1): single-launch K-norm + NeoX RoPE + ring write across all layers from concatenated [n][2 * L][kv_dim].
+void df2_kv_ring_all(const float* kv_out, const float* const* gk, const int32_t* pos, const float* table, void* const* kring,
+                     void* const* vring, int slots, int rows, int n_layers, int heads, float eps, bool half_kv, void* stream,
+                     int64_t* tag = nullptr, const int32_t* epoch = nullptr);
 
 }  // namespace strata::kernels

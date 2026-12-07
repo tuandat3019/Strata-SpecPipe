@@ -64,7 +64,8 @@ void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_chan
                           void* stream);
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
-                         const int32_t* n_keep, void* stream, int t_out_begin = 0, void* xq_out = nullptr);
+                         const int32_t* n_keep, void* stream, int t_out_begin = 0, void* xq_out = nullptr,
+                         int* gdn_done = nullptr);
 /// The commit of `n_layers` GDN layers in two launches (engine-latency): layer i's conv history is
 /// `state + i * state_stride + conv_off` and its qkv rows `qkv + i * qkv_stride`, as gdn_conv_commit; its recurrence
 /// state `state + i * state_stride` over the first *n_keep rows of `h + i * h_stride` / `gate|beta + i * gb_stride`, as
@@ -79,6 +80,8 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
 /// Spin until *flag >= value (a mapped host flag).  The value is fixed at capture, so several rings can be
 /// outstanding at once (the split verify window keeps two).
 void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream);
+/// Signal a mapped/device readiness word after flushing prior stores to system scope.
+void tap_ready_signal(uint32_t* flag_dev, void* stream);
 /// BW-5 (STRATA_L2_PF=1): device ranges to pull into the L2 cache.  `l2_prefetch_ranges` issues a prefetch hint for every
 /// byte of them (`cp.async.bulk.prefetch.L2` on sm_90+, `prefetch.global.L2` below); it reads and writes nothing, so every
 /// value the window computes is unchanged.  A no-op on HIP.
@@ -113,6 +116,11 @@ void wait_copy_i32_from_mapped(const uint32_t* flag, uint32_t value, int32_t* ds
 /// `drop` (mapped, may be null): a test hook - nonzero leaves the flag down, as if the publish were lost.
 void handoff_publish(float* dst, const float* a, int64_t na, const float* b, int64_t nb, const float* c, int64_t nc,
                      uint32_t* counter, uint32_t* flag, void* stream, const uint32_t* drop = nullptr);
+/// Coherent monotonic generation handoff publish: same volatile float4 payload copy and block counter as
+/// handoff_publish, with the last block reading *expected_val, fencing to system scope, and releasing *flag = *expected_val.
+void handoff_publish_gen(float* dst, const float* a, int64_t na, const float* b, int64_t nb, const float* c, int64_t nc,
+                         uint32_t* counter, uint32_t* flag, const uint32_t* expected_val, void* stream,
+                         const uint32_t* drop = nullptr);
 /// Single-launch float4 unpack of the layer-split handoff buffer [R (nr) | bo (nb) | inj2 (ni)].
 void handoff_unpack(float* R, float* bo, float* inj2, const float* hin, int64_t nr, int64_t nb, int64_t ni,
                     void* stream);
@@ -124,6 +132,9 @@ void copy_f32_indirect_f4(float* dst, const float* const* src_ptr_cell, const fl
 /// The reading stage's hand-off wait, bounded: spin until *flag >= value, or after timeout_ns (0: no bound) set
 /// *err = 1 (mapped) and return, so the window's graph completes and the host fails the window cleanly.
 void wait_handoff(const uint32_t* flag, uint32_t value, uint32_t* err, unsigned long long timeout_ns, void* stream);
+/// Coherent monotonic generation handoff wait: reads *expected_val once and spins with system acquire until *flag >= target.
+void wait_handoff_gen(const uint32_t* flag, const uint32_t* expected_val, uint32_t* err,
+                      unsigned long long timeout_ns, void* stream);
 /// wait_flag_ge, also writing the GPU's clock (ns, gpu_stamp's) as the kernel starts into *t_in and as it returns
 /// into *t_out (either may be null): the verify window's PCIe-share balance, at no extra launch.
 void wait_flag_ge_stamped(const uint32_t* flag, uint32_t value, unsigned long long* t_in, unsigned long long* t_out,
@@ -157,6 +168,14 @@ void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int
                           const unsigned long long* slot_off, long long blob, int32_t* plan,
                           long long capx, void* stream, uint32_t* plan_err = nullptr);
 #endif
+/// 1-launch fused BF16 router GEMV (256x8, K=2048) + optional aux + top-8 + all-resident plan (`STRATA_ROUTER_FUSED_PLAN=1`, HIP).
+bool router_fused_plan_on();
+bool bf16_router_fused_plan_256x8(
+    const float* x, const void* w_bf16, const void* w_aux_bf16, float* y_aux,
+    float* logits_scratch, int32_t* ids, float* weights, int n_tok,
+    const int32_t* res_layer, const uint8_t* cache_base,
+    const unsigned long long* slot_off, long long blob, int32_t* plan,
+    long long capx, uint32_t* done_counter, void* stream, uint32_t* plan_err = nullptr);
 /// Partial-VRAM on-device hit plan (`STRATA_VERIFY_DEVICE_HITS=1`, `--pcie-frac 0`, CUDA / HIP): groups only the
 /// resident routed experts (`res_layer[e] >= 0`) in first-occurrence routing order into `plan` (`counts = {hit_groups,
 /// hit_entries, 0}`), matching `expert_pool_dispatch_multi` when `fetches == 0` without waiting on `m_flagA_`/`m_flagB_`.

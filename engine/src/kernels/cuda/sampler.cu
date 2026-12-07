@@ -117,6 +117,7 @@ __device__ __forceinline__ float apply_penalties(float logit, int count, const S
 /// ascending with `if (s > bv)`, so the LOWEST index wins a tie.  Each thread keeps that rule over its own
 /// strided subset and the reduction resolves two candidates by taking the larger value and, on equality, the
 /// SMALLER index - the same total order, so `sampler_parity` and C1 see no change.
+template <bool U8 = true>
 __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vocab,
                                       const int* __restrict__ history, int history_len, const SamplerParams p,
                                       int pmin, int plen, int* __restrict__ out) {
@@ -158,9 +159,32 @@ __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vo
     // elements contributes nothing rather than contributing a bogus zero.
     float bv = __int_as_float(0xff800000);   // -inf
     int best = n_vocab;
-    for (int v = threadIdx.x; v < n_vocab; v += blockDim.x) {
-        const float s = apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v], hit_count(v), p);
-        if (s > bv) { bv = s; best = v; }
+    // eight loads in flight a thread (one per round left gfx906 latency-bound: 243 dependent rounds over a 248,320-logit
+    // row, ~110 us); the same elements in the same ascending order with the same strict `>`, so the same token
+    if constexpr (U8) {
+        constexpr int U = 8;
+        const int bd = (int) blockDim.x;
+        int v = (int) threadIdx.x;
+        for (; v + (U - 1) * bd < n_vocab; v += U * bd) {
+            float x[U];
+#pragma unroll
+            for (int u = 0; u < U; ++u) x[u] = l[v + u * bd];
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+                const int vu = v + u * bd;
+                const float s = apply_penalties(p.logit_bias ? x[u] + p.logit_bias[vu] : x[u], hit_count(vu), p);
+                if (s > bv) { bv = s; best = vu; }
+            }
+        }
+        for (; v < n_vocab; v += bd) {
+            const float s = apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v], hit_count(v), p);
+            if (s > bv) { bv = s; best = v; }
+        }
+    } else {
+        for (int v = (int) threadIdx.x; v < n_vocab; v += (int) blockDim.x) {
+            const float s = apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v], hit_count(v), p);
+            if (s > bv) { bv = s; best = v; }
+        }
     }
     for (int off = 16; off > 0; off >>= 1) {
         const float ov = __shfl_down_sync(0xFFFFFFFFu, bv, off);
@@ -182,7 +206,10 @@ __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vo
             if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
         }
         // A tie between two `-inf` candidates leaves `wi == n_vocab`, and the serial version answered 0.
-        if (lane == 0) out[t] = (wi < n_vocab) ? wi : 0;
+        if (lane == 0) {
+            out[t] = (wi < n_vocab) ? wi : 0;
+            __threadfence_system();
+        }
     }
 }
 
@@ -267,7 +294,10 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_cluster_kernel(cons
         best = lane < kAmCtas ? ci[lane] : n_vocab;
         for (int off = 16; off > 0; off >>= 1)
             am_merge(__shfl_down_sync(0xFFFFFFFFu, bv, off), __shfl_down_sync(0xFFFFFFFFu, best, off), bv, best);
-        if (lane == 0) out[blockIdx.y] = (best < n_vocab) ? best : 0;
+        if (lane == 0) {
+            out[blockIdx.y] = (best < n_vocab) ? best : 0;
+            __threadfence_system();
+        }
     }
 #else
     (void) logits; (void) n_vocab; (void) out;
@@ -432,7 +462,10 @@ __global__ void sampler_kernel(const float* __restrict__ logits, int n_vocab, in
             if ((double) u < cum) { pick = sel_ids[i]; break; }
         }
     }
-    if (threadIdx.x == 0) out[t] = pick;
+    if (threadIdx.x == 0) {
+        out[t] = pick;
+        __threadfence_system();
+    }
 }
 
 // ---- the same list, in the same order, without the `taken` sweep ----
@@ -547,8 +580,12 @@ __device__ void sampled_tail_warp(const int* sel_ids, const float* sel_logit, in
                 if ((double) u < cum) { pick = sel_ids[i]; pi = i; break; }
             }
         }
+        if constexpr (kProb) {
+            *prob_out = n_keep > 0 ? (float) ex[pi] : 1.0f;
+            __threadfence_system();
+        }
         out[t] = pick;
-        if constexpr (kProb) *prob_out = n_keep > 0 ? (float) ex[pi] : 1.0f;
+        __threadfence_system();
     }
 }
 
@@ -1117,6 +1154,7 @@ spec_verify_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_voca
             }
         }
         out[t] = tok;
+        __threadfence_system();
     }
 }
 
@@ -1206,6 +1244,55 @@ int2* split_scratch(void* stream, size_t entries) {
     return ptr;
 }
 
+// Scalar-arg pure greedy argmax (no SamplerParams by-value struct, no dynamic shmem), safe under HIP 5.7 graph
+// capture and hoisted U=8 loads (#5033).
+__global__ void sampler_greedy_plain_kernel(const float* __restrict__ logits, int n_vocab, int* __restrict__ out) {
+    const int t = blockIdx.x;
+    const float* l = logits + (size_t) t * n_vocab;
+    float bv = __int_as_float(0xff800000);   // -inf
+    int best = n_vocab;
+    const int bd = (int) blockDim.x;
+    int v = (int) threadIdx.x;
+    for (; v + 7 * bd < n_vocab; v += 8 * bd) {
+        float x[8];
+#pragma unroll
+        for (int u = 0; u < 8; ++u) x[u] = l[v + u * bd];
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const int idx = v + u * bd;
+            if (x[u] > bv) { bv = x[u]; best = idx; }
+        }
+    }
+    for (; v < n_vocab; v += bd) {
+        const float s = l[v];
+        if (s > bv) { bv = s; best = v; }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(0xFFFFFFFFu, bv, off);
+        const int oi = __shfl_down_sync(0xFFFFFFFFu, best, off);
+        if (ov > bv || (ov == bv && oi < best)) { bv = ov; best = oi; }
+    }
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
+    if (lane == 0) { sv[warp] = bv; si[warp] = best; }
+    __syncthreads();
+    if (warp == 0) {
+        const int nw = (int) ((blockDim.x + 31) >> 5);
+        float wv = lane < nw ? sv[lane] : __int_as_float(0xff800000);
+        int wi = lane < nw ? si[lane] : n_vocab;
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_down_sync(0xFFFFFFFFu, wv, off);
+            const int oi = __shfl_down_sync(0xFFFFFFFFu, wi, off);
+            if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
+        }
+        if (lane == 0) {
+            out[t] = (wi < n_vocab) ? wi : 0;
+            __threadfence_system();
+        }
+    }
+}
+
 }  // namespace
 
 bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* out, void* stream) {
@@ -1277,11 +1364,24 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
             const char* v = std::getenv("STRATA_ARGMAX_MULTI");
             return !v || std::atoi(v) != 0;
         }();
-        // One block per token, 1,024 threads over the vocabulary.  See `sampler_greedy_kernel`.
+        static const bool greedy_u8 = [] {
+            const char* v = std::getenv("STRATA_SAMPLER_GREEDY_U8");
+            return !(v != nullptr && *v != '\0' && std::atoi(v) == 0);
+        }();
+        // One block per token, 1,024 threads over the vocabulary.  Use the scalar-arg plain kernel when there is no
+        // penalty bitmap or logit_bias (avoids 384-byte SamplerParams by-value graph-capture crash on HIP 5.7).
         const int gthreads = 1024;
-        if (!(multi && shmem == 0 && !p.logit_bias && sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream)))
-            sampler_greedy_kernel<<<(unsigned) n_tokens, gthreads, shmem, (cudaStream_t) stream>>>(
-                logits, n_vocab, history, history_len, p, p.penalty_last_n, p.penalty_last_n, out);
+        if (!(multi && shmem == 0 && !p.logit_bias && sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream))) {
+            if (shmem == 0 && !p.logit_bias)
+                sampler_greedy_plain_kernel<<<(unsigned) n_tokens, gthreads, 0, (cudaStream_t) stream>>>(
+                    logits, n_vocab, out);
+            else if (greedy_u8)
+                sampler_greedy_kernel<true><<<(unsigned) n_tokens, gthreads, shmem, (cudaStream_t) stream>>>(
+                    logits, n_vocab, history, history_len, p, p.penalty_last_n, p.penalty_last_n, out);
+            else
+                sampler_greedy_kernel<false><<<(unsigned) n_tokens, gthreads, shmem, (cudaStream_t) stream>>>(
+                    logits, n_vocab, history, history_len, p, p.penalty_last_n, p.penalty_last_n, out);
+        }
     } else if (sampled_path() == SampledPath::Old) {
         // The same block-per-token shape: the selection's k argmax rounds reduce inside the block.  See
         // `sampler_kernel`'s header for what the old one-thread-per-token launch cost.

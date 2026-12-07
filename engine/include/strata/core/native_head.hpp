@@ -93,10 +93,13 @@ public:
     void gather_dev(const int32_t* tokens, int64_t n_tok, float* out, void* stream) const;
     /// One row for a host token id.
     void gather_one(int64_t token, float* out, void* stream) const;
+    /// Pre-binds mapped device pointer on `dev` outside stream capture.
+    void register_device(int dev) const;
     uint64_t bytes() const { return bytes_; }
     int type() const { return type_; }
     /// The table was placed in VRAM (STRATA_EMBED_VRAM=1, or the pinned / alias fallbacks) rather than mapped.
     bool in_vram() const { return dev_ != nullptr && host_ == nullptr; }
+    bool mirror_to_device(int dev) const;
 
 private:
     const void* dev_for_current_device() const;
@@ -104,6 +107,7 @@ private:
     const void* dev_ = nullptr;
     int load_dev_ = -1;
     mutable std::atomic<const void*> dev_by_id_[64]{};
+    mutable bool owned_vram_[64]{};
     uint64_t bytes_ = 0;
     size_t row_ = 0;
     int64_t n_embd_ = 0, n_vocab_ = 0;

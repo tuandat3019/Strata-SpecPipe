@@ -710,26 +710,118 @@ constexpr int TK_PER_MAX = 66;
 constexpr int TK_PER_MAX = TK_PER;
 #endif
 
-__device__ __forceinline__ int block_excl_scan(int v, int* s_warp, int& total) {
-    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+bool qsa_select_is_wave64_dev() {
+#if !defined(__HIPCC__)
+    return false;
+#else
+    static std::atomic<int> per_dev[64]{};   // 0 unknown, 1 wave32, 2 wave64
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    int s = per_dev[dev].load(std::memory_order_relaxed);
+    if (s == 0) {
+        cudaDeviceProp prop{};
+        const bool ok = cudaGetDeviceProperties(&prop, dev) == cudaSuccess;
+        if (!ok) cudaGetLastError();
+        s = (ok && prop.warpSize == 64) ? 2 : 1;
+        per_dev[dev].store(s, std::memory_order_relaxed);
+    }
+    return s == 2;
+#endif
+}
+
+bool gfx906_topk_512_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_GFX906_TOPK_512");
+        return v == nullptr || *v == '\0' || std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+bool qsa_dpp_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_QSA_DPP");
+        return v == nullptr || *v == '\0' || std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+template <int O>
+__device__ __forceinline__ float qsa_shfl_xor(float v) {
+#if defined(__gfx906__)
+    const int x = __float_as_int(v);
+    if constexpr (O == 1) return __int_as_float(__builtin_amdgcn_update_dpp(0, x, 0xB1, 0xf, 0xf, false));
+    else if constexpr (O == 2) return __int_as_float(__builtin_amdgcn_update_dpp(0, x, 0x4E, 0xf, 0xf, false));
+    else if constexpr (O == 8) return __int_as_float(__builtin_amdgcn_update_dpp(0, x, 0x128, 0xf, 0xf, false));
+    else return __shfl_xor_sync(0xffffffffu, v, O);
+#elif defined(__HIPCC__)
+    const int x = __float_as_int(v);
+    if constexpr (O == 16) return __int_as_float(__builtin_amdgcn_permlanex16(0, x, 0x76543210, 0xfedcba98, false, false));
+    else return __int_as_float(__builtin_amdgcn_update_dpp(0, x, 0x160 | O, 0xf, 0xf, false));
+#else
+    return __shfl_xor_sync(0xffffffffu, v, O);
+#endif
+}
+
+__device__ __forceinline__ int warp_incl_scan32(int v, int lane) {
     int x = v;
+#if defined(__gfx906__) || defined(__HIPCC__)
+    {
+        const int y1 = __builtin_amdgcn_update_dpp(0, x, 0x111, 0xf, 0xf, false);
+        if ((lane & 15) >= 1) x += y1;
+        const int y2 = __builtin_amdgcn_update_dpp(0, x, 0x112, 0xf, 0xf, false);
+        if ((lane & 15) >= 2) x += y2;
+        const int y4 = __builtin_amdgcn_update_dpp(0, x, 0x114, 0xf, 0xf, false);
+        if ((lane & 15) >= 4) x += y4;
+        const int y8 = __builtin_amdgcn_update_dpp(0, x, 0x118, 0xf, 0xf, false);
+        if ((lane & 15) >= 8) x += y8;
+    }
+#if defined(__gfx906__)
+    const int s15 = __shfl_sync(0xffffffffu, x, 15, 32);
+#else
+    const int s15 = __builtin_amdgcn_permlanex16(0, x, 0xffffffffu, 0xffffffffu, false, false);
+#endif
+    if (lane >= 16) x += s15;
+#else
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
         const int y = __shfl_up_sync(0xffffffffu, x, o);
         if (lane >= o) x += y;
     }
+#endif
+    return x;
+}
+
+template <int NW = TK_T / 32, bool DPP = true>
+__device__ __forceinline__ int block_excl_scan(int v, int* s_warp, int& total) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int x;
+    if constexpr (DPP) {
+        x = warp_incl_scan32(v, lane);
+    } else {
+        x = v;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int y = __shfl_up_sync(0xffffffffu, x, o);
+            if (lane >= o) x += y;
+        }
+    }
     if (lane == 31) s_warp[warp] = x;
     __syncthreads();
     if (warp == 0) {
-        int w = s_warp[lane];
-        int z = w;
+        const int w = (lane < NW) ? s_warp[lane] : 0;
+        int z;
+        if constexpr (DPP) {
+            z = warp_incl_scan32(w, lane);
+        } else {
+            z = w;
 #pragma unroll
-        for (int o = 1; o < 32; o <<= 1) {
-            const int y = __shfl_up_sync(0xffffffffu, z, o);
-            if (lane >= o) z += y;
+            for (int o = 1; o < 32; o <<= 1) {
+                const int y = __shfl_up_sync(0xffffffffu, z, o);
+                if (lane >= o) z += y;
+            }
         }
-        s_warp[lane] = z - w;               // exclusive per warp
-        if (lane == 31) s_warp[32] = z;     // total
+        if (lane < NW) s_warp[lane] = z - w;   // exclusive per warp
+        if (lane == 31) s_warp[32] = z;        // total
     }
     __syncthreads();
     const int r = s_warp[warp] + x - v;
@@ -738,11 +830,13 @@ __device__ __forceinline__ int block_excl_scan(int v, int* s_warp, int& total) {
     return r;
 }
 
-template <int PER>
-__global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __restrict__ scores,
-                                                              const int32_t* __restrict__ steps, int64_t max_blocks,
-                                                              int64_t cap, int32_t* __restrict__ ids) {
-    __shared__ int hist[TK_T / 32][256];
+template <int PER, int T_THREADS = TK_T, bool DPP = true>
+__global__ void __launch_bounds__(T_THREADS) block_topk_reg_kernel(const float* __restrict__ scores,
+                                                                   const int32_t* __restrict__ steps, int64_t max_blocks,
+                                                                   int64_t cap, int32_t* __restrict__ ids) {
+    static_assert(T_THREADS >= 256 && T_THREADS % 32 == 0, "block_topk_reg_kernel requires >= 256 threads");
+    constexpr int NW = T_THREADS / 32;
+    __shared__ int hist[NW][256];
     __shared__ int s_warp[33];
     __shared__ int s_digit, s_above;
     const int64_t qi = blockIdx.x;
@@ -751,12 +845,12 @@ __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __res
     int32_t* out = ids + qi * cap;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     if (n_kv <= width) {
-        for (int64_t j = t; j < n_kv; j += TK_T) out[j] = (int32_t) j;
+        for (int64_t j = t; j < n_kv; j += T_THREADS) out[j] = (int32_t) j;
         return;
     }
     const float* sc = scores + qi * max_blocks;
     const int64_t nb = n_bid + 1;
-    const int64_t per = (nb + TK_T - 1) / TK_T;       // <= PER (the caller checks)
+    const int64_t per = (nb + T_THREADS - 1) / T_THREADS;   // <= PER (the caller checks)
     const int64_t b0 = (int64_t) t * per, b1 = (b0 + per < nb) ? b0 + per : nb;
     uint32_t key[PER];
 #pragma unroll
@@ -779,7 +873,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __res
         __syncthreads();
         if (t < 256) {                                // fold the warps' histograms into warp 0's
             int s = 0;
-            for (int w2 = 0; w2 < TK_T / 32; ++w2) s += hist[w2][t];
+            for (int w2 = 0; w2 < NW; ++w2) s += hist[w2][t];
             hist[0][t] = s;
         }
         __syncthreads();
@@ -789,11 +883,15 @@ __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __res
         int v = 0, x = 0;
         if (t < 256) {
             v = hist[0][255 - t];
-            x = v;
+            if constexpr (DPP) {
+                x = warp_incl_scan32(v, lane);
+            } else {
+                x = v;
 #pragma unroll
-            for (int o = 1; o < 32; o <<= 1) {
-                const int y = __shfl_up_sync(0xffffffffu, x, o);
-                if (lane >= o) x += y;
+                for (int o = 1; o < 32; o <<= 1) {
+                    const int y = __shfl_up_sync(0xffffffffu, x, o);
+                    if (lane >= o) x += y;
+                }
             }
             if (lane == 31) s_warp[warp] = x;
         }
@@ -825,12 +923,12 @@ __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __res
         else if (key[j] == thr) eq += w;
     }
     int tot;
-    const int eq_before = block_excl_scan(eq, s_warp, tot);
+    const int eq_before = block_excl_scan<NW, DPP>(eq, s_warp, tot);
     int64_t my_eq = eq_budget - eq_before;
     if (my_eq < 0) my_eq = 0;
     if (my_eq > eq) my_eq = eq;
     const int sel = gt + (int) my_eq;
-    int64_t wpos = block_excl_scan(sel, s_warp, tot);
+    int64_t wpos = block_excl_scan<NW, DPP>(sel, s_warp, tot);
     int64_t eq_left = my_eq;
 #pragma unroll
     for (int j = 0; j < PER; ++j) {
@@ -976,6 +1074,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
 // qsa_block_scores takes it for every call without an active-block count and at most MQ queries: the captured decode
 // window, the uncaptured decode, and prefill's pooled16 call.
 constexpr int MQ = 8;
+template <bool DPP = true>
 __device__ __forceinline__ void block_scores_multi_body(const float* __restrict__ pooled,
                                                         const float* __restrict__ dead,
                                                         const float* __restrict__ q_idx,
@@ -1020,8 +1119,16 @@ __device__ __forceinline__ void block_scores_multi_body(const float* __restrict_
             for (int h = 0; h < IDX_HEADS; ++h) {
                 const float4 q4 = *reinterpret_cast<const float4*>(q + h * IDX_DIM);
                 float d = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
+                if constexpr (DPP) {
+                    d += qsa_shfl_xor<16>(d);
+                    d += qsa_shfl_xor<8>(d);
+                    d += qsa_shfl_xor<4>(d);
+                    d += qsa_shfl_xor<2>(d);
+                    d += qsa_shfl_xor<1>(d);
+                } else {
 #pragma unroll
-                for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+                    for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+                }
                 score += d > 0.0f ? d : 0.0f;
             }
             if (lane == 0) {
@@ -1032,13 +1139,27 @@ __device__ __forceinline__ void block_scores_multi_body(const float* __restrict_
     }
 }
 
+template <bool DPP = true>
 __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_multi_kernel(const float* __restrict__ pooled,
                                                                               const float* __restrict__ dead,
                                                                               const float* __restrict__ q_idx,
                                                                               const int32_t* __restrict__ steps, int nq,
                                                                               int64_t max_blocks, float* __restrict__ out,
                                                                               bool early_exit, QsaScoreRows srow = {}) {
-    block_scores_multi_body(pooled, dead, q_idx, steps, nq, max_blocks, out, early_exit, srow);
+    block_scores_multi_body<DPP>(pooled, dead, q_idx, steps, nq, max_blocks, out, early_exit, srow);
+}
+
+// Scalar-arg plain variant without 136-byte by-value QsaScoreRows (avoids HIP 5.7 graph-capture argument corruption).
+template <bool DPP = true>
+__global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_multi_plain_kernel(const float* __restrict__ pooled,
+                                                                                    const float* __restrict__ dead,
+                                                                                    const float* __restrict__ q_idx,
+                                                                                    const int32_t* __restrict__ steps,
+                                                                                    int nq, int64_t max_blocks,
+                                                                                    float* __restrict__ out,
+                                                                                    bool early_exit) {
+    const QsaScoreRows empty_rows{};
+    block_scores_multi_body<DPP>(pooled, dead, q_idx, steps, nq, max_blocks, out, early_exit, empty_rows);
 }
 
 // Queries of different slots, each with its own indexer keys: blockIdx.y is the query, and its CTAs run exactly the
@@ -1047,6 +1168,7 @@ struct ScoreSlotKeys {
     const float* pooled[MQ];
     const float* dead[MQ];
 };
+template <bool DPP = true>
 __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_slots_kernel(ScoreSlotKeys keys,
                                                                               const float* __restrict__ q_idx,
                                                                               const int32_t* __restrict__ steps,
@@ -1059,9 +1181,9 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_slots_kernel(Sc
 #pragma unroll
     for (unsigned i = 1; i < MQ; ++i)
         if (z == i) { pooled = keys.pooled[i]; dead = keys.dead[i]; }
-    block_scores_multi_body(pooled, dead, q_idx + (size_t) z * IDX_HEADS * IDX_DIM,
-                            steps + (size_t) z * kStepCount, 1, max_blocks, out + (size_t) z * max_blocks, early_exit,
-                            QsaScoreRows{});
+    block_scores_multi_body<DPP>(pooled, dead, q_idx + (size_t) z * IDX_HEADS * IDX_DIM,
+                                 steps + (size_t) z * kStepCount, 1, max_blocks, out + (size_t) z * max_blocks, early_exit,
+                                 QsaScoreRows{});
 }
 
 // QSAROWS (docs/QSAROWS.md, STRATA_QSA_ROWS=1): block_scores_multi_kernel's work for NQ <= 4 queries with less issue
@@ -1074,7 +1196,7 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_slots_kernel(Sc
 // to lane 0 in head order (three more).  Every sum adds the same two operands as block_scores_kernel's warp_sum at the
 // same level (float add commutes), the dot expression is the same text in the same file, the relu-and-add runs over the
 // heads in the same order: the same score bits.  The tail block and the +1e9 are as in the multi kernel.
-template <int NQ>
+template <int NQ, bool DPP = true>
 __device__ __forceinline__ void block_scores_rows_body(const float* __restrict__ pooled,
                                                        const float* __restrict__ dead,
                                                        const float* __restrict__ q_idx,
@@ -1116,17 +1238,32 @@ __device__ __forceinline__ void block_scores_rows_body(const float* __restrict__
             }
             // reduce-scatter: after xor 16 the lane keeps heads {0,1} (bit 4 clear) or {2,3}; after xor 8 one head
             float r2[2];
+            float r, s1, s2, s3;
+            if constexpr (DPP) {
 #pragma unroll
-            for (int i = 0; i < 2; ++i)
-                r2[i] = (hi16 ? d[i + 2] : d[i]) + __shfl_xor_sync(0xffffffffu, hi16 ? d[i] : d[i + 2], 16);
-            float r = (hi8 ? r2[1] : r2[0]) + __shfl_xor_sync(0xffffffffu, hi8 ? r2[0] : r2[1], 8);
-            r += __shfl_xor_sync(0xffffffffu, r, 4);
-            r += __shfl_xor_sync(0xffffffffu, r, 2);
-            r += __shfl_xor_sync(0xffffffffu, r, 1);
-            // lane 8h holds head h's full sum: gather to lane 0 and add the relus in head order, as the warp kernel
-            const float s1 = __shfl_sync(0xffffffffu, r, 8);
-            const float s2 = __shfl_sync(0xffffffffu, r, 16);
-            const float s3 = __shfl_sync(0xffffffffu, r, 24);
+                for (int i = 0; i < 2; ++i)
+                    r2[i] = (hi16 ? d[i + 2] : d[i]) + qsa_shfl_xor<16>(hi16 ? d[i] : d[i + 2]);
+                r = (hi8 ? r2[1] : r2[0]) + qsa_shfl_xor<8>(hi8 ? r2[0] : r2[1]);
+                r += qsa_shfl_xor<4>(r);
+                r += qsa_shfl_xor<2>(r);
+                r += qsa_shfl_xor<1>(r);
+                // lane 8h holds head h's full sum: gather to lane 0 via DPP/permlanex16 xor exchanges
+                s1 = qsa_shfl_xor<8>(r);
+                s2 = qsa_shfl_xor<16>(r);
+                s3 = qsa_shfl_xor<16>(s1);
+            } else {
+#pragma unroll
+                for (int i = 0; i < 2; ++i)
+                    r2[i] = (hi16 ? d[i + 2] : d[i]) + __shfl_xor_sync(0xffffffffu, hi16 ? d[i] : d[i + 2], 16);
+                r = (hi8 ? r2[1] : r2[0]) + __shfl_xor_sync(0xffffffffu, hi8 ? r2[0] : r2[1], 8);
+                r += __shfl_xor_sync(0xffffffffu, r, 4);
+                r += __shfl_xor_sync(0xffffffffu, r, 2);
+                r += __shfl_xor_sync(0xffffffffu, r, 1);
+                // lane 8h holds head h's full sum: gather to lane 0 and add the relus in head order, as the warp kernel
+                s1 = __shfl_sync(0xffffffffu, r, 8);
+                s2 = __shfl_sync(0xffffffffu, r, 16);
+                s3 = __shfl_sync(0xffffffffu, r, 24);
+            }
             if (lane == 0) {
                 float score = 0.0f;
                 score += r > 0.0f ? r : 0.0f;
@@ -1140,18 +1277,18 @@ __device__ __forceinline__ void block_scores_rows_body(const float* __restrict__
     }
 }
 
-template <int NQ>
+template <int NQ, bool DPP = true>
 __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_rows_kernel(const float* __restrict__ pooled,
                                                                              const float* __restrict__ dead,
                                                                              const float* __restrict__ q_idx,
                                                                              const int32_t* __restrict__ steps, int nq,
                                                                              int64_t max_blocks, float* __restrict__ out) {
-    block_scores_rows_body<NQ>(pooled, dead, q_idx, steps, nq, max_blocks, out);
+    block_scores_rows_body<NQ, DPP>(pooled, dead, q_idx, steps, nq, max_blocks, out);
 }
 
 // Slot-grouped block scores: blockIdx.y selects one slot group g, reading that slot's pooled/dead
 // keys once across all ntok[g] contiguous draft rows with the exact QSAROWS reduce-scatter arithmetic (bitwise).
-template <int MAX_NQ>
+template <int MAX_NQ, bool DPP = true>
 __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_slot_groups_rows_kernel(
     QsaScoreGroups groups, const float* __restrict__ q_idx, const int32_t* __restrict__ steps, int64_t max_blocks,
     float* __restrict__ out) {
@@ -1169,12 +1306,13 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_slot_groups_row
             ntok = groups.ntok[i];
         }
     }
-    block_scores_rows_body<MAX_NQ>(pooled, dead, q_idx + (size_t) first * IDX_HEADS * IDX_DIM,
-                                   steps + (size_t) first * kStepCount, ntok, max_blocks,
-                                   out + (size_t) first * max_blocks);
+    block_scores_rows_body<MAX_NQ, DPP>(pooled, dead, q_idx + (size_t) first * IDX_HEADS * IDX_DIM,
+                                        steps + (size_t) first * kStepCount, ntok, max_blocks,
+                                        out + (size_t) first * max_blocks);
 }
 
 // Slot-grouped fallback for groups with 5..MQ rows or STRATA_QSA_ROWS=0: same bitwise block_scores_multi_body.
+template <bool DPP = true>
 __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_slot_groups_multi_kernel(
     QsaScoreGroups groups, const float* __restrict__ q_idx, const int32_t* __restrict__ steps, int64_t max_blocks,
     float* __restrict__ out, bool early_exit) {
@@ -1192,9 +1330,9 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_slot_groups_mul
             ntok = groups.ntok[i];
         }
     }
-    block_scores_multi_body(pooled, dead, q_idx + (size_t) first * IDX_HEADS * IDX_DIM,
-                            steps + (size_t) first * kStepCount, ntok, max_blocks, out + (size_t) first * max_blocks,
-                            early_exit, QsaScoreRows{});
+    block_scores_multi_body<DPP>(pooled, dead, q_idx + (size_t) first * IDX_HEADS * IDX_DIM,
+                                 steps + (size_t) first * kStepCount, ntok, max_blocks, out + (size_t) first * max_blocks,
+                                 early_exit, QsaScoreRows{});
 }
 
 #if defined(__HIPCC__)
@@ -1994,6 +2132,56 @@ __global__ void __launch_bounds__(MT_T) block_topk_multi_emit_kernel(const float
 #endif  // !__HIPCC__ && STRATA_EXPERIMENTAL_SM60
 }  // namespace
 
+namespace {
+template <bool DPP>
+void launch_scores_slots(dim3 grid, cudaStream_t st, const ScoreSlotKeys& keys, const float* q_idx,
+                         const int32_t* steps, int64_t max_blocks, float* scores, bool early_exit) {
+    block_scores_slots_kernel<DPP><<<grid, SCORE_WARPS * 32, 0, st>>>(keys, q_idx, steps, max_blocks, scores, early_exit);
+}
+
+template <bool DPP>
+void launch_scores_slot_groups(dim3 grid, cudaStream_t st, const QsaScoreGroups& groups, const float* q_idx,
+                               const int32_t* steps, int64_t max_blocks, float* scores, bool use_rows,
+                               int max_ntok, bool early_exit) {
+    if (use_rows) {
+        if (max_ntok == 1)
+            block_scores_slot_groups_rows_kernel<1, DPP><<<grid, SCORE_WARPS * 32, 0, st>>>(groups, q_idx, steps, max_blocks, scores);
+        else if (max_ntok == 2)
+            block_scores_slot_groups_rows_kernel<2, DPP><<<grid, SCORE_WARPS * 32, 0, st>>>(groups, q_idx, steps, max_blocks, scores);
+        else if (max_ntok == 3)
+            block_scores_slot_groups_rows_kernel<3, DPP><<<grid, SCORE_WARPS * 32, 0, st>>>(groups, q_idx, steps, max_blocks, scores);
+        else
+            block_scores_slot_groups_rows_kernel<4, DPP><<<grid, SCORE_WARPS * 32, 0, st>>>(groups, q_idx, steps, max_blocks, scores);
+    } else {
+        block_scores_slot_groups_multi_kernel<DPP><<<grid, SCORE_WARPS * 32, 0, st>>>(groups, q_idx, steps, max_blocks,
+                                                                                      scores, early_exit);
+    }
+}
+
+template <bool DPP>
+void launch_scores_multi_plain(dim3 grid, cudaStream_t st, const float* pooled, const float* dead, const float* q_idx,
+                               const int32_t* steps, int nq, int64_t max_blocks, float* scores, bool early_exit) {
+    block_scores_multi_plain_kernel<DPP><<<grid, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, nq, max_blocks,
+                                                                            scores, early_exit);
+}
+
+template <bool DPP>
+void launch_scores_multi_rows(dim3 grid, cudaStream_t st, const float* q_idx, const int32_t* steps, int nq,
+                              int64_t max_blocks, float* scores, bool early_exit, const QsaScoreRows& rows) {
+    block_scores_multi_kernel<DPP><<<grid, SCORE_WARPS * 32, 0, st>>>(nullptr, nullptr, q_idx, steps, nq, max_blocks,
+                                                                      scores, early_exit, rows);
+}
+
+template <bool DPP>
+void launch_scores_rows(cudaStream_t st, const float* pooled, const float* dead, const float* q_idx,
+                        const int32_t* steps, int n, int64_t max_blocks, float* scores) {
+    if (n == 1) block_scores_rows_kernel<1, DPP><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores);
+    else if (n == 2) block_scores_rows_kernel<2, DPP><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores);
+    else if (n == 3) block_scores_rows_kernel<3, DPP><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores);
+    else block_scores_rows_kernel<4, DPP><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores);
+}
+}  // namespace
+
 bool qsa_block_scores_slots(const float* const* pooled, const float* const* dead, const float* q_idx,
                             const int32_t* steps, int64_t nq, int64_t max_blocks, const QsaShapes& s, float* scores,
                             void* stream) {
@@ -2008,8 +2196,14 @@ bool qsa_block_scores_slots(const float* const* pooled, const float* const* dead
         keys.pooled[z] = pooled[z];
         keys.dead[z] = dead[z];
     }
-    block_scores_slots_kernel<<<dim3(256, (unsigned) nq), SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(
-        keys, q_idx, steps, max_blocks, scores, scores_early_exit());
+    const dim3 grid(256u, (unsigned) nq);
+    const cudaStream_t st = (cudaStream_t) stream;
+#if defined(__HIPCC__)
+    if (qsa_dpp_on()) launch_scores_slots<true>(grid, st, keys, q_idx, steps, max_blocks, scores, scores_early_exit());
+    else launch_scores_slots<false>(grid, st, keys, q_idx, steps, max_blocks, scores, scores_early_exit());
+#else
+    launch_scores_slots<false>(grid, st, keys, q_idx, steps, max_blocks, scores, scores_early_exit());
+#endif
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_slots: %s\n", cudaGetErrorString(e)); std::exit(1); }
     return true;
@@ -2034,19 +2228,13 @@ bool qsa_block_scores_slot_groups(const QsaScoreGroups& groups, const float* q_i
     }();
     const dim3 grid(256u, (unsigned) groups.ng);
     const cudaStream_t st = (cudaStream_t) stream;
-    if (rows_env && max_ntok <= 4) {
-        if (max_ntok == 1)
-            block_scores_slot_groups_rows_kernel<1><<<grid, SCORE_WARPS * 32, 0, st>>>(groups, q_idx, steps, max_blocks, scores);
-        else if (max_ntok == 2)
-            block_scores_slot_groups_rows_kernel<2><<<grid, SCORE_WARPS * 32, 0, st>>>(groups, q_idx, steps, max_blocks, scores);
-        else if (max_ntok == 3)
-            block_scores_slot_groups_rows_kernel<3><<<grid, SCORE_WARPS * 32, 0, st>>>(groups, q_idx, steps, max_blocks, scores);
-        else
-            block_scores_slot_groups_rows_kernel<4><<<grid, SCORE_WARPS * 32, 0, st>>>(groups, q_idx, steps, max_blocks, scores);
-    } else {
-        block_scores_slot_groups_multi_kernel<<<grid, SCORE_WARPS * 32, 0, st>>>(groups, q_idx, steps, max_blocks,
-                                                                                 scores, scores_early_exit());
-    }
+    const bool use_rows = rows_env && max_ntok <= 4;
+#if defined(__HIPCC__)
+    if (qsa_dpp_on()) launch_scores_slot_groups<true>(grid, st, groups, q_idx, steps, max_blocks, scores, use_rows, max_ntok, scores_early_exit());
+    else launch_scores_slot_groups<false>(grid, st, groups, q_idx, steps, max_blocks, scores, use_rows, max_ntok, scores_early_exit());
+#else
+    launch_scores_slot_groups<false>(grid, st, groups, q_idx, steps, max_blocks, scores, use_rows, max_ntok, scores_early_exit());
+#endif
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_slot_groups: %s\n", cudaGetErrorString(e)); std::exit(1); }
     return true;
@@ -2222,8 +2410,14 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
             if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores halve: %s\n", cudaGetErrorString(e)); std::exit(1); }
             return;
         }
-        block_scores_multi_kernel<<<256, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(pooled, dead, q_idx, steps, (int) nq,
-                                                                                     max_blocks, scores, scores_early_exit());
+#if defined(__HIPCC__)
+        if (qsa_dpp_on())
+            launch_scores_multi_plain<true>(256u, (cudaStream_t) stream, pooled, dead, q_idx, steps, (int) nq, max_blocks, scores, scores_early_exit());
+        else
+            launch_scores_multi_plain<false>(256u, (cudaStream_t) stream, pooled, dead, q_idx, steps, (int) nq, max_blocks, scores, scores_early_exit());
+#else
+        launch_scores_multi_plain<false>(256u, (cudaStream_t) stream, pooled, dead, q_idx, steps, (int) nq, max_blocks, scores, scores_early_exit());
+#endif
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores multi: %s\n", cudaGetErrorString(e)); std::exit(1); }
         return;
@@ -2283,10 +2477,12 @@ bool qsa_block_scores_rows(const float* pooled, const float* dead, const float* 
     if (nq > 4 || s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R) return false;
     cudaStream_t st = (cudaStream_t) stream;
     const int n = (int) nq;
-    if (n == 1) block_scores_rows_kernel<1><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores);
-    else if (n == 2) block_scores_rows_kernel<2><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores);
-    else if (n == 3) block_scores_rows_kernel<3><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores);
-    else block_scores_rows_kernel<4><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores);
+#if defined(__HIPCC__)
+    if (qsa_dpp_on()) launch_scores_rows<true>(st, pooled, dead, q_idx, steps, n, max_blocks, scores);
+    else launch_scores_rows<false>(st, pooled, dead, q_idx, steps, n, max_blocks, scores);
+#else
+    launch_scores_rows<false>(st, pooled, dead, q_idx, steps, n, max_blocks, scores);
+#endif
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores rows: %s\n", cudaGetErrorString(e)); std::exit(1); }
     return true;
@@ -2300,8 +2496,12 @@ void qsa_block_scores_rows(const QsaScoreRows& rows, const float* q_idx, const i
         std::exit(1);
     }
     static const bool early = [] { const char* v = std::getenv("STRATA_QSA_EARLY_EXIT"); return v == nullptr || std::atoi(v) != 0; }();
-    block_scores_multi_kernel<<<256, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(nullptr, nullptr, q_idx, steps, (int) nq,
-                                                                                 max_blocks, scores, early, rows);
+#if defined(__HIPCC__)
+    if (qsa_dpp_on()) launch_scores_multi_rows<true>(256u, (cudaStream_t) stream, q_idx, steps, (int) nq, max_blocks, scores, early, rows);
+    else launch_scores_multi_rows<false>(256u, (cudaStream_t) stream, q_idx, steps, (int) nq, max_blocks, scores, early, rows);
+#else
+    launch_scores_multi_rows<false>(256u, (cudaStream_t) stream, q_idx, steps, (int) nq, max_blocks, scores, early, rows);
+#endif
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_rows: %s\n", cudaGetErrorString(e)); std::exit(1); }
 }
@@ -3013,6 +3213,21 @@ bool topk_sample_on() {
 }
 #endif
 
+namespace {
+template <int PER, int T_THREADS>
+void launch_topk_reg(const float* scores, const int32_t* steps, int64_t max_blocks, int64_t cap, int32_t* ids,
+                     unsigned nq, cudaStream_t st) {
+#if defined(__HIPCC__)
+    if (qsa_dpp_on())
+        block_topk_reg_kernel<PER, T_THREADS, true><<<nq, T_THREADS, 0, st>>>(scores, steps, max_blocks, cap, ids);
+    else
+        block_topk_reg_kernel<PER, T_THREADS, false><<<nq, T_THREADS, 0, st>>>(scores, steps, max_blocks, cap, ids);
+#else
+    block_topk_reg_kernel<PER, T_THREADS, false><<<nq, T_THREADS, 0, st>>>(scores, steps, max_blocks, cap, ids);
+#endif
+}
+}  // namespace
+
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                     const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks) {
     // keys in registers when every query's blocks fit (contexts up to ~135K cells), else (CUDA) the same threads
@@ -3043,6 +3258,8 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     // Decode (no count) keeps the capacity rule and the original register width: nothing changes there.
 #if defined(__HIPCC__)
     const bool counted = active_blocks > 0;
+    const bool w64_512 = qsa_select_is_wave64_dev() && gfx906_topk_512_on();
+    const int tk_t = w64_512 ? 512 : TK_T;
 #else
     // Turing: --max-context 262144 makes the stride 65538, even while a 131K prompt's active blocks fit in
     // TK_T * TK_PER registers. Use the prefill bound on sm_75, keeping max_blocks as the score-row stride.
@@ -3054,9 +3271,10 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     static const bool any_card = [] { const char* v = std::getenv("STRATA_TOPK_ACTIVE_ANY"); return v && v[0] == '1'; }();
     const bool counted = !capacity_guard && active_blocks > 0 && active_blocks <= max_blocks &&
                          (any_card || topk_active_turing_device());
+    constexpr int tk_t = TK_T;
 #endif
     const int64_t reach = counted && active_blocks < max_blocks ? active_blocks : max_blocks;
-    const int64_t fit = (int64_t) TK_T * (counted ? TK_PER_MAX : TK_PER);
+    const int64_t fit = (int64_t) tk_t * (counted ? TK_PER_MAX : TK_PER);
 #if defined(__HIPCC__)
     // gfx1201: below ~28K cells (7,168 blocks) the 1,024-thread kernel's fixed cost loses to the ref.  STRATA_TOPK_REG_MIN_BLOCKS
     // moves the line (0: the register kernel always); gfx1151's table sets 4096, the crossover with the cooperative scan
@@ -3088,19 +3306,28 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         const char* v = std::getenv("STRATA_TOPK_STREAM");
         return v == nullptr || v[0] != '0';
     }();
+    cudaStream_t st = (cudaStream_t) stream;
     if (reach > fit || (turing_wide && counted && reach > 22528)) {   // past the register kernel's reach, or Turing's band
 #if !defined(__HIPCC__)
         if (counted && nq <= TS_MAXQ && reach > 28672 && topk_sample_on()) {   // one read of the scores (below ~115K cells the wide kernel is as fast)
-            block_topk_sample_kernel<<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
-            block_topk_wide_kernel<true><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+            block_topk_sample_kernel<<<(unsigned) nq, TK_T, 0, st>>>(scores, steps, max_blocks, cap, ids);
+            block_topk_wide_kernel<true><<<(unsigned) nq, TK_T, 0, st>>>(scores, steps, max_blocks, cap, ids);
         } else
 #endif
-        block_topk_wide_kernel<false><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+        block_topk_wide_kernel<false><<<(unsigned) nq, TK_T, 0, st>>>(scores, steps, max_blocks, cap, ids);
     } else
+#if defined(__HIPCC__)
+    if (w64_512) {
+        if (reach <= (int64_t) 512 * TK_PER)
+            launch_topk_reg<TK_PER, 512>(scores, steps, max_blocks, cap, ids, (unsigned) nq, st);
+        else
+            launch_topk_reg<TK_PER_MAX, 512>(scores, steps, max_blocks, cap, ids, (unsigned) nq, st);
+    } else
+#endif
     if (reach <= (int64_t) TK_T * TK_PER)
-        block_topk_reg_kernel<TK_PER><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+        launch_topk_reg<TK_PER, TK_T>(scores, steps, max_blocks, cap, ids, (unsigned) nq, st);
     else
-        block_topk_reg_kernel<TK_PER_MAX><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+        launch_topk_reg<TK_PER_MAX, TK_T>(scores, steps, max_blocks, cap, ids, (unsigned) nq, st);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk: %s\n", cudaGetErrorString(e)); std::exit(1); }
 }
