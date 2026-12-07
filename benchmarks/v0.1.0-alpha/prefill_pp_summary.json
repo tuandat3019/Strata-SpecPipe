@@ -8,7 +8,8 @@
       "long": 1891
     },
     "single_gpu_64tok_threshold": "Prompts > 64 tokens (tech=97, long=1891) trigger prompt-path expert streaming on Single-GPU, whereas short <= 64-token prompts (code=62) complete directly without streaming borrow.",
-    "mi50_prefill_fp16": "On MI50 (gfx906), removing the 130W SPPT cap (Stock 190W No-Cap) lifts 97-tok FP16 prefill from ~10.6 tok/s to ~52.8 tok/s (~5x) by eliminating hipBLAS GEMM power throttling."
+    "mi50_prefill_fp16": "On MI50 (gfx906), removing the 130W SPPT cap (Stock 190W No-Cap) lifts 97-tok FP16 prefill from ~10.6 tok/s to ~52.8 tok/s (~5x) by eliminating hipBLAS GEMM power throttling.",
+    "wddm_display_gpu_headroom": "On display-attached Windows 11 GPUs (e.g. RX 6800 16 GiB running DWM/Sunshine holding ~365-420 MiB VRAM), 32K context + STRATA_EMBED_VRAM=1 leaves ~1.86 GiB free after graph capture, causing WDDM spills during the ~1.5 GiB FP16 prefill workspace (177.1 tok/s, dropping to 73.3 tok/s under active display capture). Setting --max-context 16384 + STRATA_EMBED_VRAM=0 preserves ~2.33 GiB free VRAM and auto-sets GPU_MAX_HW_QUEUES=8 on Windows for single-GPU DFlash2, yielding zero WDDM paging and 739.65 avg / 742.8 best tok/s (2557.0 ms = 2.56s, 99.0% of Plain's 746.95 tok/s; 707.15 / 717.2 tok/s under heavy active desktop/capture load), with 0/0 blobs and verified 384/384 MATCH parity vs Plain at 16K."
   },
   "dual_gpu_q4_pp": [
     {
@@ -992,12 +993,12 @@
       }
     },
     {
-      "name": "pp1891_specpipe_rx6800_dflash2",
+      "name": "pp1891_specpipe_rx6800_dflash2_ctx16k",
       "arm_id": "specpipe_rx6800_dflash2",
       "quant": "UD-IQ2_S (Q2)",
       "error": null,
       "gpu_verified": true,
-      "ready_line": "READY 32768 stop hold holdb",
+      "ready_line": "READY 16384 stop hold holdb",
       "blobs": [
         "0/0",
         "0/0"
@@ -1007,27 +1008,30 @@
       "bad_lines": [],
       "pp_summary": {
         "prompt_tokens": 1891,
-        "warmup_prompt_tps": 172.8,
+        "warmup_prompt_tps": 676.6,
         "measured_runs": [
           {
             "prompt_tokens": 1891,
             "reused": 0,
             "read_tokens": 1891,
-            "prompt_ms": 10692.0,
-            "prompt_tps": 176.9
+            "prompt_ms": 2546.0,
+            "prompt_tps": 742.8
           },
           {
             "prompt_tokens": 1891,
             "reused": 0,
             "read_tokens": 1891,
-            "prompt_ms": 10665.0,
-            "prompt_tps": 177.3
+            "prompt_ms": 2568.0,
+            "prompt_tps": 736.5
           }
         ],
-        "avg_prompt_ms": 10678.5,
-        "avg_prompt_tps": 177.1,
-        "best_prompt_tps": 177.3
-      }
+        "avg_prompt_ms": 2557.0,
+        "avg_prompt_tps": 739.65,
+        "best_prompt_tps": 742.8
+      },
+      "max_context": 16384,
+      "embed_vram": 0,
+      "gpu_max_hw_queues": 8
     },
     {
       "name": "pp1891_specpipe_mi50_130w_plain",

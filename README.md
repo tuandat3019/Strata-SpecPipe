@@ -24,7 +24,7 @@
   - **Decode (`TG`)**: **`181.79 avg / 182.15 best tok/s`** (`2.74×` vs upstream sequential `66.23`, `2.07×` vs upstream `--pipeline-windows 2` `87.8`, **`384/384` greedy token-exact**, `0/0` RAM/file blobs).
   - **Prefill (`PP`)**: **`803.25 avg / 803.5 best tok/s`** on `pp1891` (`1,891` tokens, Stock 190 W; `752.75 avg` @ 130 W SPPT cap vs `662.55` upstream-shape serial).
 - **Single-GPU 16 GB Peak [`Q2` — `unsloth/Qwen4-35B-A3B-GGUF UD-IQ2_S`, Windows 11 + NVMe SSD]**:
-  - **RX 6800 (`gfx1030`) DFlash2 (`Q2`)**: **`155.42 avg / 155.53 best tok/s`** (**`1.80×`** vs Upstream Plain `86.26`; **`2.96×`** vs Official Upstream `v0.2.28` MTP `52.52` in an end-to-end 16 GB comparison — *not a pure drafter-algorithm comparison*, since Upstream MTP uses `2,526 MiB` and spills `1.30 GiB` of experts to host RAM with `4,665–5,100` RAM reads/run while SpecPipe DFlash2 stays `100%` VRAM resident). **PP (`Q2`)**: up to **`746.95 avg / 747.1 best tok/s`** (`pp1891` Plain) and **`260.75 tok/s`** (`code` `62` tok, DFlash2).
+  - **RX 6800 (`gfx1030`) DFlash2 (`Q2`)**: **`155.42 avg / 155.53 best tok/s`** (**`1.80×`** vs Upstream Plain `86.26`; **`2.96×`** vs Official Upstream `v0.2.28` MTP `52.52` in an end-to-end 16 GB comparison — *not a pure drafter-algorithm comparison*, since Upstream MTP uses `2,526 MiB` and spills `1.30 GiB` of experts to host RAM with `4,665–5,100` RAM reads/run while SpecPipe DFlash2 stays `100%` VRAM resident). **PP (`Q2`, `pp1891`)**: **`746.95 avg / 747.1 best tok/s`** (`Plain`, `2.53 s`) and **`739.65 avg / 742.8 best tok/s`** (`DFlash2` `--max-context 16384`, `STRATA_EMBED_VRAM=0` -> **`99.0%`** of Plain, `2.56 s`).
   - **Radeon Pro VII / Instinct MI50 (`gfx906`) DFlash2 (`Q2`)**: **`132.62 avg / 133.63 best tok/s`** @ Stock 190 W (**`110.89 / 111.75 tok/s`** @ 130 W SPPT cap) and **`395.80 tok/s`** (`pp1891`, `130 W`) — running **100% natively on Windows** where Official Upstream `v0.2.28` fails to detect `gfx906` at all.
 
 > **Prebuilt Release & One-Click Presets**: Grab [`strata-v0.1.0-alpha-win64-hip57-gfx906-gfx1030-q4_lite.zip`](https://github.com/tuandat3019/Strata-SpecPipe/releases/tag/v0.1.0-alpha), launch with [`presets/`](presets/README.md), and inspect every raw log in [`benchmarks/v0.1.0-alpha/`](benchmarks/v0.1.0-alpha/README.md).
@@ -124,26 +124,27 @@ Created and maintained by **[@tuandat3019](https://github.com/tuandat3019)** —
 
 ---
 
-### 3. Prompt Processing / Prefill (`PP tok/s`) Benchmarks (`Q4` Dual-GPU & `Q2` Single-GPU)
+### 3. Prompt Processing / Prefill (`PP tok/s`) Benchmarks (`pp1891` — `Q4` Dual-GPU & `Q2` Single-GPU)
 
-All Prompt Processing metrics are uncached (`0 reused + N read`) measured speeds stored in [`prefill_pp_summary.json`](benchmarks/v0.1.0-alpha/prefill_pp_summary.json):
+All Prompt Processing metrics below measure uncached (`0 reused + 1,891 read`) prefill on the `1,891`-token prompt (`pp1891`), stored in [`prefill_pp_summary.json`](benchmarks/v0.1.0-alpha/prefill_pp_summary.json):
 
 <p align="center">
   <img src="docs/assets/benchmark-prefill-pp.png" alt="Prompt Processing Prefill PP Speed Chart" width="100%">
 </p>
 
-| Setup & Quant | Mode / Build | `pp1891` (`1,891` tok) avg / best `tok/s` | `tech` (`97` tok) `tok/s` | `code` (`62` tok) `tok/s` | Key Takeaways |
-|---|---|---|---|---|---|
-| **Dual-GPU [`Q4` `Heretic Q4_K_M`]** | Upstream-Shape Serial (`cut=17`, `130 W`) | `662.55 / 663.0` | `—` | `—` | Sequential cut-17 baseline |
-| **Dual-GPU [`Q4` `Heretic Q4_K_M`]** | SpecPipe Serial (`cut=22`, RX 6800 Primary, `130 W`) | `771.20 / 771.7` | `—` | `—` | Primary-on-RX6800 `pp1891` baseline |
-| **Dual-GPU [`Q4` `Heretic Q4_K_M`]** | **SpecPipe `v0.1.0-alpha` (`130 W` SPPT Cap)** | `752.75 / 753.0` | `175.65` | `140.45` | `viet` (`78` tok): `149.50 tok/s` |
-| **Dual-GPU [`Q4` `Heretic Q4_K_M`]** | **SpecPipe `v0.1.0-alpha` (Stock `190 W` No-Cap)** | **`803.25 / 803.5`** | **`178.20`** | **`144.20`** | Fastest overall prefill; `viet` (`78` tok): `149.80 avg / 151.5 best` |
-| **RX 6800 [`Q2` `UD-IQ2_S`]** | Upstream `v0.2.28` / `0.1.73` Plain | `714.40 / 747.2` *(0.1.73)* | `115.00` *(v0.2.28)* | `185.65` *(v0.2.28)* | `0/0` blobs |
-| **RX 6800 [`Q2` `UD-IQ2_S`]** | Upstream `v0.2.28` MTP (`Q8_0`/`Q4_0`) | `—` | `10.95` | `136.75` | `97`-tok `tech` collapses to `11.0 tok/s` due to RAM expert spillover |
-| **RX 6800 [`Q2` `UD-IQ2_S`]** | **SpecPipe `v0.1.0-alpha` Plain** (`--spec 2`) | **`746.95 / 747.1`** | `98.35` | `218.05` | Fastest single-GPU long prefill (`2.53 s` for `1,891` tok, `0/0` blobs) |
-| **RX 6800 [`Q2` `UD-IQ2_S`]** | **SpecPipe `v0.1.0-alpha` DFlash2** (`cap=6`) | `177.10 / 177.3` | `102.85` | **`260.75`** | Fastest short `code` latency (`237.5 ms`), whereas `pp1891` uses Plain fast path best |
-| **Pro VII / MI50 [`Q2` `UD-IQ2_S`]** | **SpecPipe DFlash2 (`130 W` SPPT Cap)** | `395.25 / 396.7` | `10.70` | `183.75` | `pp1891` Plain matches (`395.80 tok/s`); 130 W throttles `97`-tok FP16 path |
-| **Pro VII / MI50 [`Q2` `UD-IQ2_S`]** | **SpecPipe DFlash2 (Stock `190 W` No-Cap)** | `—` | **`52.85`** | **`220.60`** | Stock `190 W` lifts `97`-tok `tech` prefill **`~4.9×`** (`10.7 -> 52.9 tok/s`) |
+| Setup & Quant | Mode / Build | `pp1891` avg / best `tok/s` | Wall Time | Key Takeaways (`0/0` blobs) |
+|---|---|---|---|---|
+| **Dual-GPU [`Q4` `Heretic Q4_K_M`]** | Upstream-Shape Serial (`cut=17`, `130 W`) | `662.55 / 663.0` | `2.85 s` | Sequential cut-17 baseline |
+| **Dual-GPU [`Q4` `Heretic Q4_K_M`]** | **SpecPipe `v0.1.0-alpha` DFlash2 (`130 W` SPPT Cap)** | `752.75 / 753.0` | `2.51 s` | `+13.6%` faster than cut-17 serial |
+| **Dual-GPU [`Q4` `Heretic Q4_K_M`]** | SpecPipe Serial (`cut=22`, RX 6800 Primary, `130 W`) | `771.20 / 771.7` | `2.45 s` | Primary-on-RX6800 serial baseline |
+| **Dual-GPU [`Q4` `Heretic Q4_K_M`]** | **SpecPipe `v0.1.0-alpha` DFlash2 (Stock `190 W` No-Cap)** | **`803.25 / 803.5`** | **`2.35 s`** | **`+21.2%`** faster vs cut-17 serial (fastest overall prefill) |
+| **RX 6800 [`Q2` `UD-IQ2_S`]** | Upstream `0.1.73` Plain | `714.40 / 747.2` | `2.65 s` | `0/0` blobs |
+| **RX 6800 [`Q2` `UD-IQ2_S`]** | **SpecPipe `v0.1.0-alpha` DFlash2** (`16K`, `STRATA_EMBED_VRAM=0`) | **`739.65 / 742.8`** | `2.56 s` | **`99.0%`** of Plain (`0/0` blobs; zero WDDM spill) |
+| **RX 6800 [`Q2` `UD-IQ2_S`]** | **SpecPipe `v0.1.0-alpha` Plain** (`--spec 2`) | **`746.95 / 747.1`** | **`2.53 s`** | Fastest single-GPU long prefill (`0/0` blobs) |
+| **Pro VII / MI50 [`Q2` `UD-IQ2_S`]** | **SpecPipe `v0.1.0-alpha` Plain** (`130 W` SPPT Cap) | `395.80 / 396.6` | `4.78 s` | `0/0` blobs (Upstream unsupported on Windows) |
+| **Pro VII / MI50 [`Q2` `UD-IQ2_S`]** | **SpecPipe `v0.1.0-alpha` DFlash2** (`130 W` SPPT Cap) | `395.25 / 396.7` | `4.78 s` | Matches MI50 Plain (`99.9%`, `0/0` blobs) |
+
+> **Windows 11 Display-GPU WDDM Tip (`RX 6800` 16 GB)**: On display-attached Windows 11 GPUs where DWM / desktop compositors hold `~365–420 MiB` VRAM, `--max-context 32768` + `STRATA_EMBED_VRAM=1` leaves only `~1.86 GiB` free after graph capture, causing WDDM spills during the `~1.5 GiB` FP16 prefill workspace (`177.1 tok/s`, or `73.3 tok/s` during active screen capture). Setting **`--max-context 16384` + `STRATA_EMBED_VRAM=0`** (now default in [`presets/amd-single-rx6800-dflash2.ps1`](presets/amd-single-rx6800-dflash2.ps1)) preserves `~2.33 GiB` free VRAM and achieves **`739.65 avg / 742.8 best tok/s`** (`99.0%` of Plain; `707.15 / 717.2` under heavy active capture, `0/0` blobs, verified `384/384 MATCH` parity vs Plain at `16K`). Dedicated headless cards without display load can still pass `-MaxContext 32768`.
 
 ---
 

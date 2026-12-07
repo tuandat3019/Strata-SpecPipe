@@ -30,7 +30,8 @@ param(
     [double]$SpecMinP = 0.10,
     [int]$SuffixDraft = 4,
     [int]$Prefill = 2048,
-    [int]$MaxContext = 32768,
+    # 16384 + STRATA_EMBED_VRAM=0 keeps ~2.33 GiB free VRAM on Windows 11 display GPUs (pass -MaxContext 32768 on headless cards)
+    [int]$MaxContext = 16384,
     [int]$VramReserveMib = 512,
     [int]$AdaptSwaps = 0,
     [switch]$NoDf2HeadQ4,
@@ -69,7 +70,9 @@ $presetEnv = [ordered]@{
     "STRATA_HEAD_ARGMAX_GRID" = "480"
     "STRATA_HEAD_FUSED_ARGMAX" = "1"
     "STRATA_HEAD_MIX_MULTI" = "1"
-    "STRATA_EMBED_VRAM" = "1"
+    # Keep token embeddings in host RAM (+273 MiB free VRAM -> ~2.2-2.4 GiB headroom)
+    # so 16 GB Windows 11 display GPUs avoid WDDM prefill paging while keeping 10,240/10,240 experts resident
+    "STRATA_EMBED_VRAM" = "0"
     "STRATA_GDN_SPLIT" = "1"
     "STRATA_GDN_W1" = "1"
     "STRATA_GDN_PAIR_QKVZ" = "1"
