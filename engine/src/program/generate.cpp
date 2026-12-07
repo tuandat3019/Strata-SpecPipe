@@ -3975,6 +3975,31 @@ int main(int argc, char** argv) {
 #endif
         break;
     }
+#if defined(_WIN32) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
+    // Windows HIP 5.7 WDDM PAL defaults GPU_MAX_HW_QUEUES=4. In single-GPU DFlash2 mode, DFlash2
+    // adds 2 non-blocking streams on top of the verifier's streams, forcing ROCclr to multiplex
+    // active hipGraphExec_t streams onto a shared PAL hardware queue and triggering palvirtual.cpp:408
+    // submit failures on full-model Wave32 windows (e.g. RX 6800). Raising the default to 8 ONLY
+    // for single-GPU DFlash2 (leaving --layer-split Dual-GPU at default 4 so cross-GPU hand-off
+    // stays untouched) gives every stream a dedicated PAL hardware queue (explicit env still wins).
+    if (std::getenv("GPU_MAX_HW_QUEUES") == nullptr) {
+        bool has_layer_split = false;
+        bool has_dflash2 = false;
+        for (int i = 1; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--layer-split" || arg == "--spec-pipe" ||
+                (arg == "--pipeline-windows" && i + 1 < argc && std::atoi(argv[i + 1]) > 0)) {
+                has_layer_split = true;
+            } else if (arg == "--draft-model" || (arg == "--draft" && i + 1 < argc && std::string(argv[i + 1]) == "dflash2")) {
+                has_dflash2 = true;
+            }
+        }
+        if (has_dflash2 && !has_layer_split) {
+            _putenv_s("GPU_MAX_HW_QUEUES", "8");
+            SetEnvironmentVariableA("GPU_MAX_HW_QUEUES", "8");
+        }
+    }
+#endif
     {   // --deterministic / STRATA_DETERMINISTIC=1: see g_deterministic above.  Nothing here runs without it.
         bool det = false;
         for (int i = 1; i < argc; ++i) if (std::string(argv[i]) == "--deterministic") det = true;
