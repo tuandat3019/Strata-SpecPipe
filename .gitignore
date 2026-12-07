@@ -127,3 +127,6 @@ node_modules/
 
 # scratch folder of local audit scripts (never committed)
 _tmp_audit/
+
+# Local research notes, upgrade scripts, and raw runs (never committed/pushed)
+/research/
