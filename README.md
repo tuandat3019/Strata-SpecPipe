@@ -178,3 +178,6 @@ Want to see your name here? Fork `Strata-SpecPipe`, test on your GPUs or contrib
 **Strata-SpecPipe** is distributed under the **[MIT License](LICENSE)**.
 
 Strata-SpecPipe is an independent fork derived from **[Niko1221/Strata](https://github.com/Niko1221/Strata)** (`Copyright (c) 2026 Niko1221 and the Strata contributors`, MIT License). The full original copyright notice and permission notice are preserved in [LICENSE](LICENSE). Strata-SpecPipe is developed and maintained independently and is not affiliated with or endorsed by the upstream Strata project.
+
+Copyright (c) 2026 Niko1221 and the Strata contributors
+Copyright (c) 2026 tuandat3019 and the Strata-SpecPipe contributors
