@@ -1,0 +1,718 @@
+{
+  "mode": "pr8124_mtp_4arm_ab_tech_code",
+  "exe": "<STRATA_EXE>",
+  "mtp_dir": "<MODEL_DIR>/mtp-rt",
+  "vocab_path": "<DATA_DIR>/draft_vocab_64k_clean_envi.bin",
+  "non_pr8124_off": {
+    "STRATA_DF2_SPLIT_PIPE": "0",
+    "STRATA_OSP_ALT_ROOTS": "0",
+    "STRATA_GDN_OUT_NORM_128": "0",
+    "STRATA_ONE_TOKEN_COMMIT": "0",
+    "STRATA_PL_COMMIT_SKIP": "0",
+    "STRATA_MTP_FUSED_CHAIN": "0",
+    "STRATA_PIPELINE_EAGER_K1": "0",
+    "STRATA_PIPELINE_DEFER_EXTEND": "0",
+    "STRATA_PIPELINE_CAP_K2": "0",
+    "STRATA_COMMIT_NO_FLUSH": "0",
+    "STRATA_DONE_SENTINEL": "0",
+    "STRATA_STAGE0_FLAG_DONE": "0",
+    "STRATA_STAGE1_SENTINEL_FAST": "0",
+    "STRATA_ASYNC_L1_SPIN": "0",
+    "STRATA_PIPELINE_ASYNC_L1_DEFER": "0",
+    "STRATA_PIPELINE_IDLE_PAUSE": "0",
+    "STRATA_OSP_MAPPED_R": "0",
+    "STRATA_OSP_LAUNCH_ORDER_V2": "0",
+    "STRATA_OSP_REWALK_FIX": "0",
+    "STRATA_OSP_EARLY_ABORT": "0",
+    "STRATA_PRESTAGE_AFTER_A": "0",
+    "STRATA_POLICY_SPEC_SEP": "0",
+    "STRATA_ASYNC_L1_COMMIT_FLUSH": "0",
+    "STRATA_PIPELINE_SNAP_OVERLAP": "0"
+  },
+  "loads": {
+    "pre": {
+      "label": "pre_pr8124_mtp_4arm_ab",
+      "gpu_116c1_3d_pct": null,
+      "gpu_12b9e_vram_mib": null,
+      "gpu_12b9e_max_pct": null,
+      "cpu_pct": 4.1,
+      "sunshine_gpu_sum_pct": 0,
+      "gpu_116c1_vram_mib": null,
+      "gpu_12b9e_vid_pct": null,
+      "sunshine_gpu_max_pct": 0,
+      "sunshine_vram_mib": 304,
+      "gpu_12b9e_3d_pct": null,
+      "gpu_116c1_vid_pct": null,
+      "gpu_116c1_max_pct": null
+    },
+    "post": {
+      "label": "post_pr8124_mtp_4arm_ab",
+      "gpu_116c1_3d_pct": null,
+      "gpu_12b9e_vram_mib": null,
+      "gpu_12b9e_max_pct": null,
+      "cpu_pct": 6.3,
+      "sunshine_gpu_sum_pct": 21.2,
+      "gpu_116c1_vram_mib": null,
+      "gpu_12b9e_vid_pct": null,
+      "sunshine_gpu_max_pct": 17.1,
+      "sunshine_vram_mib": 355.2,
+      "gpu_12b9e_3d_pct": null,
+      "gpu_116c1_vid_pct": null,
+      "gpu_116c1_max_pct": null
+    }
+  },
+  "arms": {
+    "arm1_mtp_pw0_serial": {
+      "pipeline_windows": 0,
+      "patch": {
+        "STRATA_SPLIT_OVERLAP": "0",
+        "STRATA_MTP_STAGE0": "0",
+        "STRATA_OSP_COHERENT_FLAGS": "0",
+        "STRATA_COHERENT_SPIN_BACKOFF": "0",
+        "STRATA_OSP_PREFIX_BRANCH": "0",
+        "STRATA_OSP_BONUS_UNDO_SKIP": "0",
+        "STRATA_PIPELINE_ASYNC_L1": "0",
+        "STRATA_PIPELINE_HIGH_PRIO": "0"
+      },
+      "ok": false,
+      "timeouts": 0,
+      "mean_tc": 0.0,
+      "med_tc": 0.0,
+      "tech": {
+        "name": "pr8124_mtp_arm1_mtp_pw0_serial_tech",
+        "prompt": "bench_prompt.txt",
+        "prompt_tag": "tech",
+        "pipeline_windows": 0,
+        "error": "Engine ERR on warmup: ERR mtp prefill: out of memory",
+        "runs": 3,
+        "run_tps": [],
+        "avg_decode_tps": 0.0,
+        "median_decode_tps": 0.0,
+        "best_decode_tps": 0.0,
+        "accept_rate": 0.0,
+        "accepted": 0,
+        "offered": 0,
+        "vs_ref": "NONE",
+        "all_diffs": [],
+        "all_eq": false,
+        "blobs": [
+          "?",
+          "?",
+          "?"
+        ],
+        "gen_lens": [],
+        "timing": {},
+        "pipe_stats": {
+          "fresh_w": null,
+          "fresh_ms": null,
+          "fresh_tok": null,
+          "spec_w": null,
+          "spec_ms": null,
+          "spec_tok": null,
+          "on_path": null,
+          "rollbacks": null,
+          "below_gate": null,
+          "df2_dev": null,
+          "df2_ms_round": null,
+          "chains": null,
+          "df2_rounds": null
+        },
+        "mtp_lines": [
+          "strata mtp: STRATA_MTP_Q4_EXPERTS=1: 256 experts as Q4_0/Q4_0 (432.0 MiB, was 816.0)",
+          "strata mtp: draft layer loaded (native Q4_0/Q4_0), 510 MiB of VRAM (experts 432, dense 65), files read in 1.93 s (257 MiB/s)",
+          "strata serve: layer split: 100% of the experts resident, the prompt path's streamed ring 96 slots",
+          "strata serve: layer split: layers 0-21 (CUDA1), 22-39 (CUDA0), one hand-off per window",
+          "strata mtp: draft head over 65536 tokens (105.0 MiB)",
+          "strata mtp: --mtp-q4: draft head over 65536 tokens as Q4_0 (72.0 MiB read per step, was 105.0)"
+        ],
+        "err_lines": [
+          "strata serve: mtp prefill: out of memory"
+        ],
+        "bad_lines": [],
+        "timeout_lines": [],
+        "wddm_timeouts": 0,
+        "lossless": false,
+        "host_load": {
+          "cpu_pre": 6.8,
+          "cpu_post": 8.6,
+          "ram_pre_gib": 22.39
+        },
+        "stderr_log": "<LOG_DIR>/pr8124_mtp_arm1_mtp_pw0_serial_tech.stderr.log"
+      },
+      "code": {
+        "name": "pr8124_mtp_arm1_mtp_pw0_serial_code",
+        "prompt": "bench_prompt_code.txt",
+        "prompt_tag": "code",
+        "pipeline_windows": 0,
+        "error": "Engine ERR on warmup: ERR mtp prefill: out of memory",
+        "runs": 3,
+        "run_tps": [],
+        "avg_decode_tps": 0.0,
+        "median_decode_tps": 0.0,
+        "best_decode_tps": 0.0,
+        "accept_rate": 0.0,
+        "accepted": 0,
+        "offered": 0,
+        "vs_ref": "NONE",
+        "all_diffs": [],
+        "all_eq": false,
+        "blobs": [
+          "?",
+          "?",
+          "?"
+        ],
+        "gen_lens": [],
+        "timing": {},
+        "pipe_stats": {
+          "fresh_w": null,
+          "fresh_ms": null,
+          "fresh_tok": null,
+          "spec_w": null,
+          "spec_ms": null,
+          "spec_tok": null,
+          "on_path": null,
+          "rollbacks": null,
+          "below_gate": null,
+          "df2_dev": null,
+          "df2_ms_round": null,
+          "chains": null,
+          "df2_rounds": null
+        },
+        "mtp_lines": [
+          "strata mtp: STRATA_MTP_Q4_EXPERTS=1: 256 experts as Q4_0/Q4_0 (432.0 MiB, was 816.0)",
+          "strata mtp: draft layer loaded (native Q4_0/Q4_0), 510 MiB of VRAM (experts 432, dense 65), files read in 1.67 s (297 MiB/s)",
+          "strata serve: layer split: 100% of the experts resident, the prompt path's streamed ring 96 slots",
+          "strata serve: layer split: layers 0-21 (CUDA1), 22-39 (CUDA0), one hand-off per window",
+          "strata mtp: draft head over 65536 tokens (105.0 MiB)",
+          "strata mtp: --mtp-q4: draft head over 65536 tokens as Q4_0 (72.0 MiB read per step, was 105.0)"
+        ],
+        "err_lines": [
+          "strata serve: mtp prefill: out of memory"
+        ],
+        "bad_lines": [],
+        "timeout_lines": [],
+        "wddm_timeouts": 0,
+        "lossless": false,
+        "host_load": {
+          "cpu_pre": 6.5,
+          "cpu_post": 21.0,
+          "ram_pre_gib": 22.34
+        },
+        "stderr_log": "<LOG_DIR>/pr8124_mtp_arm1_mtp_pw0_serial_code.stderr.log"
+      }
+    },
+    "arm2_mtp_pw2_upstream": {
+      "pipeline_windows": 2,
+      "patch": {
+        "STRATA_SPLIT_OVERLAP": "0",
+        "STRATA_MTP_STAGE0": "0",
+        "STRATA_OSP_COHERENT_FLAGS": "0",
+        "STRATA_COHERENT_SPIN_BACKOFF": "0",
+        "STRATA_OSP_PREFIX_BRANCH": "0",
+        "STRATA_OSP_BONUS_UNDO_SKIP": "0",
+        "STRATA_PIPELINE_ASYNC_L1": "0",
+        "STRATA_PIPELINE_HIGH_PRIO": "0"
+      },
+      "ok": false,
+      "timeouts": 0,
+      "mean_tc": 0.0,
+      "med_tc": 0.0,
+      "tech": {
+        "name": "pr8124_mtp_arm2_mtp_pw2_upstream_tech",
+        "prompt": "bench_prompt.txt",
+        "prompt_tag": "tech",
+        "pipeline_windows": 2,
+        "error": "Engine ERR on warmup: ERR mtp prefill: out of memory",
+        "runs": 3,
+        "run_tps": [],
+        "avg_decode_tps": 0.0,
+        "median_decode_tps": 0.0,
+        "best_decode_tps": 0.0,
+        "accept_rate": 0.0,
+        "accepted": 0,
+        "offered": 0,
+        "vs_ref": "NONE",
+        "all_diffs": [],
+        "all_eq": false,
+        "blobs": [
+          "?",
+          "?",
+          "?"
+        ],
+        "gen_lens": [],
+        "timing": {},
+        "pipe_stats": {
+          "fresh_w": null,
+          "fresh_ms": null,
+          "fresh_tok": null,
+          "spec_w": null,
+          "spec_ms": null,
+          "spec_tok": null,
+          "on_path": null,
+          "rollbacks": null,
+          "below_gate": null,
+          "df2_dev": null,
+          "df2_ms_round": null,
+          "chains": null,
+          "df2_rounds": null
+        },
+        "mtp_lines": [
+          "strata mtp: STRATA_MTP_Q4_EXPERTS=1: 256 experts as Q4_0/Q4_0 (432.0 MiB, was 816.0)",
+          "strata mtp: draft layer loaded (native Q4_0/Q4_0), 512 MiB of VRAM (experts 432, dense 65), files read in 1.75 s (284 MiB/s)",
+          "strata serve: layer split: 100% of the experts resident, the prompt path's streamed ring 96 slots",
+          "strata serve: layer split: layers 0-21 (CUDA1), 22-39 (CUDA0), one hand-off per window",
+          "strata mtp: draft head over 65536 tokens (105.0 MiB)",
+          "strata mtp: --mtp-q4: draft head over 65536 tokens as Q4_0 (72.0 MiB read per step, was 105.0)",
+          "strata serve: --pipeline-windows 2: two verifiers per stage, 2 stages overlap across windows (decode too; the GDN snapshot on the critical path)"
+        ],
+        "err_lines": [
+          "strata serve: mtp prefill: out of memory"
+        ],
+        "bad_lines": [],
+        "timeout_lines": [],
+        "wddm_timeouts": 0,
+        "lossless": false,
+        "host_load": {
+          "cpu_pre": 4.0,
+          "cpu_post": 22.4,
+          "ram_pre_gib": 22.31
+        },
+        "stderr_log": "<LOG_DIR>/pr8124_mtp_arm2_mtp_pw2_upstream_tech.stderr.log"
+      },
+      "code": {
+        "name": "pr8124_mtp_arm2_mtp_pw2_upstream_code",
+        "prompt": "bench_prompt_code.txt",
+        "prompt_tag": "code",
+        "pipeline_windows": 2,
+        "error": "Engine ERR on warmup: ERR mtp prefill: out of memory",
+        "runs": 3,
+        "run_tps": [],
+        "avg_decode_tps": 0.0,
+        "median_decode_tps": 0.0,
+        "best_decode_tps": 0.0,
+        "accept_rate": 0.0,
+        "accepted": 0,
+        "offered": 0,
+        "vs_ref": "NONE",
+        "all_diffs": [],
+        "all_eq": false,
+        "blobs": [
+          "?",
+          "?",
+          "?"
+        ],
+        "gen_lens": [],
+        "timing": {},
+        "pipe_stats": {
+          "fresh_w": null,
+          "fresh_ms": null,
+          "fresh_tok": null,
+          "spec_w": null,
+          "spec_ms": null,
+          "spec_tok": null,
+          "on_path": null,
+          "rollbacks": null,
+          "below_gate": null,
+          "df2_dev": null,
+          "df2_ms_round": null,
+          "chains": null,
+          "df2_rounds": null
+        },
+        "mtp_lines": [
+          "strata mtp: STRATA_MTP_Q4_EXPERTS=1: 256 experts as Q4_0/Q4_0 (432.0 MiB, was 816.0)",
+          "strata mtp: draft layer loaded (native Q4_0/Q4_0), 512 MiB of VRAM (experts 432, dense 65), files read in 1.73 s (286 MiB/s)",
+          "strata serve: layer split: 100% of the experts resident, the prompt path's streamed ring 96 slots",
+          "strata serve: layer split: layers 0-21 (CUDA1), 22-39 (CUDA0), one hand-off per window",
+          "strata mtp: draft head over 65536 tokens (105.0 MiB)",
+          "strata mtp: --mtp-q4: draft head over 65536 tokens as Q4_0 (72.0 MiB read per step, was 105.0)",
+          "strata serve: --pipeline-windows 2: two verifiers per stage, 2 stages overlap across windows (decode too; the GDN snapshot on the critical path)"
+        ],
+        "err_lines": [
+          "strata serve: mtp prefill: out of memory"
+        ],
+        "bad_lines": [],
+        "timeout_lines": [],
+        "wddm_timeouts": 0,
+        "lossless": false,
+        "host_load": {
+          "cpu_pre": 21.4,
+          "cpu_post": 24.7,
+          "ram_pre_gib": 22.31
+        },
+        "stderr_log": "<LOG_DIR>/pr8124_mtp_arm2_mtp_pw2_upstream_code.stderr.log"
+      }
+    },
+    "arm3_mtp_pw2_stage0_noovl": {
+      "pipeline_windows": 2,
+      "patch": {
+        "STRATA_SPLIT_OVERLAP": "0",
+        "STRATA_MTP_STAGE0": "1",
+        "STRATA_OSP_COHERENT_FLAGS": "0",
+        "STRATA_COHERENT_SPIN_BACKOFF": "0",
+        "STRATA_OSP_PREFIX_BRANCH": "0",
+        "STRATA_OSP_BONUS_UNDO_SKIP": "0",
+        "STRATA_PIPELINE_ASYNC_L1": "0",
+        "STRATA_PIPELINE_HIGH_PRIO": "0"
+      },
+      "ok": true,
+      "timeouts": 0,
+      "mean_tc": 127.993,
+      "med_tc": 127.9,
+      "tech": {
+        "name": "pr8124_mtp_arm3_mtp_pw2_stage0_noovl_tech",
+        "prompt": "bench_prompt.txt",
+        "prompt_tag": "tech",
+        "pipeline_windows": 2,
+        "error": null,
+        "runs": 3,
+        "run_tps": [
+          133.065,
+          134.027,
+          133.542
+        ],
+        "avg_decode_tps": 133.545,
+        "median_decode_tps": 133.542,
+        "best_decode_tps": 134.027,
+        "accept_rate": 0.8118,
+        "accepted": 453,
+        "offered": 558,
+        "vs_ref": "MATCH",
+        "all_diffs": [
+          "MATCH",
+          "MATCH",
+          "MATCH"
+        ],
+        "all_eq": true,
+        "blobs": [
+          "0/0",
+          "0/0",
+          "0/0"
+        ],
+        "gen_lens": [
+          384,
+          384,
+          384
+        ],
+        "timing": {
+          "windows": 233.0,
+          "avg_t": 1.8,
+          "tok_win": 1.65,
+          "win_ms": 12.32,
+          "verify_ms": 12.32,
+          "commit_ms": 0.0,
+          "draft_ms": 0.0
+        },
+        "pipe_stats": {
+          "fresh_w": 134.0,
+          "fresh_ms": 16.0,
+          "fresh_tok": 1.87,
+          "spec_w": 99.0,
+          "spec_ms": 7.33,
+          "spec_tok": 1.35,
+          "on_path": 99.0,
+          "rollbacks": 59.0,
+          "below_gate": 74.0,
+          "df2_dev": null,
+          "df2_ms_round": null,
+          "chains": 232.0,
+          "df2_rounds": null
+        },
+        "mtp_lines": [
+          "strata mtp: STRATA_MTP_Q4_EXPERTS=1: 256 experts as Q4_0/Q4_0 (432.0 MiB, was 816.0)",
+          "strata mtp: draft layer loaded (native Q4_0/Q4_0), 512 MiB of VRAM (experts 432, dense 65), files read in 1.76 s (282 MiB/s)",
+          "strata serve: layer split: 100% of the experts resident, the prompt path's streamed ring 96 slots",
+          "strata serve: layer split: layers 0-21 (CUDA1), 22-39 (CUDA0), one hand-off per window",
+          "strata mtp: draft head over 65536 tokens (105.0 MiB)",
+          "strata mtp: --mtp-q4: draft head over 65536 tokens as Q4_0 (72.0 MiB read per step, was 105.0)",
+          "strata serve: --pipeline-windows 2: two verifiers per stage, 2 stages overlap across windows (decode too; the GDN snapshot on the critical path)"
+        ],
+        "err_lines": [],
+        "bad_lines": [],
+        "timeout_lines": [],
+        "wddm_timeouts": 0,
+        "lossless": true,
+        "host_load": {
+          "cpu_pre": 7.7,
+          "cpu_post": 9.7,
+          "ram_pre_gib": 22.71
+        },
+        "stderr_log": "<LOG_DIR>/pr8124_mtp_arm3_mtp_pw2_stage0_noovl_tech.stderr.log"
+      },
+      "code": {
+        "name": "pr8124_mtp_arm3_mtp_pw2_stage0_noovl_code",
+        "prompt": "bench_prompt_code.txt",
+        "prompt_tag": "code",
+        "pipeline_windows": 2,
+        "error": null,
+        "runs": 3,
+        "run_tps": [
+          122.258,
+          121.94,
+          123.128
+        ],
+        "avg_decode_tps": 122.442,
+        "median_decode_tps": 122.258,
+        "best_decode_tps": 123.128,
+        "accept_rate": 0.7785,
+        "accepted": 369,
+        "offered": 474,
+        "vs_ref": "MATCH",
+        "all_diffs": [
+          "MATCH",
+          "MATCH",
+          "MATCH"
+        ],
+        "all_eq": true,
+        "blobs": [
+          "0/0",
+          "0/0",
+          "0/0"
+        ],
+        "gen_lens": [
+          384,
+          384,
+          384
+        ],
+        "timing": {
+          "windows": 261.0,
+          "avg_t": 1.61,
+          "tok_win": 1.47,
+          "win_ms": 12.01,
+          "verify_ms": 12.01,
+          "commit_ms": 0.0,
+          "draft_ms": 0.0
+        },
+        "pipe_stats": {
+          "fresh_w": 140.0,
+          "fresh_ms": 16.02,
+          "fresh_tok": 1.62,
+          "spec_w": 121.0,
+          "spec_ms": 7.35,
+          "spec_tok": 1.3,
+          "on_path": 121.0,
+          "rollbacks": 87.0,
+          "below_gate": 52.0,
+          "df2_dev": null,
+          "df2_ms_round": null,
+          "chains": 260.0,
+          "df2_rounds": null
+        },
+        "mtp_lines": [
+          "strata mtp: STRATA_MTP_Q4_EXPERTS=1: 256 experts as Q4_0/Q4_0 (432.0 MiB, was 816.0)",
+          "strata mtp: draft layer loaded (native Q4_0/Q4_0), 512 MiB of VRAM (experts 432, dense 65), files read in 1.76 s (282 MiB/s)",
+          "strata serve: layer split: 100% of the experts resident, the prompt path's streamed ring 96 slots",
+          "strata serve: layer split: layers 0-21 (CUDA1), 22-39 (CUDA0), one hand-off per window",
+          "strata mtp: draft head over 65536 tokens (105.0 MiB)",
+          "strata mtp: --mtp-q4: draft head over 65536 tokens as Q4_0 (72.0 MiB read per step, was 105.0)",
+          "strata serve: --pipeline-windows 2: two verifiers per stage, 2 stages overlap across windows (decode too; the GDN snapshot on the critical path)"
+        ],
+        "err_lines": [],
+        "bad_lines": [],
+        "timeout_lines": [],
+        "wddm_timeouts": 0,
+        "lossless": true,
+        "host_load": {
+          "cpu_pre": 21.5,
+          "cpu_post": 8.8,
+          "ram_pre_gib": 22.64
+        },
+        "stderr_log": "<LOG_DIR>/pr8124_mtp_arm3_mtp_pw2_stage0_noovl_code.stderr.log"
+      }
+    },
+    "arm4_mtp_pw2_osp_coh": {
+      "pipeline_windows": 2,
+      "patch": {
+        "STRATA_SPLIT_OVERLAP": "1",
+        "STRATA_MTP_STAGE0": "1",
+        "STRATA_OSP_COHERENT_FLAGS": "1",
+        "STRATA_COHERENT_SPIN_BACKOFF": "1",
+        "STRATA_OSP_PREFIX_BRANCH": "1",
+        "STRATA_OSP_BONUS_UNDO_SKIP": "1",
+        "STRATA_PIPELINE_ASYNC_L1": "1",
+        "STRATA_PIPELINE_HIGH_PRIO": "1"
+      },
+      "ok": true,
+      "timeouts": 0,
+      "mean_tc": 142.515,
+      "med_tc": 142.712,
+      "tech": {
+        "name": "pr8124_mtp_arm4_mtp_pw2_osp_coh_tech",
+        "prompt": "bench_prompt.txt",
+        "prompt_tag": "tech",
+        "pipeline_windows": 2,
+        "error": null,
+        "runs": 3,
+        "run_tps": [
+          146.286,
+          146.475,
+          146.969
+        ],
+        "avg_decode_tps": 146.577,
+        "median_decode_tps": 146.475,
+        "best_decode_tps": 146.969,
+        "accept_rate": 0.8268,
+        "accepted": 444,
+        "offered": 537,
+        "vs_ref": "MATCH",
+        "all_diffs": [
+          "MATCH",
+          "MATCH",
+          "MATCH"
+        ],
+        "all_eq": true,
+        "blobs": [
+          "0/0",
+          "0/0",
+          "0/0"
+        ],
+        "gen_lens": [
+          384,
+          384,
+          384
+        ],
+        "timing": {
+          "windows": 236.0,
+          "avg_t": 1.76,
+          "tok_win": 1.63,
+          "win_ms": 11.09,
+          "verify_ms": 11.09,
+          "commit_ms": 0.0,
+          "draft_ms": 0.0
+        },
+        "pipe_stats": {
+          "fresh_w": 121.0,
+          "fresh_ms": 14.91,
+          "fresh_tok": 1.88,
+          "spec_w": 115.0,
+          "spec_ms": 7.06,
+          "spec_tok": 1.36,
+          "on_path": 115.0,
+          "rollbacks": 60.0,
+          "below_gate": 60.0,
+          "df2_dev": null,
+          "df2_ms_round": null,
+          "chains": 235.0,
+          "df2_rounds": null
+        },
+        "mtp_lines": [
+          "strata mtp: STRATA_MTP_Q4_EXPERTS=1: 256 experts as Q4_0/Q4_0 (432.0 MiB, was 816.0)",
+          "strata mtp: draft layer loaded (native Q4_0/Q4_0), 512 MiB of VRAM (experts 432, dense 65), files read in 1.75 s (284 MiB/s)",
+          "strata serve: layer split: 100% of the experts resident, the prompt path's streamed ring 96 slots",
+          "strata serve: --pipeline-windows: Stage 0 stream high priority enabled (hi=-1, lo=1)",
+          "strata serve: --pipeline-windows: Stage 1 stream high priority enabled (hi=-1, lo=1)",
+          "strata serve: layer split: layers 0-21 (CUDA1), 22-39 (CUDA0), one hand-off per window (overlapped: STRATA_SPLIT_OVERLAP=1)",
+          "strata serve: --pipeline-windows 2: overlapped speculative pipeline enabled (2-parity hand-off across 2 stages, STRATA_SPLIT_OVERLAP=1; AsyncL1=on [env], high_prio=on [env], Stage-0 MTP)",
+          "strata mtp: draft head over 65536 tokens (105.0 MiB)",
+          "strata mtp: --mtp-q4: draft head over 65536 tokens as Q4_0 (72.0 MiB read per step, was 105.0)",
+          "strata serve: --pipeline-windows 2: two verifiers per stage, 2 stages overlap across windows (decode too; the GDN snapshot on the critical path)"
+        ],
+        "err_lines": [],
+        "bad_lines": [],
+        "timeout_lines": [],
+        "wddm_timeouts": 0,
+        "lossless": true,
+        "host_load": {
+          "cpu_pre": 5.2,
+          "cpu_post": 7.7,
+          "ram_pre_gib": 22.76
+        },
+        "stderr_log": "<LOG_DIR>/pr8124_mtp_arm4_mtp_pw2_osp_coh_tech.stderr.log"
+      },
+      "code": {
+        "name": "pr8124_mtp_arm4_mtp_pw2_osp_coh_code",
+        "prompt": "bench_prompt_code.txt",
+        "prompt_tag": "code",
+        "pipeline_windows": 2,
+        "error": null,
+        "runs": 3,
+        "run_tps": [
+          138.949,
+          138.964,
+          137.447
+        ],
+        "avg_decode_tps": 138.453,
+        "median_decode_tps": 138.949,
+        "best_decode_tps": 138.964,
+        "accept_rate": 0.7727,
+        "accepted": 357,
+        "offered": 462,
+        "vs_ref": "MATCH",
+        "all_diffs": [
+          "MATCH",
+          "MATCH",
+          "MATCH"
+        ],
+        "all_eq": true,
+        "blobs": [
+          "0/0",
+          "0/0",
+          "0/0"
+        ],
+        "gen_lens": [
+          384,
+          384,
+          384
+        ],
+        "timing": {
+          "windows": 265.0,
+          "avg_t": 1.58,
+          "tok_win": 1.45,
+          "win_ms": 10.48,
+          "verify_ms": 10.48,
+          "commit_ms": 0.0,
+          "draft_ms": 0.0
+        },
+        "pipe_stats": {
+          "fresh_w": 122.0,
+          "fresh_ms": 14.54,
+          "fresh_tok": 1.59,
+          "spec_w": 143.0,
+          "spec_ms": 7.0,
+          "spec_tok": 1.33,
+          "on_path": 143.0,
+          "rollbacks": 88.0,
+          "below_gate": 33.0,
+          "df2_dev": null,
+          "df2_ms_round": null,
+          "chains": 264.0,
+          "df2_rounds": null
+        },
+        "mtp_lines": [
+          "strata mtp: STRATA_MTP_Q4_EXPERTS=1: 256 experts as Q4_0/Q4_0 (432.0 MiB, was 816.0)",
+          "strata mtp: draft layer loaded (native Q4_0/Q4_0), 512 MiB of VRAM (experts 432, dense 65), files read in 1.75 s (283 MiB/s)",
+          "strata serve: layer split: 100% of the experts resident, the prompt path's streamed ring 96 slots",
+          "strata serve: --pipeline-windows: Stage 0 stream high priority enabled (hi=-1, lo=1)",
+          "strata serve: --pipeline-windows: Stage 1 stream high priority enabled (hi=-1, lo=1)",
+          "strata serve: layer split: layers 0-21 (CUDA1), 22-39 (CUDA0), one hand-off per window (overlapped: STRATA_SPLIT_OVERLAP=1)",
+          "strata serve: --pipeline-windows 2: overlapped speculative pipeline enabled (2-parity hand-off across 2 stages, STRATA_SPLIT_OVERLAP=1; AsyncL1=on [env], high_prio=on [env], Stage-0 MTP)",
+          "strata mtp: draft head over 65536 tokens (105.0 MiB)",
+          "strata mtp: --mtp-q4: draft head over 65536 tokens as Q4_0 (72.0 MiB read per step, was 105.0)",
+          "strata serve: --pipeline-windows 2: two verifiers per stage, 2 stages overlap across windows (decode too; the GDN snapshot on the critical path)"
+        ],
+        "err_lines": [],
+        "bad_lines": [],
+        "timeout_lines": [],
+        "wddm_timeouts": 0,
+        "lossless": true,
+        "host_load": {
+          "cpu_pre": 12.9,
+          "cpu_post": 6.6,
+          "ram_pre_gib": 22.88
+        },
+        "stderr_log": "<LOG_DIR>/pr8124_mtp_arm4_mtp_pw2_osp_coh_code.stderr.log"
+      }
+    }
+  },
+  "comparison": {
+    "arm1_pw0_serial_mean_tc": 0.0,
+    "arm2_pw2_upstream_mean_tc": 0.0,
+    "arm3_pw2_stage0_noovl_mean_tc": 127.993,
+    "arm4_pw2_osp_coh_mean_tc": 142.515,
+    "delta_arm4_vs_arm1_tps": 142.515,
+    "delta_arm4_vs_arm1_pct": 0.0,
+    "delta_arm4_vs_arm2_tps": 142.515,
+    "delta_arm4_vs_arm2_pct": 0.0,
+    "delta_arm4_vs_arm3_tps": 14.522,
+    "delta_arm4_vs_arm3_pct": 11.35
+  }
+}

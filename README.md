@@ -96,7 +96,18 @@ Created and maintained by **[@tuandat3019](https://github.com/tuandat3019)** —
 
 </details>
 
-#### Wave 5.0 Coherent Hand-off, `--mtp` OSP A/B & Upstream PR Coordination ([Issue #8898](https://github.com/Niko1221/Strata/issues/8898))
+#### Wave 5.0 Coherent Hand-off, `--mtp` OSP A/B & Upstream PR Coordination ([`benchmarks/wave5/`](benchmarks/wave5/README.md) · [Issue #8898](https://github.com/Niko1221/Strata/issues/8898))
+
+- **Wave 4.11b vs Wave 5.0 (`Q4` `Heretic Q4_K_M`, `--layer-split 22`, Stage-0 DFlash2)**:
+
+| Wave / Config | Power Cap | `tech` (avg / best) | `code` (avg / best) | `long` (avg / best) | `viet` (avg / best) | 4-Prompt Mean | Notes |
+|---|---|---|---|---|---|---|---|
+| **Wave 4.11b (`72k_code_envi`)** | `130 W` | `175.41 / 176.36` | `163.79 / 163.98` | `145.70 / 145.93` | `146.62 / 147.14` | `157.88 / 158.35` | Previous `v0.1.0-alpha` balanced baseline |
+| **Wave 4.11b (`72k_code_envi`)** | `Stock 190 W` | `180.20 / 180.78` | `168.32 / 168.49` | `148.20 / 148.99` | `148.78 / 148.80` | `161.37 / 161.76` | Uncapped MI50 (`tech`-tuned `64k_envi`: `181.79 / 182.15`) |
+| **Wave 5.0 Showdown (`64k_clean_envi`)** | **`130 W`** | `174.39 / 175.78` | **`168.97 / 169.60`** | **`154.99 / 155.16`** | **`149.61 / 150.83`** | **`161.99 / 162.84`** | **`+4.11`** vs Wave 4.11b `130 W`; beats `Stock 190 W` 4p (`161.37`) while still capped at `130 W` |
+| **Wave 5.0 Coherent (`64k_clean_envi`)** | **`130 W`** | `172.53 / 173.45` *(cert10 peak `177.11`)* | `167.67 / 168.80` *(cert5 peak `169.15`)* | `153.23 / 153.47` | `148.32 / 149.59` | **`160.44 / 161.33`** | Default in [`amd-hetero-dflash2-64k.ps1`](presets/amd-hetero-dflash2-64k.ps1); `+2.56` vs Wave 4.11b `130 W`, `0` retries |
+
+*(Note: Wave 5.0 has not yet been re-benchmarked uncapped at Stock `190 W`. Updated launch presets: [`amd-hetero-dflash2-64k.ps1`](presets/amd-hetero-dflash2-64k.ps1), [`amd-hetero-dflash2.sh`](presets/amd-hetero-dflash2.sh), and [`amd-specpipe-mtp.ps1`](presets/amd-specpipe-mtp.ps1).)*
 
 - **Coherent Hand-off Flags & Monotonic Generation Counters (`STRATA_OSP_COHERENT_FLAGS=1`, `STRATA_COHERENT_SPIN_BACKOFF=1`)**: Fixes uncached mapped-flag stale reads under Windows WDDM overlapped windows (`COHERENT_FLAGS=0` failed `@106` `25!=466` at `157.141 tok/s` on `tech+long` -> `3/3 MATCH` at **`162.740 tok/s`**, `+5.599 tok/s`, `0` retries).
 - **Direct PR `#8124` `--mtp` A/B (`--layer-split 22`, `--mtp --mtp-q4 head --spec 2 --spec-min-p 0.50`, `runs=3`, non-`#8124` research pipeline flags forced `0`, `0%` display encoder)**:

@@ -1,6 +1,6 @@
-# AMD Multi-GPU & Single-GPU Launch Presets (`v0.1.0-alpha`)
+# AMD Multi-GPU & Single-GPU Launch Presets (`Wave 5.0` & `v0.1.0-alpha`)
 
-Ready-to-use launcher scripts bundling the verified **Strata-SpecPipe `v0.1.0-alpha`** environment (`STRATA_*`) so AMD users can launch without manually configuring 100–200+ variables.
+Ready-to-use launcher scripts bundling verified **Strata-SpecPipe `Wave 5.0 Coherent`** and **`v0.1.0-alpha`** environments (`STRATA_*`) so AMD users can launch without manually configuring 100–200+ variables.
 
 > **Important (Windows 11 + Storage)**: Always place GGUF shards, `pack/`, `--ple-gguf`, and draft models on an **NVMe SSD**. Streaming PLE / expert weights from mechanical HDD stalls decode throughput dramatically.
 
@@ -10,10 +10,10 @@ Ready-to-use launcher scripts bundling the verified **Strata-SpecPipe `v0.1.0-al
 
 | Preset | Platform | Config Focus | Reference Performance (`gfx906` + `gfx1030`, `384/384 MATCH`) |
 |---|---|---|---|
-| [`amd-hetero-dflash2-64k.ps1`](amd-hetero-dflash2-64k.ps1) | Windows PowerShell 5.1+ | Peak speed (`64k_envi` vocab, `K=22` Stage-0 DFlash2) | **130 W cap**: `177.97 / 178.22 tok/s` (`tech`)<br>**Stock 190 W**: **`181.79 / 182.15 tok/s`** (`tech`) |
-| [`amd-hetero-dflash2-72k-code.ps1`](amd-hetero-dflash2-72k-code.ps1) | Windows PowerShell 5.1+ | Balanced 4-prompt + coding (`72k_code_envi` vocab) | **130 W cap**: `157.88` 4-prompt mean (`code`: `163.79`)<br>**Stock 190 W**: **`161.37` 4-prompt mean** (`tech`: `180.20`, `code`: `168.32`) |
-| [`amd-hetero-dflash2.sh`](amd-hetero-dflash2.sh) | Linux Bash (ROCm) | Equivalent Stage-0 DFlash2 split-pipe environment | Same verified `STRATA_*` env vars (`CUT=22`, `DRY_RUN=1` preview) |
-| [`amd-specpipe-mtp.ps1`](amd-specpipe-mtp.ps1) | Windows PowerShell 5.1+ | Simpler `--spec-pipe` setup with MTP (`iq4_nl`) | Uses built-in `--spec-pipe` defaults + `STRATA_PRIMARY_DEVICE` |
+| [`amd-hetero-dflash2-64k.ps1`](amd-hetero-dflash2-64k.ps1) | Windows PowerShell 5.1+ | **Wave 5.0 Coherent Champion** (`64k_clean_envi`, `K=22` Stage-0 DFlash2) | **Wave 5.0 (130 W cap)**: **`160.44`** coherent / **`161.99`** showdown 4p mean (`tech` `172.53` / `177.11` cert10 peak, `code` `167.67`)<br>**v0.1.0-alpha ref**: **130 W** `177.97 / 178.22` (`tech`), **Stock 190 W** **`181.79 / 182.15`** (`tech`) / `161.37` (4p) |
+| [`amd-hetero-dflash2-72k-code.ps1`](amd-hetero-dflash2-72k-code.ps1) | Windows PowerShell 5.1+ | Wave 5.0 wrapper + `72k_code_envi` vocab | **v0.1.0-alpha ref (130 W cap)**: `157.88` 4p (`code`: `163.79`)<br>**v0.1.0-alpha ref (Stock 190 W)**: **`161.37`** 4p (`tech`: `180.20`, `code`: `168.32`) |
+| [`amd-hetero-dflash2.sh`](amd-hetero-dflash2.sh) | Linux Bash (ROCm) | **Wave 5.0 Coherent Champion** (`64k_clean_envi`, `CUT=22`) | Same verified Wave 5.0 `STRATA_*` env vars (`DRY_RUN=1` preview) |
+| [`amd-specpipe-mtp.ps1`](amd-specpipe-mtp.ps1) | Windows PowerShell 5.1+ | `--spec-pipe` + Stage-0 MTP (`--mtp-q4 head`, coherent flags, `Cut=22`) | **Wave 5.0 / PR `#8124` A/B**: **`142.52 tok/s`** (`+11.35%` vs `127.99` host-synced, `tech` `146.58`, `code` `138.45`, `3/3 MATCH`) |
 
 ---
 

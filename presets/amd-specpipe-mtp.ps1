@@ -2,10 +2,11 @@
 .SYNOPSIS
   Strata-SpecPipe preset: Overlapped Speculative Pipeline (--spec-pipe) with MTP drafter.
 .DESCRIPTION
-  Simple launcher using Strata-SpecPipe's built-in --spec-pipe CLI flag (enables
-  2-parity GPU-flag hand-off, AsyncL1, high-priority stage streams, non-P2P bounce,
-  lazy chain, and T=1 self-commit). Default Cut=24 with PrimaryDevice=1 targets
-  gfx1030 (Stage 0) -> gfx906 (Stage 1); use Cut=17 PrimaryDevice=0 for gfx906 -> gfx1030.
+  Simple launcher using Strata-SpecPipe's built-in `--spec-pipe` / `--pipeline-windows 2` OSP path
+  with Wave 5.0 Coherent Hand-off (`STRATA_OSP_COHERENT_FLAGS=1`, `STRATA_COHERENT_SPIN_BACKOFF=1`)
+  and Stage-0 MTP (`STRATA_MTP_STAGE0=1`, avoiding `MI50` 16 GB VRAM OOM at K=22). Default Cut=22
+  with PrimaryDevice=1 targets RX 6800 gfx1030 (Stage 0) -> MI50 gfx906 (Stage 1), measured at
+  142.515 tok/s (+11.35% over host-synced 127.993 tok/s, 3/3 MATCH, 0/0 blobs, 0 timeouts).
 #>
 [CmdletBinding()]
 param(
@@ -15,10 +16,10 @@ param(
     [string]$PleGguf = ".\Qwen4-35B-A3B-Heretic-Q4_K_M.gguf",
     [string]$ExpertProfile = ".\expert-profile.bin",
     [string]$MtpDir = ".\mtp-rt-iq4nl",
-    [ValidateSet("all", "none")]
-    [string]$MtpQ4 = "all",
-    [string]$DraftVocab = ".\draft_vocab_96k_envi.bin",
-    [int]$Cut = 24,
+    [ValidateSet("all", "head", "none")]
+    [string]$MtpQ4 = "head",
+    [string]$DraftVocab = ".\draft_vocab_64k_clean_envi.bin",
+    [int]$Cut = 22,
     [int]$PrimaryDevice = 1,
     [int]$SplitDevice = 0,
     [string]$HipVisibleDevices = "0,1",
@@ -36,6 +37,9 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $env:STRATA_PRIMARY_DEVICE = "$PrimaryDevice"
+$env:STRATA_MTP_STAGE0 = "1"
+$env:STRATA_OSP_COHERENT_FLAGS = "1"
+$env:STRATA_COHERENT_SPIN_BACKOFF = "1"
 $env:HIP_VISIBLE_DEVICES = $HipVisibleDevices
 if ($RocblasLibrary) {
     $env:ROCBLAS_TENSILE_LIBPATH = $RocblasLibrary

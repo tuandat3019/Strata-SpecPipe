@@ -1,10 +1,10 @@
 <#
 .SYNOPSIS
-  Strata-SpecPipe v0.1.0-alpha preset: Heterogeneous AMD Wave 4.11b Part 3 Balanced Mean (72k_code_envi).
+  Strata-SpecPipe Wave 5.0 preset wrapper: Heterogeneous AMD Balanced Vocab (`72k_code_envi`).
 .DESCRIPTION
-  Verified lossless on Windows 11 dual non-P2P Radeon Pro VII (gfx906) + RX 6800 (gfx1030):
-    - Highest balanced 4-prompt mean: 157.88 avg / 158.35 best tok/s (4/4 lossless)
-    - code: 163.79 avg / 163.98 best tok/s | tech: 175.41 avg / 176.36 best tok/s
+  Forwards all Wave 5.0 Coherent Champion environment flags to `amd-hetero-dflash2-64k.ps1`
+  with `draft_vocab_72k_code_envi.bin` instead of `draft_vocab_64k_clean_envi.bin`.
+  (Wave 4.11b reference with `72k_code_envi` at 130 W / Stock 190 W: 157.88 / 161.37 4-prompt mean.)
 #>
 [CmdletBinding()]
 param(

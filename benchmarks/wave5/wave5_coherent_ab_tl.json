@@ -1,0 +1,503 @@
+{
+  "mode": "same_day_3way_coherent_spin_ab_tech_long",
+  "vocab_path": "<DATA_DIR>/draft_vocab_64k_clean_envi.bin",
+  "champion_patch": {
+    "STRATA_GDN_OUT_NORM_128": "1",
+    "STRATA_ROUTER_W32_V4": "1",
+    "STRATA_DF2_FULL_LSE": "1",
+    "STRATA_DF2_LOWP_CAP3_THRESH": "0.40",
+    "STRATA_OSP_ALT_ROOTS": "1",
+    "STRATA_OSP_ALT_MAX_P1": "0.45",
+    "STRATA_OSP_ALT_MIN_P": "0.14",
+    "STRATA_RDNA_DENSE_REPACK_W32": "2",
+    "STRATA_RDNA_DENSE_REPACK_W32_NT": "1",
+    "STRATA_EXPERT_REPACK_W64_V2": "1"
+  },
+  "loads": {
+    "pre": {
+      "label": "pre_coh_ab_tl",
+      "gpu_116c1_3d_pct": null,
+      "gpu_12b9e_vram_mib": null,
+      "gpu_12b9e_max_pct": null,
+      "cpu_pct": 4.3,
+      "sunshine_gpu_sum_pct": 0,
+      "gpu_116c1_vram_mib": null,
+      "gpu_12b9e_vid_pct": null,
+      "sunshine_gpu_max_pct": 0,
+      "sunshine_vram_mib": 921.5,
+      "gpu_12b9e_3d_pct": null,
+      "gpu_116c1_vid_pct": null,
+      "gpu_116c1_max_pct": null
+    },
+    "post": {
+      "label": "post_coh_ab_tl",
+      "gpu_116c1_3d_pct": null,
+      "gpu_12b9e_vram_mib": null,
+      "gpu_12b9e_max_pct": null,
+      "cpu_pct": 4.1,
+      "sunshine_gpu_sum_pct": 0,
+      "gpu_116c1_vram_mib": null,
+      "gpu_12b9e_vid_pct": null,
+      "sunshine_gpu_max_pct": 0,
+      "sunshine_vram_mib": 921.5,
+      "gpu_12b9e_3d_pct": null,
+      "gpu_116c1_vid_pct": null,
+      "gpu_116c1_max_pct": null
+    }
+  },
+  "arms": {
+    "a_coh0": {
+      "patch": {
+        "STRATA_OSP_COHERENT_FLAGS": "0",
+        "STRATA_COHERENT_SPIN_BACKOFF": "0"
+      },
+      "ok": false,
+      "timeouts": 0,
+      "mean_tl": 157.141,
+      "med_tl": 157.577,
+      "tech": {
+        "name": "w5ab_a_coh0_tech",
+        "prompt": "bench_prompt.txt",
+        "error": null,
+        "runs": 3,
+        "run_tps": [
+          159.667,
+          162.025,
+          162.224
+        ],
+        "avg_decode_tps": 161.305,
+        "median_decode_tps": 162.025,
+        "best_decode_tps": 162.224,
+        "accept_rate": 0.6465,
+        "accepted": 470,
+        "offered": 727,
+        "vs_ref": "@106(25!=466)",
+        "all_diffs": [
+          "@106(25!=466)",
+          "@106(25!=466)",
+          "@106(25!=466)"
+        ],
+        "all_eq": true,
+        "blobs": [
+          "0/0",
+          "0/0",
+          "0/0"
+        ],
+        "gen_lens": [
+          384,
+          384,
+          384
+        ],
+        "prompt_tag": "tech",
+        "timing": {
+          "windows": 226.5,
+          "avg_t": 2.09,
+          "tok_win": 1.69,
+          "win_ms": 10.46,
+          "verify_ms": 10.46,
+          "commit_ms": 0.0,
+          "draft_ms": 0.0
+        },
+        "pipe_stats": {
+          "fresh_w": 87.0,
+          "fresh_ms": 13.9,
+          "fresh_tok": 1.35,
+          "spec_w": 139.5,
+          "spec_ms": 8.29,
+          "spec_tok": 1.9,
+          "on_path": 139.5,
+          "rollbacks": 85.5,
+          "below_gate": 0.5,
+          "df2_dev": "CUDA1",
+          "df2_ms_round": 1.828,
+          "chains": 225.5,
+          "df2_rounds": 225.5
+        },
+        "err_lines": [],
+        "bad_lines": [],
+        "timeout_lines": [],
+        "wddm_timeouts": 0,
+        "lossless": false,
+        "host_load": {
+          "cpu_pre": 6.5,
+          "cpu_post": 2.0,
+          "ram_pre_gib": 17.27
+        }
+      },
+      "long": {
+        "name": "w5ab_a_coh0_long",
+        "prompt": "bench_prompt_long.txt",
+        "error": null,
+        "runs": 3,
+        "run_tps": [
+          153.251,
+          153.128,
+          152.55
+        ],
+        "avg_decode_tps": 152.976,
+        "median_decode_tps": 153.128,
+        "best_decode_tps": 153.251,
+        "accept_rate": 0.7324,
+        "accepted": 438,
+        "offered": 598,
+        "vs_ref": "MATCH",
+        "all_diffs": [
+          "MATCH",
+          "MATCH",
+          "MATCH"
+        ],
+        "all_eq": true,
+        "blobs": [
+          "0/0",
+          "0/0",
+          "0/0"
+        ],
+        "gen_lens": [
+          384,
+          384,
+          384
+        ],
+        "prompt_tag": "long",
+        "timing": {
+          "windows": 238.0,
+          "avg_t": 1.85,
+          "tok_win": 1.61,
+          "win_ms": 10.56,
+          "verify_ms": 10.56,
+          "commit_ms": 0.0,
+          "draft_ms": 0.0
+        },
+        "pipe_stats": {
+          "fresh_w": 98.5,
+          "fresh_ms": 14.05,
+          "fresh_tok": 1.42,
+          "spec_w": 139.5,
+          "spec_ms": 8.07,
+          "spec_tok": 1.75,
+          "on_path": 139.5,
+          "rollbacks": 82.0,
+          "below_gate": 15.5,
+          "df2_dev": "CUDA1",
+          "df2_ms_round": 2.021,
+          "chains": 237.0,
+          "df2_rounds": 237.0
+        },
+        "err_lines": [],
+        "bad_lines": [],
+        "timeout_lines": [],
+        "wddm_timeouts": 0,
+        "lossless": true,
+        "host_load": {
+          "cpu_pre": 2.6,
+          "cpu_post": 2.6,
+          "ram_pre_gib": 17.3
+        }
+      }
+    },
+    "b_coh1_s4": {
+      "patch": {
+        "STRATA_OSP_COHERENT_FLAGS": "1",
+        "STRATA_COHERENT_SPIN_BACKOFF": "0"
+      },
+      "ok": true,
+      "timeouts": 0,
+      "mean_tl": 162.729,
+      "med_tl": 162.656,
+      "tech": {
+        "name": "w5ab_b_coh1_s4_tech",
+        "prompt": "bench_prompt.txt",
+        "error": null,
+        "runs": 3,
+        "run_tps": [
+          171.146,
+          174.086,
+          172.445
+        ],
+        "avg_decode_tps": 172.559,
+        "median_decode_tps": 172.445,
+        "best_decode_tps": 174.086,
+        "accept_rate": 0.7465,
+        "accepted": 536,
+        "offered": 718,
+        "vs_ref": "MATCH",
+        "all_diffs": [
+          "MATCH",
+          "MATCH",
+          "MATCH"
+        ],
+        "all_eq": true,
+        "blobs": [
+          "0/0",
+          "0/0",
+          "0/0"
+        ],
+        "gen_lens": [
+          384,
+          384,
+          384
+        ],
+        "prompt_tag": "tech",
+        "timing": {
+          "windows": 204.5,
+          "avg_t": 2.17,
+          "tok_win": 1.88,
+          "win_ms": 10.84,
+          "verify_ms": 10.84,
+          "commit_ms": 0.0,
+          "draft_ms": 0.0
+        },
+        "pipe_stats": {
+          "fresh_w": 88.0,
+          "fresh_ms": 13.57,
+          "fresh_tok": 1.44,
+          "spec_w": 116.5,
+          "spec_ms": 8.77,
+          "spec_tok": 2.21,
+          "on_path": 116.5,
+          "rollbacks": 76.5,
+          "below_gate": 10.5,
+          "df2_dev": "CUDA1",
+          "df2_ms_round": 1.832,
+          "chains": 203.5,
+          "df2_rounds": 203.5
+        },
+        "err_lines": [],
+        "bad_lines": [],
+        "timeout_lines": [],
+        "wddm_timeouts": 0,
+        "lossless": true,
+        "host_load": {
+          "cpu_pre": 5.3,
+          "cpu_post": 5.3,
+          "ram_pre_gib": 17.41
+        }
+      },
+      "long": {
+        "name": "w5ab_b_coh1_s4_long",
+        "prompt": "bench_prompt_long.txt",
+        "error": null,
+        "runs": 3,
+        "run_tps": [
+          153.0,
+          152.866,
+          152.83
+        ],
+        "avg_decode_tps": 152.899,
+        "median_decode_tps": 152.866,
+        "best_decode_tps": 153.0,
+        "accept_rate": 0.7312,
+        "accepted": 438,
+        "offered": 599,
+        "vs_ref": "MATCH",
+        "all_diffs": [
+          "MATCH",
+          "MATCH",
+          "MATCH"
+        ],
+        "all_eq": true,
+        "blobs": [
+          "0/0",
+          "0/0",
+          "0/0"
+        ],
+        "gen_lens": [
+          384,
+          384,
+          384
+        ],
+        "prompt_tag": "long",
+        "timing": {
+          "windows": 238.0,
+          "avg_t": 1.85,
+          "tok_win": 1.61,
+          "win_ms": 10.55,
+          "verify_ms": 10.55,
+          "commit_ms": 0.0,
+          "draft_ms": 0.0
+        },
+        "pipe_stats": {
+          "fresh_w": 98.5,
+          "fresh_ms": 14.11,
+          "fresh_tok": 1.43,
+          "spec_w": 139.5,
+          "spec_ms": 8.04,
+          "spec_tok": 1.74,
+          "on_path": 139.5,
+          "rollbacks": 82.0,
+          "below_gate": 15.5,
+          "df2_dev": "CUDA1",
+          "df2_ms_round": 2.018,
+          "chains": 237.0,
+          "df2_rounds": 237.0
+        },
+        "err_lines": [],
+        "bad_lines": [],
+        "timeout_lines": [],
+        "wddm_timeouts": 0,
+        "lossless": true,
+        "host_load": {
+          "cpu_pre": 4.0,
+          "cpu_post": 6.7,
+          "ram_pre_gib": 18.18
+        }
+      }
+    },
+    "c_coh1_s8": {
+      "patch": {
+        "STRATA_OSP_COHERENT_FLAGS": "1",
+        "STRATA_COHERENT_SPIN_BACKOFF": "1"
+      },
+      "ok": true,
+      "timeouts": 0,
+      "mean_tl": 162.74,
+      "med_tl": 163.088,
+      "tech": {
+        "name": "w5ab_c_coh1_s8_tech",
+        "prompt": "bench_prompt.txt",
+        "error": null,
+        "runs": 3,
+        "run_tps": [
+          170.682,
+          173.184,
+          172.973
+        ],
+        "avg_decode_tps": 172.28,
+        "median_decode_tps": 172.973,
+        "best_decode_tps": 173.184,
+        "accept_rate": 0.7448,
+        "accepted": 537,
+        "offered": 721,
+        "vs_ref": "MATCH",
+        "all_diffs": [
+          "MATCH",
+          "MATCH",
+          "MATCH"
+        ],
+        "all_eq": true,
+        "blobs": [
+          "0/0",
+          "0/0",
+          "0/0"
+        ],
+        "gen_lens": [
+          384,
+          384,
+          384
+        ],
+        "prompt_tag": "tech",
+        "timing": {
+          "windows": 204.5,
+          "avg_t": 2.16,
+          "tok_win": 1.88,
+          "win_ms": 10.85,
+          "verify_ms": 10.85,
+          "commit_ms": 0.0,
+          "draft_ms": 0.0
+        },
+        "pipe_stats": {
+          "fresh_w": 88.0,
+          "fresh_ms": 13.59,
+          "fresh_tok": 1.46,
+          "spec_w": 116.5,
+          "spec_ms": 8.77,
+          "spec_tok": 2.2,
+          "on_path": 116.5,
+          "rollbacks": 76.5,
+          "below_gate": 10.5,
+          "df2_dev": "CUDA1",
+          "df2_ms_round": 1.839,
+          "chains": 203.5,
+          "df2_rounds": 203.5
+        },
+        "err_lines": [],
+        "bad_lines": [],
+        "timeout_lines": [],
+        "wddm_timeouts": 0,
+        "lossless": true,
+        "host_load": {
+          "cpu_pre": 5.1,
+          "cpu_post": 17.3,
+          "ram_pre_gib": 18.18
+        }
+      },
+      "long": {
+        "name": "w5ab_c_coh1_s8_long",
+        "prompt": "bench_prompt_long.txt",
+        "error": null,
+        "runs": 3,
+        "run_tps": [
+          153.625,
+          153.202,
+          152.769
+        ],
+        "avg_decode_tps": 153.199,
+        "median_decode_tps": 153.202,
+        "best_decode_tps": 153.625,
+        "accept_rate": 0.7259,
+        "accepted": 437,
+        "offered": 602,
+        "vs_ref": "MATCH",
+        "all_diffs": [
+          "MATCH",
+          "MATCH",
+          "MATCH"
+        ],
+        "all_eq": true,
+        "blobs": [
+          "0/0",
+          "0/0",
+          "0/0"
+        ],
+        "gen_lens": [
+          384,
+          384,
+          384
+        ],
+        "prompt_tag": "long",
+        "timing": {
+          "windows": 238.5,
+          "avg_t": 1.85,
+          "tok_win": 1.61,
+          "win_ms": 10.52,
+          "verify_ms": 10.52,
+          "commit_ms": 0.0,
+          "draft_ms": 0.0
+        },
+        "pipe_stats": {
+          "fresh_w": 98.0,
+          "fresh_ms": 14.05,
+          "fresh_tok": 1.43,
+          "spec_w": 140.5,
+          "spec_ms": 8.04,
+          "spec_tok": 1.73,
+          "on_path": 140.5,
+          "rollbacks": 81.5,
+          "below_gate": 15.5,
+          "df2_dev": "CUDA1",
+          "df2_ms_round": 2.002,
+          "chains": 237.5,
+          "df2_rounds": 237.5
+        },
+        "err_lines": [],
+        "bad_lines": [],
+        "timeout_lines": [],
+        "wddm_timeouts": 0,
+        "lossless": true,
+        "host_load": {
+          "cpu_pre": 1.8,
+          "cpu_post": 7.0,
+          "ram_pre_gib": 18.18
+        }
+      }
+    }
+  },
+  "comparison": {
+    "a_mean_tl": 157.141,
+    "b_mean_tl": 162.729,
+    "c_mean_tl": 162.74,
+    "winner_coherent_arm": "c_coh1_s8",
+    "winner_spin_backoff": "1",
+    "delta_best_coh_vs_a": 5.599,
+    "both_trail_gt_2_5": false
+  }
+}

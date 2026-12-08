@@ -1,11 +1,13 @@
 <#
 .SYNOPSIS
-  Strata-SpecPipe v0.1.0-alpha preset: Heterogeneous AMD Wave 4.11b Part 3 Peak (64k_envi).
+  Strata-SpecPipe Wave 5.0 Coherent Champion preset: Heterogeneous AMD (`64k_clean_envi`).
 .DESCRIPTION
   Verified lossless on Windows 11 dual non-P2P Radeon Pro VII (gfx906) + RX 6800 (gfx1030)
-  with Qwen4-35B-A3B-Heretic (Q4_K_M / trunk40 / q4_lite, K=22, Stage-0 DFlash2 split-pipe):
-    - tech: 177.97 avg / 178.22 best tok/s (384/384 MATCH vs serial ref, r1 == r2)
-    - 4-prompt mean (tech/code/long/viet): 157.77 avg / 158.76 best tok/s (4/4 lossless)
+  with Qwen4-35B-A3B-Heretic (Q4_K_M / trunk40 / q4_lite, K=22, Stage-0 DFlash2 split-pipe, 130 W SPPT cap):
+    - Wave 5.0 Coherent 4-prompt mean (tech/code/long/viet): 160.44 avg / 160.92 med / 161.33 best tok/s (4/4 MATCH, 0 WDDM timeouts)
+    - Wave 5.0 Showdown 4-prompt mean: 161.99 avg / 162.84 best tok/s (4/4 MATCH)
+    - tech: 172.53 avg / 177.11 cert10 peak | code: 167.67 | long: 153.23 | viet: 148.32 tok/s
+    - Note: Wave 5.0 has not yet been re-benchmarked uncapped at Stock 190 W (v0.1.0-alpha 190 W ref: 181.79 tech / 161.37 4p).
 #>
 [CmdletBinding()]
 param(
@@ -15,7 +17,7 @@ param(
     [string]$PleGguf = ".\Qwen4-35B-A3B-Heretic-Q4_K_M.gguf",
     [string]$ExpertProfile = ".\expert-profile.bin",
     [string]$DraftModel = ".\qwen4-dflash2-q4_0.df2p",
-    [string]$DraftVocab = ".\draft_vocab_64k_envi.bin",
+    [string]$DraftVocab = ".\draft_vocab_64k_clean_envi.bin",
     [int]$Cut = 22,
     [int]$PrimaryDevice = 1,
     [int]$SplitDevice = 0,
@@ -76,7 +78,7 @@ $presetEnv = [ordered]@{
     "STRATA_GU_SWIGLU" = "1"
     "STRATA_DOWN_512" = "1"
     "STRATA_GDN_AB_W64" = "0"
-    "STRATA_GDN_OUT_NORM_128" = "0"
+    "STRATA_GDN_OUT_NORM_128" = "1"
     "STRATA_VK_DPP" = "1"
     "STRATA_KV_PAIR" = "0"
     "STRATA_SH_Q8_REUSE" = "1"
@@ -236,8 +238,9 @@ $presetEnv = [ordered]@{
     "STRATA_W64_HEAD_V3" = "0"
     "STRATA_HC_V6" = "0"
     "STRATA_HC_V6_FUSE_NORM" = "0"
-    "STRATA_RDNA_DENSE_REPACK_W32" = "0"
-    "STRATA_EXPERT_REPACK_W64_V2" = "0"
+    "STRATA_RDNA_DENSE_REPACK_W32" = "2"
+    "STRATA_RDNA_DENSE_REPACK_W32_NT" = "1"
+    "STRATA_EXPERT_REPACK_W64_V2" = "1"
     "STRATA_EXPERT_REPACK_W32_V2" = "0"
     "STRATA_GDN_STEP_V3_W64" = "1"
     "STRATA_GDN_STEP_V3_W32" = "1"
@@ -245,7 +248,7 @@ $presetEnv = [ordered]@{
     "STRATA_GDN_CONVAB_1D" = "0"
     "STRATA_ROUTER_W64_V4" = "0"
     "STRATA_ROUTER_W32_64CTA" = "0"
-    "STRATA_COHERENT_SPIN_BACKOFF" = "0"
+    "STRATA_COHERENT_SPIN_BACKOFF" = "1"
     "STRATA_VK_SELFTEST" = "0"
     "STRATA_DF2_CONV_1LAUNCH" = "0"
     "STRATA_DF2_TAIL_FUSE" = "0"
@@ -255,11 +258,19 @@ $presetEnv = [ordered]@{
     "STRATA_DF2_CPU_REWALK" = "0"
     "STRATA_DF2_TAP_WT" = "1"
     "STRATA_GDN_BANK_FLIP" = "0"
-    "STRATA_OSP_COHERENT_FLAGS" = "0"
+    "STRATA_OSP_COHERENT_FLAGS" = "1"
     "STRATA_DF2_EAGER_TX_MIN_T" = "1"
     "STRATA_DF2_EV2_W411" = "0"
     "STRATA_DF2_LOWP_CAP2" = "1"
-    "STRATA_OSP_ALT_ROOTS" = "0"
+    "STRATA_HC_V7" = "0"
+    "STRATA_HC_V7_FUSE_NORM" = "0"
+    "STRATA_ROUTER_W32_V4" = "1"
+    "STRATA_DF2_FULL_LSE" = "1"
+    "STRATA_DF2_LOWP_CAP3_THRESH" = "0.40"
+    "STRATA_DF2_CAL_W" = "0"
+    "STRATA_OSP_ALT_ROOTS" = "1"
+    "STRATA_OSP_ALT_MAX_P1" = "0.45"
+    "STRATA_OSP_ALT_MIN_P" = "0.14"
 }
 
 foreach ($k in $presetEnv.Keys) {

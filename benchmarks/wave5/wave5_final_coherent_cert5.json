@@ -1,0 +1,198 @@
+{
+  "mode": "zero_retry_w5_coh_cert5_code",
+  "prompt_tag": "code",
+  "vocab_path": "<DATA_DIR>/draft_vocab_64k_clean_envi.bin",
+  "champion_patch": {
+    "STRATA_GDN_OUT_NORM_128": "1",
+    "STRATA_ROUTER_W32_V4": "1",
+    "STRATA_DF2_FULL_LSE": "1",
+    "STRATA_DF2_LOWP_CAP3_THRESH": "0.40",
+    "STRATA_OSP_ALT_ROOTS": "1",
+    "STRATA_OSP_ALT_MAX_P1": "0.45",
+    "STRATA_OSP_ALT_MIN_P": "0.14",
+    "STRATA_RDNA_DENSE_REPACK_W32": "2",
+    "STRATA_RDNA_DENSE_REPACK_W32_NT": "1",
+    "STRATA_EXPERT_REPACK_W64_V2": "1"
+  },
+  "total": 5,
+  "passed": 5,
+  "wddm_timeouts": 0,
+  "all_ok": true,
+  "loads": {
+    "pre": {
+      "label": "pre_w5_coh_cert5",
+      "gpu_116c1_3d_pct": null,
+      "gpu_12b9e_vram_mib": null,
+      "gpu_12b9e_max_pct": null,
+      "cpu_pct": 4.9,
+      "sunshine_gpu_sum_pct": 0,
+      "gpu_116c1_vram_mib": null,
+      "gpu_12b9e_vid_pct": null,
+      "sunshine_gpu_max_pct": 0,
+      "sunshine_vram_mib": 921.5,
+      "gpu_12b9e_3d_pct": null,
+      "gpu_116c1_vid_pct": null,
+      "gpu_116c1_max_pct": null
+    },
+    "post": {
+      "label": "post_w5_coh_cert5",
+      "gpu_116c1_3d_pct": null,
+      "gpu_12b9e_vram_mib": null,
+      "gpu_12b9e_max_pct": null,
+      "cpu_pct": 16.2,
+      "sunshine_gpu_sum_pct": 0,
+      "gpu_116c1_vram_mib": null,
+      "gpu_12b9e_vid_pct": null,
+      "sunshine_gpu_max_pct": 0,
+      "sunshine_vram_mib": 921.5,
+      "gpu_12b9e_3d_pct": null,
+      "gpu_116c1_vid_pct": null,
+      "gpu_116c1_max_pct": null
+    }
+  },
+  "results": [
+    {
+      "trial": 1,
+      "name": "w5_coh_cert5_r01",
+      "ok": true,
+      "all_diffs": [
+        "MATCH",
+        "MATCH"
+      ],
+      "all_eq": true,
+      "blobs": [
+        "0/0",
+        "0/0"
+      ],
+      "gen_lens": [
+        384,
+        384
+      ],
+      "avg_tps": 166.846,
+      "median_tps": 166.846,
+      "best_tps": 167.84,
+      "acc": 0.7579,
+      "win_ms": 10.11,
+      "df2_ms": 1.817,
+      "wddm_timeouts": 0,
+      "err_lines": [],
+      "bad_lines": [],
+      "error": null
+    },
+    {
+      "trial": 2,
+      "name": "w5_coh_cert5_r02",
+      "ok": true,
+      "all_diffs": [
+        "MATCH",
+        "MATCH"
+      ],
+      "all_eq": true,
+      "blobs": [
+        "0/0",
+        "0/0"
+      ],
+      "gen_lens": [
+        384,
+        384
+      ],
+      "avg_tps": 166.524,
+      "median_tps": 166.524,
+      "best_tps": 167.935,
+      "acc": 0.762,
+      "win_ms": 10.23,
+      "df2_ms": 1.818,
+      "wddm_timeouts": 0,
+      "err_lines": [],
+      "bad_lines": [],
+      "error": null
+    },
+    {
+      "trial": 3,
+      "name": "w5_coh_cert5_r03",
+      "ok": true,
+      "all_diffs": [
+        "MATCH",
+        "MATCH"
+      ],
+      "all_eq": true,
+      "blobs": [
+        "0/0",
+        "0/0"
+      ],
+      "gen_lens": [
+        384,
+        384
+      ],
+      "avg_tps": 167.269,
+      "median_tps": 167.269,
+      "best_tps": 169.148,
+      "acc": 0.7578,
+      "win_ms": 10.16,
+      "df2_ms": 1.824,
+      "wddm_timeouts": 0,
+      "err_lines": [],
+      "bad_lines": [],
+      "error": null
+    },
+    {
+      "trial": 4,
+      "name": "w5_coh_cert5_r04",
+      "ok": true,
+      "all_diffs": [
+        "MATCH",
+        "MATCH"
+      ],
+      "all_eq": true,
+      "blobs": [
+        "0/0",
+        "0/0"
+      ],
+      "gen_lens": [
+        384,
+        384
+      ],
+      "avg_tps": 167.121,
+      "median_tps": 167.121,
+      "best_tps": 168.001,
+      "acc": 0.7609,
+      "win_ms": 10.14,
+      "df2_ms": 1.822,
+      "wddm_timeouts": 0,
+      "err_lines": [],
+      "bad_lines": [],
+      "error": null
+    },
+    {
+      "trial": 5,
+      "name": "w5_coh_cert5_r05",
+      "ok": true,
+      "all_diffs": [
+        "MATCH",
+        "MATCH"
+      ],
+      "all_eq": true,
+      "blobs": [
+        "0/0",
+        "0/0"
+      ],
+      "gen_lens": [
+        384,
+        384
+      ],
+      "avg_tps": 166.813,
+      "median_tps": 166.813,
+      "best_tps": 168.451,
+      "acc": 0.7608,
+      "win_ms": 10.23,
+      "df2_ms": 1.849,
+      "wddm_timeouts": 0,
+      "err_lines": [],
+      "bad_lines": [],
+      "error": null
+    }
+  ],
+  "mean_tps": 166.915,
+  "min_tps": 166.524,
+  "max_tps": 167.269
+}

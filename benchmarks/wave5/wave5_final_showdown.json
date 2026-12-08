@@ -1,0 +1,3337 @@
+{
+  "base_kernel_env": {
+    "STRATA_PRIMARY_DEVICE": "1",
+    "STRATA_SPLIT_CPU_SHARE": "0",
+    "STRATA_PREFILL_CPU_SHARE": "0",
+    "STRATA_HEAD_Q4": "0",
+    "STRATA_GR_RDNA": "0",
+    "STRATA_ATTN_MERGE_V2": "1",
+    "STRATA_ATTN_V3": "1",
+    "STRATA_ATTN_LANECELL": "0",
+    "STRATA_QSA_ROWS": "1",
+    "STRATA_SCORES_HALVE": "0",
+    "STRATA_QSA_DPP": "0",
+    "STRATA_GFX906_ATTN_SWIZZLE": "1",
+    "STRATA_GFX906_TOPK_512": "0",
+    "STRATA_RDNA_Q6K": "0",
+    "STRATA_RDNA_KQ_ALL": "1",
+    "STRATA_RDNA_Q6K_NT": "0",
+    "STRATA_RDNA_Q6K_LDS": "1",
+    "STRATA_RDNA_PAIR": "1",
+    "STRATA_Q6_PACKED": "0",
+    "STRATA_ROUTER_WAVE": "1",
+    "STRATA_GFX906_EXP8": "0",
+    "STRATA_WAVE64_MMVQ": "0",
+    "STRATA_Q8_WAVE": "0",
+    "STRATA_MMVF_WAVE": "1",
+    "STRATA_WAVE_MMVQ": "0",
+    "STRATA_GU_SWIGLU": "1",
+    "STRATA_DOWN_512": "1",
+    "STRATA_GDN_AB_W64": "0",
+    "STRATA_GDN_OUT_NORM_128": "1",
+    "STRATA_VK_DPP": "1",
+    "STRATA_KV_PAIR": "0",
+    "STRATA_SH_Q8_REUSE": "1",
+    "STRATA_DF_PLE": "1",
+    "STRATA_NORM_ROPE": "1",
+    "STRATA_FUSE_CONVAB": "1",
+    "STRATA_VHEAD_BITPLANE": "0",
+    "STRATA_MTP_Q4_EXPERTS": "1",
+    "STRATA_HC_Q8": "0",
+    "STRATA_PIPELINE_HIT_MIN": "0.12",
+    "STRATA_WDDM_FLUSH_US": "1000",
+    "STRATA_STAGE0_FLAG_DONE": "1",
+    "STRATA_HANDOFF_VEC4": "1",
+    "STRATA_SPLIT_OVERLAP": "1",
+    "STRATA_TSUM": "1",
+    "STRATA_B6_MMVQ_ROWS": "1",
+    "STRATA_GDN_SPLIT": "1",
+    "STRATA_LFUSE": "1",
+    "STRATA_QFUSE": "1",
+    "STRATA_VERIFY_QDEDUP": "1",
+    "STRATA_GR_NORM_FAST": "1",
+    "STRATA_PLE_BATCH": "1",
+    "STRATA_SMALL_UNR": "3",
+    "STRATA_DF2_TOPK_SINGLE": "0",
+    "STRATA_DF2_ATTN_FP16": "1",
+    "STRATA_DF2_TAP_DEV": "0",
+    "STRATA_DF2_HEAD_RDNA": "1",
+    "STRATA_DF2_Q8_HIP_AUTO": "1",
+    "STRATA_DF2_RING_LOG": "0",
+    "STRATA_ROUTER_WAVE_EXACT58": "1",
+    "STRATA_MMVF_WAVE_EXACT58": "1",
+    "STRATA_ROUTER_WAVE_TSUM": "1",
+    "STRATA_ROUTER_WAVE_RPB1_MAX": "512",
+    "STRATA_ROUTER_WAVE_MIN_NOUT": "1",
+    "STRATA_GFX906_ATTN_PRE75_NC4": "1",
+    "STRATA_VK_RAP_M8_W64": "1",
+    "STRATA_RDNA_Q6K_EXACT": "0",
+    "STRATA_MMVQ_RDNA2_IL": "2",
+    "STRATA_GR_HIOCC": "0",
+    "STRATA_HIP_EXP8_ALL": "0",
+    "STRATA_W64_EXACT_MMVQ": "0",
+    "STRATA_MOE_HITS_VEC4": "1",
+    "STRATA_Q40_SPLIT": "1",
+    "STRATA_MOE_Q4LITE_HIP": "0",
+    "STRATA_MOE_SH9": "0",
+    "STRATA_GDN_W1": "1",
+    "STRATA_HEAD_FUSED_ARGMAX": "1",
+    "STRATA_DF2_ATTN_CHUNK32": "1",
+    "STRATA_DF2_CONV_FAST": "1",
+    "STRATA_DF2_GEMM_LDS": "1",
+    "STRATA_DF2_HEAD_Q4K": "1",
+    "STRATA_DF2_SPLIT_CONT": "1",
+    "STRATA_DF2_ADAPT_CAP": "1",
+    "STRATA_DF2_TAP_ASYNC": "1",
+    "STRATA_DF2_SPLIT_EV_MODE": "2",
+    "STRATA_DF2_CONT_REUSE": "0",
+    "STRATA_GR_EXACT_V2": "1",
+    "STRATA_GR_EXACT_PERSIST": "0",
+    "STRATA_MOE_EXACT_OPT": "0",
+    "STRATA_MOE_EXACT_SH9": "0",
+    "STRATA_HEAD_W64_COAL": "0",
+    "STRATA_HEAD_W64_NT": "0",
+    "STRATA_GDN_FUSE_NORM": "0",
+    "STRATA_ROUTER_TOPK_FAST": "1",
+    "STRATA_ROUTER_W64_RPB2": "0",
+    "STRATA_GFX906_PRE75_FIRST": "0",
+    "STRATA_PLE_FUSE4": "1",
+    "STRATA_DF2_Q4_FAST": "1",
+    "STRATA_DF2_FUSE_OPS": "0",
+    "STRATA_DF2_HEAD_FUSED_TOPK": "1",
+    "STRATA_DF2_ATTN_V2": "1",
+    "STRATA_DF2_FORK": "0",
+    "STRATA_GDN_PAIR_QKVZ": "1",
+    "STRATA_PROF_ALLOW_SH9": "0",
+    "STRATA_DF2_EARLY_L36": "0",
+    "STRATA_DF2_CAL_ISO": "1",
+    "STRATA_ASYNC_L1_COMMIT_FLUSH": "0",
+    "STRATA_PRESTAGE_AFTER_A": "0",
+    "STRATA_DF2_EAGER_T1": "1",
+    "STRATA_POLICY_SPEC_SEP": "0",
+    "STRATA_PIPELINE_SNAP_OVERLAP": "0",
+    "STRATA_DF2_LOOKUP_SKIP": "0",
+    "STRATA_DF2_PRIO": "1",
+    "STRATA_ONE_TOKEN_COMMIT": "1",
+    "STRATA_HEAD_MIX_MULTI": "1",
+    "STRATA_MMVF_ROWS": "0",
+    "STRATA_DF2_SPLIT_PIPE": "1",
+    "STRATA_DF2_EAGER_CTX": "0",
+    "STRATA_OSP_PREFIX_BRANCH": "1",
+    "STRATA_DF2_STAGE": "first",
+    "STRATA_DF2_SPLIT_CAP": "6",
+    "STRATA_DF2_SPLIT_B_CAP": "6",
+    "STRATA_DF2_SPLIT_B_CONF": "0.45",
+    "STRATA_DF2_PIPE_HIT_MIN": "0.12",
+    "STRATA_MOE_SH9_EXACT": "1",
+    "STRATA_Q6K_REPACK_W64": "1",
+    "STRATA_Q4K_REPACK_W64": "1",
+    "STRATA_MOE_RDNA2_OPT": "1",
+    "STRATA_RDNA_Q4K_EXACT_LDS": "1",
+    "STRATA_ROUTER_FUSED_PLAN": "1",
+    "STRATA_PLE_FUSE_V2": "0",
+    "STRATA_DF2_Q4_REPACK": "1",
+    "STRATA_DF2_HEAD_REPACK": "1",
+    "STRATA_DF2_FUSE_OPS_V2": "0",
+    "STRATA_DF2_CTX_FUSE": "1",
+    "STRATA_DF2_ATTN_V3": "0",
+    "STRATA_DF2_EAGER_TX": "1",
+    "STRATA_GFX906_ATTN_REDUCE12": "1",
+    "STRATA_SIDE_MIXER": "0",
+    "STRATA_SH_STREAM": "0",
+    "STRATA_EMBED_VRAM": "1",
+    "STRATA_VERIFY_EARLY_PLE_FLAG": "3",
+    "STRATA_COPY_HIP_PRIO": "0",
+    "STRATA_TAP_CS_HIP_PRIO": "0",
+    "STRATA_SNAP_NO_FLUSH": "0",
+    "STRATA_OSP_MAPPED_R": "0",
+    "STRATA_HEAD_ARGMAX_GRID": "480",
+    "STRATA_EXPERT_REPACK_W64": "1",
+    "STRATA_EXPERT_REPACK_W32": "1",
+    "STRATA_RDNA_Q4K_ADAPT_R": "0",
+    "STRATA_RDNA_Q6K_REPACK": "0",
+    "STRATA_ROUTER_FUSED_V2": "0",
+    "STRATA_GDN_STEP_V2": "0",
+    "STRATA_DF2_HEAD_REPACK_V2": "1",
+    "STRATA_DF2_Q4_REPACK_V2": "0",
+    "STRATA_DF2_FUSE_OPS_V3": "0",
+    "STRATA_DF2_ATTN_V4": "0",
+    "STRATA_DF2_CTX_GRAPH": "0",
+    "STRATA_OSP_LAUNCH_ORDER_V2": "0",
+    "STRATA_OSP_REWALK_FIX": "0",
+    "STRATA_DF2_RW_MIN_P": "0.40",
+    "STRATA_DF2_BT_LOOKAHEAD": "0",
+    "STRATA_DF2_HIT_MIN_FRESH": "-1.0",
+    "STRATA_OSP_BONUS_UNDO_SKIP": "1",
+    "STRATA_OSP_EARLY_ABORT": "0",
+    "STRATA_GR_FAST": "0",
+    "STRATA_EXPERT_REPACK_W32_NT": "1",
+    "STRATA_GR_EXACT_PERSIST_W64": "0",
+    "STRATA_GR_EXACT_PERSIST_W32": "0",
+    "STRATA_W64_HEAD_V2": "1",
+    "STRATA_W64_MMVQ_V2": "1",
+    "STRATA_RDNA_MMVQ_V2": "0",
+    "STRATA_RDNA_DENSE_SLC": "0",
+    "STRATA_GDN_COMMIT_BATCH": "1",
+    "STRATA_GDN_STEP_V3": "0",
+    "STRATA_ROUTER_FUSED_V3": "1",
+    "STRATA_QSA_ATTN_V3": "1",
+    "STRATA_PLE_FUSE_V3": "0",
+    "STRATA_DF2_Q4_REPACK_V3": "0",
+    "STRATA_DF2_FUSE_OPS_V4": "0",
+    "STRATA_DF2_HEAD_REPACK_V3": "0",
+    "STRATA_DF2_ATTN_V4_F16KV": "0",
+    "STRATA_DF2_HSEL_DBUF": "0",
+    "STRATA_OSP_COHERENT_SYNC": "0",
+    "STRATA_DF2_STAGE0_PRIO0": "0",
+    "STRATA_QSA_PAIR_PROJ": "0",
+    "STRATA_W64_HEAD_V3": "0",
+    "STRATA_HC_V6": "0",
+    "STRATA_HC_V6_FUSE_NORM": "0",
+    "STRATA_RDNA_DENSE_REPACK_W32": "0",
+    "STRATA_EXPERT_REPACK_W64_V2": "0",
+    "STRATA_EXPERT_REPACK_W32_V2": "0",
+    "STRATA_GDN_STEP_V3_W64": "1",
+    "STRATA_GDN_STEP_V3_W32": "1",
+    "STRATA_GDN_AB_64BLK": "0",
+    "STRATA_GDN_CONVAB_1D": "0",
+    "STRATA_ROUTER_W64_V4": "0",
+    "STRATA_ROUTER_W32_64CTA": "0",
+    "STRATA_COHERENT_SPIN_BACKOFF": "0",
+    "STRATA_VK_SELFTEST": "0",
+    "STRATA_DF2_CONV_1LAUNCH": "0",
+    "STRATA_DF2_TAIL_FUSE": "0",
+    "STRATA_DF2_ATTN_V5_F16KV": "1",
+    "STRATA_DF2_Q4_REPACK_V4": "0",
+    "STRATA_DF2_SWIGLU_FUSE_V5": "0",
+    "STRATA_DF2_CPU_REWALK": "0",
+    "STRATA_DF2_TAP_WT": "1",
+    "STRATA_GDN_BANK_FLIP": "0",
+    "STRATA_OSP_COHERENT_FLAGS": "0",
+    "STRATA_DF2_EAGER_TX_MIN_T": "1",
+    "STRATA_DF2_EV2_W411": "0",
+    "STRATA_DF2_LOWP_CAP2": "1",
+    "STRATA_HC_V7": "0",
+    "STRATA_HC_V7_FUSE_NORM": "0",
+    "STRATA_ROUTER_W32_V4": "1",
+    "STRATA_DF2_FULL_LSE": "0",
+    "STRATA_OSP_ALT_ROOTS": "0",
+    "STRATA_DF2_LOWP_CAP3_THRESH": "0",
+    "STRATA_DF2_CAL_W": "0",
+    "STRATA_OSP_ALT_MAX_P1": "1.0",
+    "STRATA_RDNA_DENSE_REPACK_W32_NT": "0"
+  },
+  "w411b_mean_4p": 157.881,
+  "b1_win_mean_4p": 158.271,
+  "loads": {
+    "pre": {
+      "label": "pre_w5_showdown",
+      "gpu_116c1_3d_pct": null,
+      "gpu_12b9e_vram_mib": null,
+      "gpu_12b9e_max_pct": null,
+      "cpu_pct": 0.9,
+      "sunshine_gpu_sum_pct": 0,
+      "gpu_116c1_vram_mib": null,
+      "gpu_12b9e_vid_pct": null,
+      "sunshine_gpu_max_pct": 0,
+      "sunshine_vram_mib": 864.5,
+      "gpu_12b9e_3d_pct": null,
+      "gpu_116c1_vid_pct": null,
+      "gpu_116c1_max_pct": null
+    },
+    "post": {
+      "label": "post_w5_showdown",
+      "gpu_116c1_3d_pct": null,
+      "gpu_12b9e_vram_mib": null,
+      "gpu_12b9e_max_pct": null,
+      "cpu_pct": 1,
+      "sunshine_gpu_sum_pct": 0,
+      "gpu_116c1_vram_mib": null,
+      "gpu_12b9e_vid_pct": null,
+      "sunshine_gpu_max_pct": 0,
+      "sunshine_vram_mib": 864.5,
+      "gpu_12b9e_3d_pct": null,
+      "gpu_116c1_vid_pct": null,
+      "gpu_116c1_max_pct": null
+    }
+  },
+  "runs_cache": {
+    "w5sd_pa_p_b1_anchor_tech": {
+      "name": "w5sd_pa_p_b1_anchor_tech",
+      "prompt": "bench_prompt.txt",
+      "error": null,
+      "runs": 2,
+      "run_tps": [
+        173.113,
+        174.84
+      ],
+      "avg_decode_tps": 173.976,
+      "median_decode_tps": 173.976,
+      "best_decode_tps": 174.84,
+      "accept_rate": 0.7537,
+      "accepted": 355,
+      "offered": 471,
+      "vs_ref": "MATCH",
+      "all_diffs": [
+        "MATCH",
+        "MATCH"
+      ],
+      "all_eq": true,
+      "blobs": [
+        "0/0",
+        "0/0"
+      ],
+      "gen_lens": [
+        384,
+        384
+      ],
+      "prompt_tag": "tech",
+      "vocab_tag": "64k_clean_envi",
+      "patch": {
+        "STRATA_DF2_FULL_LSE": "1",
+        "STRATA_DF2_LOWP_CAP3_THRESH": "0.40",
+        "STRATA_OSP_ALT_ROOTS": "1",
+        "STRATA_OSP_ALT_MAX_P1": "0.65",
+        "STRATA_OSP_ALT_MIN_P": "0.14"
+      },
+      "timing": {
+        "windows": 206.5,
+        "avg_t": 2.14,
+        "tok_win": 1.86,
+        "win_ms": 10.69,
+        "verify_ms": 10.69,
+        "commit_ms": 0.0,
+        "draft_ms": 0.0
+      },
+      "pipe_stats": {
+        "fresh_w": 86.0,
+        "fresh_ms": 13.45,
+        "fresh_tok": 1.4,
+        "spec_w": 120.5,
+        "spec_ms": 8.7,
+        "spec_tok": 2.19,
+        "on_path": 120.5,
+        "rollbacks": 72.0,
+        "below_gate": 13.0,
+        "df2_dev": "CUDA1",
+        "df2_ms_round": 1.825,
+        "chains": 205.5,
+        "df2_rounds": 205.5
+      },
+      "err_lines": [],
+      "bad_lines": [],
+      "lossless": true,
+      "host_load": {
+        "cpu_pre": 0.7,
+        "cpu_post": 10.5,
+        "ram_pre_gib": 17.99,
+        "attempt": 1
+      }
+    },
+    "w5sd_pa_p_b1_anchor_long": {
+      "name": "w5sd_pa_p_b1_anchor_long",
+      "prompt": "bench_prompt_long.txt",
+      "error": null,
+      "runs": 2,
+      "run_tps": [
+        152.375,
+        153.988
+      ],
+      "avg_decode_tps": 153.181,
+      "median_decode_tps": 153.181,
+      "best_decode_tps": 153.988,
+      "accept_rate": 0.73,
+      "accepted": 292,
+      "offered": 400,
+      "vs_ref": "MATCH",
+      "all_diffs": [
+        "MATCH",
+        "MATCH"
+      ],
+      "all_eq": true,
+      "blobs": [
+        "0/0",
+        "0/0"
+      ],
+      "gen_lens": [
+        384,
+        384
+      ],
+      "prompt_tag": "long",
+      "vocab_tag": "64k_clean_envi",
+      "patch": {
+        "STRATA_DF2_FULL_LSE": "1",
+        "STRATA_DF2_LOWP_CAP3_THRESH": "0.40",
+        "STRATA_OSP_ALT_ROOTS": "1",
+        "STRATA_OSP_ALT_MAX_P1": "0.65",
+        "STRATA_OSP_ALT_MIN_P": "0.14"
+      },
+      "timing": {
+        "windows": 238.0,
+        "avg_t": 1.84,
+        "tok_win": 1.61,
+        "win_ms": 10.54,
+        "verify_ms": 10.54,
+        "commit_ms": 0.0,
+        "draft_ms": 0.0
+      },
+      "pipe_stats": {
+        "fresh_w": 97.0,
+        "fresh_ms": 14.03,
+        "fresh_tok": 1.43,
+        "spec_w": 141.0,
+        "spec_ms": 8.11,
+        "spec_tok": 1.73,
+        "on_path": 141.0,
+        "rollbacks": 79.0,
+        "below_gate": 17.0,
+        "df2_dev": "CUDA1",
+        "df2_ms_round": 2.032,
+        "chains": 237.0,
+        "df2_rounds": 237.0
+      },
+      "err_lines": [],
+      "bad_lines": [],
+      "lossless": true,
+      "host_load": {
+        "cpu_pre": 1.9,
+        "cpu_post": 2.1,
+        "ram_pre_gib": 18.07,
+        "attempt": 1
+      }
+    },
+    "w5sd_pa_p_alt_p45_c40_tech": {
+      "name": "w5sd_pa_p_alt_p45_c40_tech",
+      "prompt": "bench_prompt.txt",
+      "error": null,
+      "runs": 2,
+      "run_tps": [
+        172.12,
+        175.127
+      ],
+      "avg_decode_tps": 173.624,
+      "median_decode_tps": 173.624,
+      "best_decode_tps": 175.127,
+      "accept_rate": 0.7412,
+      "accepted": 358,
+      "offered": 483,
+      "vs_ref": "MATCH",
+      "all_diffs": [
+        "MATCH",
+        "MATCH"
+      ],
+      "all_eq": true,
+      "blobs": [
+        "0/0",
+        "0/0"
+      ],
+      "gen_lens": [
+        384,
+        384
+      ],
+      "prompt_tag": "tech",
+      "vocab_tag": "64k_clean_envi",
+      "patch": {
+        "STRATA_DF2_FULL_LSE": "1",
+        "STRATA_DF2_LOWP_CAP3_THRESH": "0.40",
+        "STRATA_OSP_ALT_ROOTS": "1",
+        "STRATA_OSP_ALT_MAX_P1": "0.45",
+        "STRATA_OSP_ALT_MIN_P": "0.14"
+      },
+      "timing": {
+        "windows": 205.0,
+        "avg_t": 2.17,
+        "tok_win": 1.87,
+        "win_ms": 10.79,
+        "verify_ms": 10.79,
+        "commit_ms": 0.0,
+        "draft_ms": 0.0
+      },
+      "pipe_stats": {
+        "fresh_w": 89.5,
+        "fresh_ms": 13.45,
+        "fresh_tok": 1.44,
+        "spec_w": 115.5,
+        "spec_ms": 8.72,
+        "spec_tok": 2.21,
+        "on_path": 115.5,
+        "rollbacks": 74.5,
+        "below_gate": 14.0,
+        "df2_dev": "CUDA1",
+        "df2_ms_round": 1.798,
+        "chains": 204.0,
+        "df2_rounds": 204.0
+      },
+      "err_lines": [],
+      "bad_lines": [],
+      "lossless": true,
+      "host_load": {
+        "cpu_pre": 3.4,
+        "cpu_post": 1.9,
+        "ram_pre_gib": 18.1,
+        "attempt": 1
+      }
+    },
+    "w5sd_pa_p_alt_p45_c40_long": {
+      "name": "w5sd_pa_p_alt_p45_c40_long",
+      "prompt": "bench_prompt_long.txt",
+      "error": null,
+      "runs": 2,
+      "run_tps": [
+        154.248,
+        154.957
+      ],
+      "avg_decode_tps": 154.602,
+      "median_decode_tps": 154.602,
+      "best_decode_tps": 154.957,
+      "accept_rate": 0.7392,
+      "accepted": 292,
+      "offered": 395,
+      "vs_ref": "MATCH",
+      "all_diffs": [
+        "MATCH",
+        "MATCH"
+      ],
+      "all_eq": true,
+      "blobs": [
+        "0/0",
+        "0/0"
+      ],
+      "gen_lens": [
+        384,
+        384
+      ],
+      "prompt_tag": "long",
+      "vocab_tag": "64k_clean_envi",
+      "patch": {
+        "STRATA_DF2_FULL_LSE": "1",
+        "STRATA_DF2_LOWP_CAP3_THRESH": "0.40",
+        "STRATA_OSP_ALT_ROOTS": "1",
+        "STRATA_OSP_ALT_MAX_P1": "0.45",
+        "STRATA_OSP_ALT_MIN_P": "0.14"
+      },
+      "timing": {
+        "windows": 238.0,
+        "avg_t": 1.83,
+        "tok_win": 1.61,
+        "win_ms": 10.44,
+        "verify_ms": 10.44,
+        "commit_ms": 0.0,
+        "draft_ms": 0.0
+      },
+      "pipe_stats": {
+        "fresh_w": 98.0,
+        "fresh_ms": 13.91,
+        "fresh_tok": 1.43,
+        "spec_w": 140.0,
+        "spec_ms": 7.99,
+        "spec_tok": 1.74,
+        "on_path": 140.0,
+        "rollbacks": 80.0,
+        "below_gate": 17.0,
+        "df2_dev": "CUDA1",
+        "df2_ms_round": 2.01,
+        "chains": 237.0,
+        "df2_rounds": 237.0
+      },
+      "err_lines": [],
+      "bad_lines": [],
+      "lossless": true,
+      "host_load": {
+        "cpu_pre": 2.0,
+        "cpu_post": 4.1,
+        "ram_pre_gib": 18.09,
+        "attempt": 2
+      }
+    },
+    "w5sd_pa_p_alt_p50_m18_c40_tech": {
+      "name": "w5sd_pa_p_alt_p50_m18_c40_tech",
+      "prompt": "bench_prompt.txt",
+      "error": null,
+      "runs": 2,
+      "run_tps": [
+        173.098,
+        176.365
+      ],
+      "avg_decode_tps": 174.732,
+      "median_decode_tps": 174.732,
+      "best_decode_tps": 176.365,
+      "accept_rate": 0.7284,
+      "accepted": 362,
+      "offered": 497,
+      "vs_ref": "MATCH",
+      "all_diffs": [
+        "MATCH",
+        "MATCH"
+      ],
+      "all_eq": true,
+      "blobs": [
+        "0/0",
+        "0/0"
+      ],
+      "gen_lens": [
+        384,
+        384
+      ],
+      "prompt_tag": "tech",
+      "vocab_tag": "64k_clean_envi",
+      "patch": {
+        "STRATA_DF2_FULL_LSE": "1",
+        "STRATA_DF2_LOWP_CAP3_THRESH": "0.40",
+        "STRATA_OSP_ALT_ROOTS": "1",
+        "STRATA_OSP_ALT_MAX_P1": "0.50",
+        "STRATA_OSP_ALT_MIN_P": "0.18"
+      },
+      "timing": {
+        "windows": 203.0,
+        "avg_t": 2.23,
+        "tok_win": 1.89,
+        "win_ms": 10.82,
+        "verify_ms": 10.82,
+        "commit_ms": 0.0,
+        "draft_ms": 0.0
+      },
+      "pipe_stats": {
+        "fresh_w": 91.0,
+        "fresh_ms": 13.54,
+        "fresh_tok": 1.48,
+        "spec_w": 112.0,
+        "spec_ms": 8.61,
+        "spec_tok": 2.23,
+        "on_path": 112.0,
+        "rollbacks": 76.0,
+        "below_gate": 14.0,
+        "df2_dev": "CUDA1",
+        "df2_ms_round": 1.809,
+        "chains": 202.0,
+        "df2_rounds": 202.0
+      },
+      "err_lines": [],
+      "bad_lines": [],
+      "lossless": true,
+      "host_load": {
+        "cpu_pre": 1.2,
+        "cpu_post": 0.7,
+        "ram_pre_gib": 18.48,
+        "attempt": 1
+      }
+    },
+    "w5sd_pa_p_alt_p50_m18_c40_long": {
+      "name": "w5sd_pa_p_alt_p50_m18_c40_long",
+      "prompt": "bench_prompt_long.txt",
+      "error": "Engine ERR on run1: ERR verify: layer split: the hand-off into layer 22 did not arrive within 1200 ms (STRATA_SPLIT_WAIT_MS); the window was not used. STRATA_SPLIT_OVERLAP=0 runs the serial order",
+      "runs": 2,
+      "run_tps": [],
+      "avg_decode_tps": 0.0,
+      "median_decode_tps": 0.0,
+      "best_decode_tps": 0.0,
+      "accept_rate": 0.0,
+      "accepted": 0,
+      "offered": 0,
+      "vs_ref": "NONE",
+      "all_diffs": [],
+      "all_eq": false,
+      "blobs": [
+        "?",
+        "?"
+      ],
+      "gen_lens": [],
+      "prompt_tag": "long",
+      "vocab_tag": "64k_clean_envi",
+      "patch": {
+        "STRATA_DF2_FULL_LSE": "1",
+        "STRATA_DF2_LOWP_CAP3_THRESH": "0.40",
+        "STRATA_OSP_ALT_ROOTS": "1",
+        "STRATA_OSP_ALT_MAX_P1": "0.50",
+        "STRATA_OSP_ALT_MIN_P": "0.18"
+      },
+      "timing": {
+        "windows": 26.0,
+        "avg_t": 3.27,
+        "tok_win": 2.46,
+        "win_ms": 25.66,
+        "verify_ms": 12.94,
+        "commit_ms": 0.0,
+        "draft_ms": 0.0
+      },
+      "pipe_stats": {
+        "fresh_w": 13.0,
+        "fresh_ms": 15.66,
+        "fresh_tok": 2.0,
+        "spec_w": 13.0,
+        "spec_ms": 10.17,
+        "spec_tok": 2.92,
+        "on_path": 13.0,
+        "rollbacks": 9.0,
+        "below_gate": 3.0,
+        "df2_dev": "CUDA1",
+        "df2_ms_round": 2.023,
+        "chains": 25.0,
+        "df2_rounds": 25
+      },
+      "err_lines": [
+        "strata serve: pipelined decode: verify: layer split: the hand-off into layer 22 did not arrive within 1200 ms (STRATA_SPLIT_WAIT_MS); the window was not used. STRATA_SPLIT_OVERLAP=0 runs the serial order"
+      ],
+      "bad_lines": [],
+      "lossless": false,
+      "host_load": {
+        "cpu_pre": 0.8,
+        "cpu_post": 19.7,
+        "ram_pre_gib": 18.47,
+        "attempt": 2
+      }
+    },
+    "w5sd_pa_p_alt_p45_nocap3_tech": {
+      "name": "w5sd_pa_p_alt_p45_nocap3_tech",
+      "prompt": "bench_prompt.txt",
+      "error": null,
+      "runs": 2,
+      "run_tps": [
+        171.001,
+        173.756
+      ],
+      "avg_decode_tps": 172.379,
+      "median_decode_tps": 172.379,
+      "best_decode_tps": 173.756,
+      "accept_rate": 0.7458,
+      "accepted": 355,
+      "offered": 476,
+      "vs_ref": "MATCH",
+      "all_diffs": [
+        "MATCH",
+        "MATCH"
+      ],
+      "all_eq": true,
+      "blobs": [
+        "0/0",
+        "0/0"
+      ],
+      "gen_lens": [
+        384,
+        384
+      ],
+      "prompt_tag": "tech",
+      "vocab_tag": "64k_clean_envi",
+      "patch": {
+        "STRATA_DF2_FULL_LSE": "1",
+        "STRATA_DF2_LOWP_CAP3_THRESH": "0",
+        "STRATA_OSP_ALT_ROOTS": "1",
+        "STRATA_OSP_ALT_MAX_P1": "0.45",
+        "STRATA_OSP_ALT_MIN_P": "0.14"
+      },
+      "timing": {
+        "windows": 206.5,
+        "avg_t": 2.16,
+        "tok_win": 1.86,
+        "win_ms": 10.79,
+        "verify_ms": 10.79,
+        "commit_ms": 0.0,
+        "draft_ms": 0.0
+      },
+      "pipe_stats": {
+        "fresh_w": 89.5,
+        "fresh_ms": 13.49,
+        "fresh_tok": 1.4,
+        "spec_w": 117.0,
+        "spec_ms": 8.71,
+        "spec_tok": 2.21,
+        "on_path": 117.0,
+        "rollbacks": 74.0,
+        "below_gate": 14.5,
+        "df2_dev": "CUDA1",
+        "df2_ms_round": 1.806,
+        "chains": 205.5,
+        "df2_rounds": 205.5
+      },
+      "err_lines": [],
+      "bad_lines": [],
+      "lossless": true,
+      "host_load": {
+        "cpu_pre": 1.4,
+        "cpu_post": 2.6,
+        "ram_pre_gib": 18.47,
+        "attempt": 1
+      }
+    },
+    "w5sd_pa_p_alt_p45_nocap3_long": {
+      "name": "w5sd_pa_p_alt_p45_nocap3_long",
+      "prompt": "bench_prompt_long.txt",
+      "error": null,
+      "runs": 2,
+      "run_tps": [
+        153.404,
+        154.378
+      ],
+      "avg_decode_tps": 153.891,
+      "median_decode_tps": 153.891,
+      "best_decode_tps": 154.378,
+      "accept_rate": 0.7228,
+      "accepted": 292,
+      "offered": 404,
+      "vs_ref": "MATCH",
+      "all_diffs": [
+        "MATCH",
+        "MATCH"
+      ],
+      "all_eq": true,
+      "blobs": [
+        "0/0",
+        "0/0"
+      ],
+      "gen_lens": [
+        384,
+        384
+      ],
+      "prompt_tag": "long",
+      "vocab_tag": "64k_clean_envi",
+      "patch": {
+        "STRATA_DF2_FULL_LSE": "1",
+        "STRATA_DF2_LOWP_CAP3_THRESH": "0",
+        "STRATA_OSP_ALT_ROOTS": "1",
+        "STRATA_OSP_ALT_MAX_P1": "0.45",
+        "STRATA_OSP_ALT_MIN_P": "0.14"
+      },
+      "timing": {
+        "windows": 238.0,
+        "avg_t": 1.85,
+        "tok_win": 1.61,
+        "win_ms": 10.48,
+        "verify_ms": 10.48,
+        "commit_ms": 0.0,
+        "draft_ms": 0.0
+      },
+      "pipe_stats": {
+        "fresh_w": 98.0,
+        "fresh_ms": 13.96,
+        "fresh_tok": 1.43,
+        "spec_w": 140.0,
+        "spec_ms": 8.04,
+        "spec_tok": 1.74,
+        "on_path": 140.0,
+        "rollbacks": 80.0,
+        "below_gate": 17.0,
+        "df2_dev": "CUDA1",
+        "df2_ms_round": 2.022,
+        "chains": 237.0,
+        "df2_rounds": 237.0
+      },
+      "err_lines": [],
+      "bad_lines": [],
+      "lossless": true,
+      "host_load": {
+        "cpu_pre": 2.9,
+        "cpu_post": 4.2,
+        "ram_pre_gib": 18.47,
+        "attempt": 1
+      }
+    },
+    "w5sd_pa_p_alt_p55_nocap3_tech": {
+      "name": "w5sd_pa_p_alt_p55_nocap3_tech",
+      "prompt": "bench_prompt.txt",
+      "error": null,
+      "runs": 2,
+      "run_tps": [
+        172.259,
+        174.776
+      ],
+      "avg_decode_tps": 173.517,
+      "median_decode_tps": 173.517,
+      "best_decode_tps": 174.776,
+      "accept_rate": 0.7438,
+      "accepted": 357,
+      "offered": 480,
+      "vs_ref": "MATCH",
+      "all_diffs": [
+        "MATCH",
+        "MATCH"
+      ],
+      "all_eq": true,
+      "blobs": [
+        "0/0",
+        "0/0"
+      ],
+      "gen_lens": [
+        384,
+        384
+      ],
+      "prompt_tag": "tech",
+      "vocab_tag": "64k_clean_envi",
+      "patch": {
+        "STRATA_DF2_FULL_LSE": "1",
+        "STRATA_DF2_LOWP_CAP3_THRESH": "0",
+        "STRATA_OSP_ALT_ROOTS": "1",
+        "STRATA_OSP_ALT_MAX_P1": "0.55",
+        "STRATA_OSP_ALT_MIN_P": "0.14"
+      },
+      "timing": {
+        "windows": 205.5,
+        "avg_t": 2.17,
+        "tok_win": 1.87,
+        "win_ms": 10.77,
+        "verify_ms": 10.77,
+        "commit_ms": 0.0,
+        "draft_ms": 0.0
+      },
+      "pipe_stats": {
+        "fresh_w": 88.5,
+        "fresh_ms": 13.48,
+        "fresh_tok": 1.43,
+        "spec_w": 117.0,
+        "spec_ms": 8.71,
+        "spec_tok": 2.21,
+        "on_path": 117.0,
+        "rollbacks": 74.0,
+        "below_gate": 13.5,
+        "df2_dev": "CUDA1",
+        "df2_ms_round": 1.804,
+        "chains": 204.5,
+        "df2_rounds": 204.5
+      },
+      "err_lines": [],
+      "bad_lines": [],
+      "lossless": true,
+      "host_load": {
+        "cpu_pre": 3.5,
+        "cpu_post": 15.4,
+        "ram_pre_gib": 18.47,
+        "attempt": 2
+      }
+    },
+    "w5sd_pa_p_alt_p55_nocap3_long": {
+      "name": "w5sd_pa_p_alt_p55_nocap3_long",
+      "prompt": "bench_prompt_long.txt",
+      "error": null,
+      "runs": 2,
+      "run_tps": [
+        152.842,
+        154.527
+      ],
+      "avg_decode_tps": 153.685,
+      "median_decode_tps": 153.685,
+      "best_decode_tps": 154.527,
+      "accept_rate": 0.7228,
+      "accepted": 292,
+      "offered": 404,
+      "vs_ref": "MATCH",
+      "all_diffs": [
+        "MATCH",
+        "MATCH"
+      ],
+      "all_eq": true,
+      "blobs": [
+        "0/0",
+        "0/0"
+      ],
+      "gen_lens": [
+        384,
+        384
+      ],
+      "prompt_tag": "long",
+      "vocab_tag": "64k_clean_envi",
+      "patch": {
+        "STRATA_DF2_FULL_LSE": "1",
+        "STRATA_DF2_LOWP_CAP3_THRESH": "0",
+        "STRATA_OSP_ALT_ROOTS": "1",
+        "STRATA_OSP_ALT_MAX_P1": "0.55",
+        "STRATA_OSP_ALT_MIN_P": "0.14"
+      },
+      "timing": {
+        "windows": 238.0,
+        "avg_t": 1.85,
+        "tok_win": 1.61,
+        "win_ms": 10.5,
+        "verify_ms": 10.5,
+        "commit_ms": 0.0,
+        "draft_ms": 0.0
+      },
+      "pipe_stats": {
+        "fresh_w": 97.0,
+        "fresh_ms": 13.98,
+        "fresh_tok": 1.44,
+        "spec_w": 141.0,
+        "spec_ms": 8.09,
+        "spec_tok": 1.73,
+        "on_path": 141.0,
+        "rollbacks": 79.0,
+        "below_gate": 17.0,
+        "df2_dev": "CUDA1",
+        "df2_ms_round": 2.024,
+        "chains": 237.0,
+        "df2_rounds": 237.0
+      },
+      "err_lines": [],
+      "bad_lines": [],
+      "lossless": true,
+      "host_load": {
+        "cpu_pre": 2.6,
+        "cpu_post": 0.7,
+        "ram_pre_gib": 18.45,
+        "attempt": 1
+      }
+    },
+    "w5sd_pa_p_alt_p50_72k_tech": {
+      "name": "w5sd_pa_p_alt_p50_72k_tech",
+      "prompt": "bench_prompt.txt",
+      "error": null,
+      "runs": 2,
+      "run_tps": [
+        172.46,
+        174.339
+      ],
+      "avg_decode_tps": 173.399,
+      "median_decode_tps": 173.399,
+      "best_decode_tps": 174.339,
+      "accept_rate": 0.7316,
+      "accepted": 357,
+      "offered": 488,
+      "vs_ref": "MATCH",
+      "all_diffs": [
+        "MATCH",
+        "MATCH"
+      ],
+      "all_eq": true,
+      "blobs": [
+        "0/0",
+        "0/0"
+      ],
+      "gen_lens": [
+        384,
+        384
+      ],
+      "prompt_tag": "tech",
+      "vocab_tag": "72k_code_envi",
+      "patch": {
+        "STRATA_DF2_FULL_LSE": "1",
+        "STRATA_DF2_LOWP_CAP3_THRESH": "0.40",
+        "STRATA_OSP_ALT_ROOTS": "1",
+        "STRATA_OSP_ALT_MAX_P1": "0.50",
+        "STRATA_OSP_ALT_MIN_P": "0.14"
+      },
+      "timing": {
+        "windows": 205.5,
+        "avg_t": 2.19,
+        "tok_win": 1.87,
+        "win_ms": 10.78,
+        "verify_ms": 10.78,
+        "commit_ms": 0.0,
+        "draft_ms": 0.0
+      },
+      "pipe_stats": {
+        "fresh_w": 88.5,
+        "fresh_ms": 13.55,
+        "fresh_tok": 1.43,
+        "spec_w": 117.0,
+        "spec_ms": 8.67,
+        "spec_tok": 2.21,
+        "on_path": 117.0,
+        "rollbacks": 74.0,
+        "below_gate": 13.5,
+        "df2_dev": "CUDA1",
+        "df2_ms_round": 1.833,
+        "chains": 204.5,
+        "df2_rounds": 204.5
+      },
+      "err_lines": [],
+      "bad_lines": [],
+      "lossless": true,
+      "host_load": {
+        "cpu_pre": 0.0,
+        "cpu_post": 1.3,
+        "ram_pre_gib": 18.47,
+        "attempt": 1
+      }
+    },
+    "w5sd_pa_p_alt_p50_72k_long": {
+      "name": "w5sd_pa_p_alt_p50_72k_long",
+      "prompt": "bench_prompt_long.txt",
+      "error": null,
+      "runs": 2,
+      "run_tps": [
+        154.266,
+        154.025
+      ],
+      "avg_decode_tps": 154.145,
+      "median_decode_tps": 154.145,
+      "best_decode_tps": 154.266,
+      "accept_rate": 0.7374,
+      "accepted": 292,
+      "offered": 396,
+      "vs_ref": "MATCH",
+      "all_diffs": [
+        "MATCH",
+        "MATCH"
+      ],
+      "all_eq": true,
+      "blobs": [
+        "0/0",
+        "0/0"
+      ],
+      "gen_lens": [
+        384,
+        384
+      ],
+      "prompt_tag": "long",
+      "vocab_tag": "72k_code_envi",
+      "patch": {
+        "STRATA_DF2_FULL_LSE": "1",
+        "STRATA_DF2_LOWP_CAP3_THRESH": "0.40",
+        "STRATA_OSP_ALT_ROOTS": "1",
+        "STRATA_OSP_ALT_MAX_P1": "0.50",
+        "STRATA_OSP_ALT_MIN_P": "0.14"
+      },
+      "timing": {
+        "windows": 238.0,
+        "avg_t": 1.83,
+        "tok_win": 1.61,
+        "win_ms": 10.47,
+        "verify_ms": 10.46,
+        "commit_ms": 0.0,
+        "draft_ms": 0.0
+      },
+      "pipe_stats": {
+        "fresh_w": 97.0,
+        "fresh_ms": 13.98,
+        "fresh_tok": 1.43,
+        "spec_w": 141.0,
+        "spec_ms": 8.04,
+        "spec_tok": 1.74,
+        "on_path": 141.0,
+        "rollbacks": 78.5,
+        "below_gate": 17.5,
+        "df2_dev": "CUDA1",
+        "df2_ms_round": 2.064,
+        "chains": 237.0,
+        "df2_rounds": 237.0
+      },
+      "err_lines": [],
+      "bad_lines": [],
+      "lossless": true,
+      "host_load": {
+        "cpu_pre": 2.7,
+        "cpu_post": 3.4,
+        "ram_pre_gib": 18.46,
+        "attempt": 1
+      }
+    },
+    "w5sd_pb_k_b1_only_tech": {
+      "name": "w5sd_pb_k_b1_only_tech",
+      "prompt": "bench_prompt.txt",
+      "error": null,
+      "runs": 3,
+      "run_tps": [
+        172.406,
+        174.023,
+        175.19
+      ],
+      "avg_decode_tps": 173.873,
+      "median_decode_tps": 174.023,
+      "best_decode_tps": 175.19,
+      "accept_rate": 0.7472,
+      "accepted": 538,
+      "offered": 720,
+      "vs_ref": "MATCH",
+      "all_diffs": [
+        "MATCH",
+        "MATCH",
+        "MATCH"
+      ],
+      "all_eq": true,
+      "blobs": [
+        "0/0",
+        "0/0",
+        "0/0"
+      ],
+      "gen_lens": [
+        384,
+        384,
+        384
+      ],
+      "prompt_tag": "tech",
+      "vocab_tag": "64k_clean_envi",
+      "patch": {
+        "STRATA_DF2_FULL_LSE": "1",
+        "STRATA_DF2_LOWP_CAP3_THRESH": "0.40",
+        "STRATA_OSP_ALT_ROOTS": "1",
+        "STRATA_OSP_ALT_MAX_P1": "0.45",
+        "STRATA_OSP_ALT_MIN_P": "0.14"
+      },
+      "timing": {
+        "windows": 204.5,
+        "avg_t": 2.16,
+        "tok_win": 1.88,
+        "win_ms": 10.76,
+        "verify_ms": 10.76,
+        "commit_ms": 0.0,
+        "draft_ms": 0.0
+      },
+      "pipe_stats": {
+        "fresh_w": 88.0,
+        "fresh_ms": 13.38,
+        "fresh_tok": 1.44,
+        "spec_w": 116.5,
+        "spec_ms": 8.76,
+        "spec_tok": 2.21,
+        "on_path": 116.5,
+        "rollbacks": 77.0,
+        "below_gate": 10.0,
+        "df2_dev": "CUDA1",
+        "df2_ms_round": 1.807,
+        "chains": 203.5,
+        "df2_rounds": 203.5
+      },
+      "err_lines": [],
+      "bad_lines": [],
+      "lossless": true,
+      "host_load": {
+        "cpu_pre": 3.9,
+        "cpu_post": 0.0,
+        "ram_pre_gib": 18.46,
+        "attempt": 1
+      }
+    },
+    "w5sd_pb_k_b1_only_code": {
+      "name": "w5sd_pb_k_b1_only_code",
+      "prompt": "bench_prompt_code.txt",
+      "error": null,
+      "runs": 3,
+      "run_tps": [
+        167.0,
+        169.417,
+        169.679
+      ],
+      "avg_decode_tps": 168.699,
+      "median_decode_tps": 169.417,
+      "best_decode_tps": 169.679,
+      "accept_rate": 0.7632,
+      "accepted": 477,
+      "offered": 625,
+      "vs_ref": "MATCH",
+      "all_diffs": [
+        "MATCH",
+        "MATCH",
+        "MATCH"
+      ],
+      "all_eq": true,
+      "blobs": [
+        "0/0",
+        "0/0",
+        "0/0"
+      ],
+      "gen_lens": [
+        384,
+        384,
+        384
+      ],
+      "prompt_tag": "code",
+      "vocab_tag": "64k_clean_envi",
+      "patch": {
+        "STRATA_DF2_FULL_LSE": "1",
+        "STRATA_DF2_LOWP_CAP3_THRESH": "0.40",
+        "STRATA_OSP_ALT_ROOTS": "1",
+        "STRATA_OSP_ALT_MAX_P1": "0.45",
+        "STRATA_OSP_ALT_MIN_P": "0.14"
+      },
+      "timing": {
+        "windows": 223.5,
+        "avg_t": 1.94,
+        "tok_win": 1.72,
+        "win_ms": 10.13,
+        "verify_ms": 10.13,
+        "commit_ms": 0.0,
+        "draft_ms": 0.0
+      },
+      "pipe_stats": {
+        "fresh_w": 87.5,
+        "fresh_ms": 13.55,
+        "fresh_tok": 1.53,
+        "spec_w": 136.0,
+        "spec_ms": 7.92,
+        "spec_tok": 1.84,
+        "on_path": 136.0,
+        "rollbacks": 81.0,
+        "below_gate": 5.5,
+        "df2_dev": "CUDA1",
+        "df2_ms_round": 1.78,
+        "chains": 222.5,
+        "df2_rounds": 222.5
+      },
+      "err_lines": [],
+      "bad_lines": [],
+      "lossless": true,
+      "host_load": {
+        "cpu_pre": 2.1,
+        "cpu_post": 0.0,
+        "ram_pre_gib": 18.46,
+        "attempt": 1
+      }
+    },
+    "w5sd_pb_k_b1_only_long": {
+      "name": "w5sd_pb_k_b1_only_long",
+      "prompt": "bench_prompt_long.txt",
+      "error": null,
+      "runs": 3,
+      "run_tps": [
+        154.26,
+        154.192,
+        153.76
+      ],
+      "avg_decode_tps": 154.071,
+      "median_decode_tps": 154.192,
+      "best_decode_tps": 154.26,
+      "accept_rate": 0.73,
+      "accepted": 438,
+      "offered": 600,
+      "vs_ref": "MATCH",
+      "all_diffs": [
+        "MATCH",
+        "MATCH",
+        "MATCH"
+      ],
+      "all_eq": true,
+      "blobs": [
+        "0/0",
+        "0/0",
+        "0/0"
+      ],
+      "gen_lens": [
+        384,
+        384,
+        384
+      ],
+      "prompt_tag": "long",
+      "vocab_tag": "64k_clean_envi",
+      "patch": {
+        "STRATA_DF2_FULL_LSE": "1",
+        "STRATA_DF2_LOWP_CAP3_THRESH": "0.40",
+        "STRATA_OSP_ALT_ROOTS": "1",
+        "STRATA_OSP_ALT_MAX_P1": "0.45",
+        "STRATA_OSP_ALT_MIN_P": "0.14"
+      },
+      "timing": {
+        "windows": 238.0,
+        "avg_t": 1.85,
+        "tok_win": 1.61,
+        "win_ms": 10.48,
+        "verify_ms": 10.48,
+        "commit_ms": 0.0,
+        "draft_ms": 0.0
+      },
+      "pipe_stats": {
+        "fresh_w": 98.5,
+        "fresh_ms": 13.94,
+        "fresh_tok": 1.42,
+        "spec_w": 139.5,
+        "spec_ms": 8.02,
+        "spec_tok": 1.75,
+        "on_path": 139.5,
+        "rollbacks": 82.0,
+        "below_gate": 15.5,
+        "df2_dev": "CUDA1",
+        "df2_ms_round": 2.029,
+        "chains": 237.0,
+        "df2_rounds": 237.0
+      },
+      "err_lines": [],
+      "bad_lines": [],
+      "lossless": true,
+      "host_load": {
+        "cpu_pre": 0.0,
+        "cpu_post": 0.7,
+        "ram_pre_gib": 18.46,
+        "attempt": 1
+      }
+    },
+    "w5sd_pb_k_b1_only_viet": {
+      "name": "w5sd_pb_k_b1_only_viet",
+      "prompt": "bench_prompt_vi.txt",
+      "error": null,
+      "runs": 3,
+      "run_tps": [
+        146.991,
+        149.895,
+        149.399
+      ],
+      "avg_decode_tps": 148.762,
+      "median_decode_tps": 149.399,
+      "best_decode_tps": 149.895,
+      "accept_rate": 0.6358,
+      "accepted": 391,
+      "offered": 615,
+      "vs_ref": "MATCH",
+      "all_diffs": [
+        "MATCH",
+        "MATCH",
+        "MATCH"
+      ],
+      "all_eq": true,
+      "blobs": [
+        "0/0",
+        "0/0",
+        "0/0"
+      ],
+      "gen_lens": [
+        384,
+        384,
+        384
+      ],
+      "prompt_tag": "viet",
+      "vocab_tag": "64k_clean_envi",
+      "patch": {
+        "STRATA_DF2_FULL_LSE": "1",
+        "STRATA_DF2_LOWP_CAP3_THRESH": "0.40",
+        "STRATA_OSP_ALT_ROOTS": "1",
+        "STRATA_OSP_ALT_MAX_P1": "0.45",
+        "STRATA_OSP_ALT_MIN_P": "0.14"
+      },
+      "timing": {
+        "windows": 252.0,
+        "avg_t": 1.81,
+        "tok_win": 1.52,
+        "win_ms": 10.18,
+        "verify_ms": 10.18,
+        "commit_ms": 0.0,
+        "draft_ms": 0.0
+      },
+      "pipe_stats": {
+        "fresh_w": 111.0,
+        "fresh_ms": 13.14,
+        "fresh_tok": 1.31,
+        "spec_w": 141.0,
+        "spec_ms": 7.83,
+        "spec_tok": 1.69,
+        "on_path": 141.0,
+        "rollbacks": 108.0,
+        "below_gate": 2.0,
+        "df2_dev": "CUDA1",
+        "df2_ms_round": 1.773,
+        "chains": 251.0,
+        "df2_rounds": 251.0
+      },
+      "err_lines": [],
+      "bad_lines": [],
+      "lossless": true,
+      "host_load": {
+        "cpu_pre": 0.0,
+        "cpu_post": 1.3,
+        "ram_pre_gib": 18.47,
+        "attempt": 1
+      }
+    },
+    "w5sd_pb_k_moe_w32_v2_tech": {
+      "name": "w5sd_pb_k_moe_w32_v2_tech",
+      "prompt": "bench_prompt.txt",
+      "error": null,
+      "runs": 3,
+      "run_tps": [
+        171.337,
+        172.872,
+        174.927
+      ],
+      "avg_decode_tps": 173.045,
+      "median_decode_tps": 172.872,
+      "best_decode_tps": 174.927,
+      "accept_rate": 0.7438,
+      "accepted": 537,
+      "offered": 722,
+      "vs_ref": "MATCH",
+      "all_diffs": [
+        "MATCH",
+        "MATCH",
+        "MATCH"
+      ],
+      "all_eq": true,
+      "blobs": [
+        "0/0",
+        "0/0",
+        "0/0"
+      ],
+      "gen_lens": [
+        384,
+        384,
+        384
+      ],
+      "prompt_tag": "tech",
+      "vocab_tag": "64k_clean_envi",
+      "patch": {
+        "STRATA_DF2_FULL_LSE": "1",
+        "STRATA_DF2_LOWP_CAP3_THRESH": "0.40",
+        "STRATA_OSP_ALT_ROOTS": "1",
+        "STRATA_OSP_ALT_MAX_P1": "0.45",
+        "STRATA_OSP_ALT_MIN_P": "0.14",
+        "STRATA_EXPERT_REPACK_W32_V2": "1",
+        "STRATA_EXPERT_REPACK_W32_NT": "1"
+      },
+      "timing": {
+        "windows": 204.0,
+        "avg_t": 2.17,
+        "tok_win": 1.88,
+        "win_ms": 10.82,
+        "verify_ms": 10.82,
+        "commit_ms": 0.0,
+        "draft_ms": 0.0
+      },
+      "pipe_stats": {
+        "fresh_w": 88.0,
+        "fresh_ms": 13.43,
+        "fresh_tok": 1.42,
+        "spec_w": 116.0,
+        "spec_ms": 8.84,
+        "spec_tok": 2.24,
+        "on_path": 116.0,
+        "rollbacks": 75.5,
+        "below_gate": 11.5,
+        "df2_dev": "CUDA1",
+        "df2_ms_round": 1.858,
+        "chains": 203.0,
+        "df2_rounds": 203.0
+      },
+      "err_lines": [],
+      "bad_lines": [],
+      "lossless": true,
+      "host_load": {
+        "cpu_pre": 8.1,
+        "cpu_post": 5.1,
+        "ram_pre_gib": 18.45,
+        "attempt": 1
+      }
+    },
+    "w5sd_pb_k_moe_w32_v2_code": {
+      "name": "w5sd_pb_k_moe_w32_v2_code",
+      "prompt": "bench_prompt_code.txt",
+      "error": null,
+      "runs": 3,
+      "run_tps": [
+        165.717,
+        168.724,
+        166.342
+      ],
+      "avg_decode_tps": 166.928,
+      "median_decode_tps": 166.342,
+      "best_decode_tps": 168.724,
+      "accept_rate": 0.7592,
+      "accepted": 476,
+      "offered": 627,
+      "vs_ref": "MATCH",
+      "all_diffs": [
+        "MATCH",
+        "MATCH",
+        "MATCH"
+      ],
+      "all_eq": true,
+      "blobs": [
+        "0/0",
+        "0/0",
+        "0/0"
+      ],
+      "gen_lens": [
+        384,
+        384,
+        384
+      ],
+      "prompt_tag": "code",
+      "vocab_tag": "64k_clean_envi",
+      "patch": {
+        "STRATA_DF2_FULL_LSE": "1",
+        "STRATA_DF2_LOWP_CAP3_THRESH": "0.40",
+        "STRATA_OSP_ALT_ROOTS": "1",
+        "STRATA_OSP_ALT_MAX_P1": "0.45",
+        "STRATA_OSP_ALT_MIN_P": "0.14",
+        "STRATA_EXPERT_REPACK_W32_V2": "1",
+        "STRATA_EXPERT_REPACK_W32_NT": "1"
+      },
+      "timing": {
+        "windows": 224.0,
+        "avg_t": 1.94,
+        "tok_win": 1.71,
+        "win_ms": 10.23,
+        "verify_ms": 10.23,
+        "commit_ms": 0.0,
+        "draft_ms": 0.0
+      },
+      "pipe_stats": {
+        "fresh_w": 87.5,
+        "fresh_ms": 13.79,
+        "fresh_tok": 1.52,
+        "spec_w": 136.5,
+        "spec_ms": 7.95,
+        "spec_tok": 1.83,
+        "on_path": 136.5,
+        "rollbacks": 80.5,
+        "below_gate": 5.5,
+        "df2_dev": "CUDA1",
+        "df2_ms_round": 1.863,
+        "chains": 223.0,
+        "df2_rounds": 223.0
+      },
+      "err_lines": [],
+      "bad_lines": [],
+      "lossless": true,
+      "host_load": {
+        "cpu_pre": 0.0,
+        "cpu_post": 0.7,
+        "ram_pre_gib": 17.33,
+        "attempt": 1
+      }
+    },
+    "w5sd_pb_k_moe_w32_v2_long": {
+      "name": "w5sd_pb_k_moe_w32_v2_long",
+      "prompt": "bench_prompt_long.txt",
+      "error": null,
+      "runs": 3,
+      "run_tps": [
+        154.007,
+        154.397,
+        153.391
+      ],
+      "avg_decode_tps": 153.932,
+      "median_decode_tps": 154.007,
+      "best_decode_tps": 154.397,
+      "accept_rate": 0.7312,
+      "accepted": 438,
+      "offered": 599,
+      "vs_ref": "MATCH",
+      "all_diffs": [
+        "MATCH",
+        "MATCH",
+        "MATCH"
+      ],
+      "all_eq": true,
+      "blobs": [
+        "0/0",
+        "0/0",
+        "0/0"
+      ],
+      "gen_lens": [
+        384,
+        384,
+        384
+      ],
+      "prompt_tag": "long",
+      "vocab_tag": "64k_clean_envi",
+      "patch": {
+        "STRATA_DF2_FULL_LSE": "1",
+        "STRATA_DF2_LOWP_CAP3_THRESH": "0.40",
+        "STRATA_OSP_ALT_ROOTS": "1",
+        "STRATA_OSP_ALT_MAX_P1": "0.45",
+        "STRATA_OSP_ALT_MIN_P": "0.14",
+        "STRATA_EXPERT_REPACK_W32_V2": "1",
+        "STRATA_EXPERT_REPACK_W32_NT": "1"
+      },
+      "timing": {
+        "windows": 238.0,
+        "avg_t": 1.85,
+        "tok_win": 1.61,
+        "win_ms": 10.48,
+        "verify_ms": 10.48,
+        "commit_ms": 0.0,
+        "draft_ms": 0.0
+      },
+      "pipe_stats": {
+        "fresh_w": 98.5,
+        "fresh_ms": 13.96,
+        "fresh_tok": 1.43,
+        "spec_w": 139.5,
+        "spec_ms": 8.01,
+        "spec_tok": 1.74,
+        "on_path": 139.5,
+        "rollbacks": 82.0,
+        "below_gate": 15.5,
+        "df2_dev": "CUDA1",
+        "df2_ms_round": 2.05,
+        "chains": 237.0,
+        "df2_rounds": 237.0
+      },
+      "err_lines": [],
+      "bad_lines": [],
+      "lossless": true,
+      "host_load": {
+        "cpu_pre": 0.7,
+        "cpu_post": 1.5,
+        "ram_pre_gib": 17.42,
+        "attempt": 2
+      }
+    },
+    "w5sd_pb_k_moe_w32_v2_viet": {
+      "name": "w5sd_pb_k_moe_w32_v2_viet",
+      "prompt": "bench_prompt_vi.txt",
+      "error": null,
+      "runs": 3,
+      "run_tps": [
+        146.124,
+        149.271,
+        148.849
+      ],
+      "avg_decode_tps": 148.081,
+      "median_decode_tps": 148.849,
+      "best_decode_tps": 149.271,
+      "accept_rate": 0.641,
+      "accepted": 391,
+      "offered": 610,
+      "vs_ref": "MATCH",
+      "all_diffs": [
+        "MATCH",
+        "MATCH",
+        "MATCH"
+      ],
+      "all_eq": true,
+      "blobs": [
+        "0/0",
+        "0/0",
+        "0/0"
+      ],
+      "gen_lens": [
+        384,
+        384,
+        384
+      ],
+      "prompt_tag": "viet",
+      "vocab_tag": "64k_clean_envi",
+      "patch": {
+        "STRATA_DF2_FULL_LSE": "1",
+        "STRATA_DF2_LOWP_CAP3_THRESH": "0.40",
+        "STRATA_OSP_ALT_ROOTS": "1",
+        "STRATA_OSP_ALT_MAX_P1": "0.45",
+        "STRATA_OSP_ALT_MIN_P": "0.14",
+        "STRATA_EXPERT_REPACK_W32_V2": "1",
+        "STRATA_EXPERT_REPACK_W32_NT": "1"
+      },
+      "timing": {
+        "windows": 252.0,
+        "avg_t": 1.81,
+        "tok_win": 1.52,
+        "win_ms": 10.23,
+        "verify_ms": 10.23,
+        "commit_ms": 0.0,
+        "draft_ms": 0.0
+      },
+      "pipe_stats": {
+        "fresh_w": 110.5,
+        "fresh_ms": 13.26,
+        "fresh_tok": 1.33,
+        "spec_w": 141.5,
+        "spec_ms": 7.83,
+        "spec_tok": 1.67,
+        "on_path": 141.5,
+        "rollbacks": 107.0,
+        "below_gate": 2.5,
+        "df2_dev": "CUDA1",
+        "df2_ms_round": 1.83,
+        "chains": 251.0,
+        "df2_rounds": 251.0
+      },
+      "err_lines": [],
+      "bad_lines": [],
+      "lossless": true,
+      "host_load": {
+        "cpu_pre": 1.3,
+        "cpu_post": 2.1,
+        "ram_pre_gib": 17.35,
+        "attempt": 1
+      }
+    },
+    "w5sd_pb_k_moe_both_v2_tech": {
+      "name": "w5sd_pb_k_moe_both_v2_tech",
+      "prompt": "bench_prompt.txt",
+      "error": null,
+      "runs": 3,
+      "run_tps": [
+        171.858,
+        173.866,
+        176.779
+      ],
+      "avg_decode_tps": 174.168,
+      "median_decode_tps": 173.866,
+      "best_decode_tps": 176.779,
+      "accept_rate": 0.7564,
+      "accepted": 534,
+      "offered": 706,
+      "vs_ref": "MATCH",
+      "all_diffs": [
+        "MATCH",
+        "MATCH",
+        "MATCH"
+      ],
+      "all_eq": true,
+      "blobs": [
+        "0/0",
+        "0/0",
+        "0/0"
+      ],
+      "gen_lens": [
+        384,
+        384,
+        384
+      ],
+      "prompt_tag": "tech",
+      "vocab_tag": "64k_clean_envi",
+      "patch": {
+        "STRATA_DF2_FULL_LSE": "1",
+        "STRATA_DF2_LOWP_CAP3_THRESH": "0.40",
+        "STRATA_OSP_ALT_ROOTS": "1",
+        "STRATA_OSP_ALT_MAX_P1": "0.45",
+        "STRATA_OSP_ALT_MIN_P": "0.14",
+        "STRATA_EXPERT_REPACK_W32_V2": "1",
+        "STRATA_EXPERT_REPACK_W32_NT": "1",
+        "STRATA_EXPERT_REPACK_W64_V2": "1"
+      },
+      "timing": {
+        "windows": 205.5,
+        "avg_t": 2.13,
+        "tok_win": 1.87,
+        "win_ms": 10.66,
+        "verify_ms": 10.66,
+        "commit_ms": 0.0,
+        "draft_ms": 0.0
+      },
+      "pipe_stats": {
+        "fresh_w": 86.0,
+        "fresh_ms": 13.41,
+        "fresh_tok": 1.43,
+        "spec_w": 119.5,
+        "spec_ms": 8.67,
+        "spec_tok": 2.18,
+        "on_path": 119.5,
+        "rollbacks": 74.5,
+        "below_gate": 10.5,
+        "df2_dev": "CUDA1",
+        "df2_ms_round": 1.847,
+        "chains": 204.5,
+        "df2_rounds": 204.5
+      },
+      "err_lines": [],
+      "bad_lines": [],
+      "lossless": true,
+      "host_load": {
+        "cpu_pre": 0.7,
+        "cpu_post": 0.7,
+        "ram_pre_gib": 17.38,
+        "attempt": 1
+      }
+    },
+    "w5sd_pb_k_moe_both_v2_code": {
+      "name": "w5sd_pb_k_moe_both_v2_code",
+      "prompt": "bench_prompt_code.txt",
+      "error": null,
+      "runs": 3,
+      "run_tps": [
+        165.975,
+        168.554,
+        169.387
+      ],
+      "avg_decode_tps": 167.972,
+      "median_decode_tps": 168.554,
+      "best_decode_tps": 169.387,
+      "accept_rate": 0.7568,
+      "accepted": 476,
+      "offered": 629,
+      "vs_ref": "MATCH",
+      "all_diffs": [
+        "MATCH",
+        "MATCH",
+        "MATCH"
+      ],
+      "all_eq": true,
+      "blobs": [
+        "0/0",
+        "0/0",
+        "0/0"
+      ],
+      "gen_lens": [
+        384,
+        384,
+        384
+      ],
+      "prompt_tag": "code",
+      "vocab_tag": "64k_clean_envi",
+      "patch": {
+        "STRATA_DF2_FULL_LSE": "1",
+        "STRATA_DF2_LOWP_CAP3_THRESH": "0.40",
+        "STRATA_OSP_ALT_ROOTS": "1",
+        "STRATA_OSP_ALT_MAX_P1": "0.45",
+        "STRATA_OSP_ALT_MIN_P": "0.14",
+        "STRATA_EXPERT_REPACK_W32_V2": "1",
+        "STRATA_EXPERT_REPACK_W32_NT": "1",
+        "STRATA_EXPERT_REPACK_W64_V2": "1"
+      },
+      "timing": {
+        "windows": 223.5,
+        "avg_t": 1.95,
+        "tok_win": 1.72,
+        "win_ms": 10.17,
+        "verify_ms": 10.17,
+        "commit_ms": 0.0,
+        "draft_ms": 0.0
+      },
+      "pipe_stats": {
+        "fresh_w": 87.5,
+        "fresh_ms": 13.64,
+        "fresh_tok": 1.52,
+        "spec_w": 136.0,
+        "spec_ms": 7.93,
+        "spec_tok": 1.85,
+        "on_path": 136.0,
+        "rollbacks": 81.0,
+        "below_gate": 5.5,
+        "df2_dev": "CUDA1",
+        "df2_ms_round": 1.829,
+        "chains": 222.5,
+        "df2_rounds": 222.5
+      },
+      "err_lines": [],
+      "bad_lines": [],
+      "lossless": true,
+      "host_load": {
+        "cpu_pre": 3.3,
+        "cpu_post": 0.0,
+        "ram_pre_gib": 17.74,
+        "attempt": 2
+      }
+    },
+    "w5sd_pb_k_moe_both_v2_long": {
+      "name": "w5sd_pb_k_moe_both_v2_long",
+      "prompt": "bench_prompt_long.txt",
+      "error": null,
+      "runs": 3,
+      "run_tps": [
+        154.019,
+        154.546,
+        153.68
+      ],
+      "avg_decode_tps": 154.082,
+      "median_decode_tps": 154.019,
+      "best_decode_tps": 154.546,
+      "accept_rate": 0.7349,
+      "accepted": 438,
+      "offered": 596,
+      "vs_ref": "MATCH",
+      "all_diffs": [
+        "MATCH",
+        "MATCH",
+        "MATCH"
+      ],
+      "all_eq": true,
+      "blobs": [
+        "0/0",
+        "0/0",
+        "0/0"
+      ],
+      "gen_lens": [
+        384,
+        384,
+        384
+      ],
+      "prompt_tag": "long",
+      "vocab_tag": "64k_clean_envi",
+      "patch": {
+        "STRATA_DF2_FULL_LSE": "1",
+        "STRATA_DF2_LOWP_CAP3_THRESH": "0.40",
+        "STRATA_OSP_ALT_ROOTS": "1",
+        "STRATA_OSP_ALT_MAX_P1": "0.45",
+        "STRATA_OSP_ALT_MIN_P": "0.14",
+        "STRATA_EXPERT_REPACK_W32_V2": "1",
+        "STRATA_EXPERT_REPACK_W32_NT": "1",
+        "STRATA_EXPERT_REPACK_W64_V2": "1"
+      },
+      "timing": {
+        "windows": 238.0,
+        "avg_t": 1.85,
+        "tok_win": 1.61,
+        "win_ms": 10.47,
+        "verify_ms": 10.47,
+        "commit_ms": 0.0,
+        "draft_ms": 0.0
+      },
+      "pipe_stats": {
+        "fresh_w": 98.5,
+        "fresh_ms": 13.96,
+        "fresh_tok": 1.42,
+        "spec_w": 139.5,
+        "spec_ms": 8.0,
+        "spec_tok": 1.75,
+        "on_path": 139.5,
+        "rollbacks": 82.0,
+        "below_gate": 15.5,
+        "df2_dev": "CUDA1",
+        "df2_ms_round": 2.032,
+        "chains": 237.0,
+        "df2_rounds": 237.0
+      },
+      "err_lines": [],
+      "bad_lines": [],
+      "lossless": true,
+      "host_load": {
+        "cpu_pre": 3.5,
+        "cpu_post": 0.7,
+        "ram_pre_gib": 18.21,
+        "attempt": 1
+      }
+    },
+    "w5sd_pb_k_moe_both_v2_viet": {
+      "name": "w5sd_pb_k_moe_both_v2_viet",
+      "prompt": "bench_prompt_vi.txt",
+      "error": null,
+      "runs": 3,
+      "run_tps": [
+        146.481,
+        149.155,
+        149.539
+      ],
+      "avg_decode_tps": 148.392,
+      "median_decode_tps": 149.155,
+      "best_decode_tps": 149.539,
+      "accept_rate": 0.6404,
+      "accepted": 390,
+      "offered": 609,
+      "vs_ref": "MATCH",
+      "all_diffs": [
+        "MATCH",
+        "MATCH",
+        "MATCH"
+      ],
+      "all_eq": true,
+      "blobs": [
+        "0/0",
+        "0/0",
+        "0/0"
+      ],
+      "gen_lens": [
+        384,
+        384,
+        384
+      ],
+      "prompt_tag": "viet",
+      "vocab_tag": "64k_clean_envi",
+      "patch": {
+        "STRATA_DF2_FULL_LSE": "1",
+        "STRATA_DF2_LOWP_CAP3_THRESH": "0.40",
+        "STRATA_OSP_ALT_ROOTS": "1",
+        "STRATA_OSP_ALT_MAX_P1": "0.45",
+        "STRATA_OSP_ALT_MIN_P": "0.14",
+        "STRATA_EXPERT_REPACK_W32_V2": "1",
+        "STRATA_EXPERT_REPACK_W32_NT": "1",
+        "STRATA_EXPERT_REPACK_W64_V2": "1"
+      },
+      "timing": {
+        "windows": 252.5,
+        "avg_t": 1.81,
+        "tok_win": 1.52,
+        "win_ms": 10.18,
+        "verify_ms": 10.18,
+        "commit_ms": 0.0,
+        "draft_ms": 0.0
+      },
+      "pipe_stats": {
+        "fresh_w": 110.0,
+        "fresh_ms": 13.29,
+        "fresh_tok": 1.34,
+        "spec_w": 142.5,
+        "spec_ms": 7.77,
+        "spec_tok": 1.67,
+        "on_path": 142.5,
+        "rollbacks": 106.5,
+        "below_gate": 2.5,
+        "df2_dev": "CUDA1",
+        "df2_ms_round": 1.804,
+        "chains": 251.5,
+        "df2_rounds": 251.5
+      },
+      "err_lines": [],
+      "bad_lines": [],
+      "lossless": true,
+      "host_load": {
+        "cpu_pre": 11.0,
+        "cpu_post": 1.9,
+        "ram_pre_gib": 18.12,
+        "attempt": 1
+      }
+    },
+    "w5sd_pb_k_rdna_q6k_moe64_tech": {
+      "name": "w5sd_pb_k_rdna_q6k_moe64_tech",
+      "prompt": "bench_prompt.txt",
+      "error": null,
+      "runs": 3,
+      "run_tps": [
+        172.708,
+        175.784,
+        174.665
+      ],
+      "avg_decode_tps": 174.386,
+      "median_decode_tps": 174.665,
+      "best_decode_tps": 175.784,
+      "accept_rate": 0.7452,
+      "accepted": 538,
+      "offered": 722,
+      "vs_ref": "MATCH",
+      "all_diffs": [
+        "MATCH",
+        "MATCH",
+        "MATCH"
+      ],
+      "all_eq": true,
+      "blobs": [
+        "0/0",
+        "0/0",
+        "0/0"
+      ],
+      "gen_lens": [
+        384,
+        384,
+        384
+      ],
+      "prompt_tag": "tech",
+      "vocab_tag": "64k_clean_envi",
+      "patch": {
+        "STRATA_DF2_FULL_LSE": "1",
+        "STRATA_DF2_LOWP_CAP3_THRESH": "0.40",
+        "STRATA_OSP_ALT_ROOTS": "1",
+        "STRATA_OSP_ALT_MAX_P1": "0.45",
+        "STRATA_OSP_ALT_MIN_P": "0.14",
+        "STRATA_RDNA_DENSE_REPACK_W32": "2",
+        "STRATA_RDNA_DENSE_REPACK_W32_NT": "1",
+        "STRATA_EXPERT_REPACK_W64_V2": "1"
+      },
+      "timing": {
+        "windows": 203.5,
+        "avg_t": 2.18,
+        "tok_win": 1.88,
+        "win_ms": 10.77,
+        "verify_ms": 10.77,
+        "commit_ms": 0.0,
+        "draft_ms": 0.0
+      },
+      "pipe_stats": {
+        "fresh_w": 88.0,
+        "fresh_ms": 13.41,
+        "fresh_tok": 1.45,
+        "spec_w": 115.5,
+        "spec_ms": 8.74,
+        "spec_tok": 2.22,
+        "on_path": 115.5,
+        "rollbacks": 77.0,
+        "below_gate": 10.0,
+        "df2_dev": "CUDA1",
+        "df2_ms_round": 1.82,
+        "chains": 202.5,
+        "df2_rounds": 202.5
+      },
+      "err_lines": [],
+      "bad_lines": [],
+      "lossless": true,
+      "host_load": {
+        "cpu_pre": 0.0,
+        "cpu_post": 0.0,
+        "ram_pre_gib": 18.21,
+        "attempt": 1
+      }
+    },
+    "w5sd_pb_k_rdna_q6k_moe64_code": {
+      "name": "w5sd_pb_k_rdna_q6k_moe64_code",
+      "prompt": "bench_prompt_code.txt",
+      "error": null,
+      "runs": 3,
+      "run_tps": [
+        167.715,
+        169.581,
+        169.604
+      ],
+      "avg_decode_tps": 168.967,
+      "median_decode_tps": 169.581,
+      "best_decode_tps": 169.604,
+      "accept_rate": 0.7632,
+      "accepted": 477,
+      "offered": 625,
+      "vs_ref": "MATCH",
+      "all_diffs": [
+        "MATCH",
+        "MATCH",
+        "MATCH"
+      ],
+      "all_eq": true,
+      "blobs": [
+        "0/0",
+        "0/0",
+        "0/0"
+      ],
+      "gen_lens": [
+        384,
+        384,
+        384
+      ],
+      "prompt_tag": "code",
+      "vocab_tag": "64k_clean_envi",
+      "patch": {
+        "STRATA_DF2_FULL_LSE": "1",
+        "STRATA_DF2_LOWP_CAP3_THRESH": "0.40",
+        "STRATA_OSP_ALT_ROOTS": "1",
+        "STRATA_OSP_ALT_MAX_P1": "0.45",
+        "STRATA_OSP_ALT_MIN_P": "0.14",
+        "STRATA_RDNA_DENSE_REPACK_W32": "2",
+        "STRATA_RDNA_DENSE_REPACK_W32_NT": "1",
+        "STRATA_EXPERT_REPACK_W64_V2": "1"
+      },
+      "timing": {
+        "windows": 223.5,
+        "avg_t": 1.94,
+        "tok_win": 1.72,
+        "win_ms": 10.13,
+        "verify_ms": 10.13,
+        "commit_ms": 0.0,
+        "draft_ms": 0.0
+      },
+      "pipe_stats": {
+        "fresh_w": 87.5,
+        "fresh_ms": 13.62,
+        "fresh_tok": 1.52,
+        "spec_w": 136.0,
+        "spec_ms": 7.88,
+        "spec_tok": 1.85,
+        "on_path": 136.0,
+        "rollbacks": 81.0,
+        "below_gate": 5.5,
+        "df2_dev": "CUDA1",
+        "df2_ms_round": 1.817,
+        "chains": 222.5,
+        "df2_rounds": 222.5
+      },
+      "err_lines": [],
+      "bad_lines": [],
+      "lossless": true,
+      "host_load": {
+        "cpu_pre": 0.0,
+        "cpu_post": 0.6,
+        "ram_pre_gib": 17.75,
+        "attempt": 1
+      }
+    },
+    "w5sd_pb_k_rdna_q6k_moe64_long": {
+      "name": "w5sd_pb_k_rdna_q6k_moe64_long",
+      "prompt": "bench_prompt_long.txt",
+      "error": null,
+      "runs": 3,
+      "run_tps": [
+        155.12,
+        155.158,
+        154.701
+      ],
+      "avg_decode_tps": 154.993,
+      "median_decode_tps": 155.12,
+      "best_decode_tps": 155.158,
+      "accept_rate": 0.7288,
+      "accepted": 438,
+      "offered": 601,
+      "vs_ref": "MATCH",
+      "all_diffs": [
+        "MATCH",
+        "MATCH",
+        "MATCH"
+      ],
+      "all_eq": true,
+      "blobs": [
+        "0/0",
+        "0/0",
+        "0/0"
+      ],
+      "gen_lens": [
+        384,
+        384,
+        384
+      ],
+      "prompt_tag": "long",
+      "vocab_tag": "64k_clean_envi",
+      "patch": {
+        "STRATA_DF2_FULL_LSE": "1",
+        "STRATA_DF2_LOWP_CAP3_THRESH": "0.40",
+        "STRATA_OSP_ALT_ROOTS": "1",
+        "STRATA_OSP_ALT_MAX_P1": "0.45",
+        "STRATA_OSP_ALT_MIN_P": "0.14",
+        "STRATA_RDNA_DENSE_REPACK_W32": "2",
+        "STRATA_RDNA_DENSE_REPACK_W32_NT": "1",
+        "STRATA_EXPERT_REPACK_W64_V2": "1"
+      },
+      "timing": {
+        "windows": 238.0,
+        "avg_t": 1.85,
+        "tok_win": 1.61,
+        "win_ms": 10.41,
+        "verify_ms": 10.41,
+        "commit_ms": 0.0,
+        "draft_ms": 0.0
+      },
+      "pipe_stats": {
+        "fresh_w": 98.5,
+        "fresh_ms": 13.87,
+        "fresh_tok": 1.43,
+        "spec_w": 139.5,
+        "spec_ms": 7.96,
+        "spec_tok": 1.74,
+        "on_path": 139.5,
+        "rollbacks": 82.0,
+        "below_gate": 15.5,
+        "df2_dev": "CUDA1",
+        "df2_ms_round": 1.997,
+        "chains": 237.0,
+        "df2_rounds": 237.0
+      },
+      "err_lines": [],
+      "bad_lines": [],
+      "lossless": true,
+      "host_load": {
+        "cpu_pre": 0.7,
+        "cpu_post": 0.0,
+        "ram_pre_gib": 18.21,
+        "attempt": 1
+      }
+    },
+    "w5sd_pb_k_rdna_q6k_moe64_viet": {
+      "name": "w5sd_pb_k_rdna_q6k_moe64_viet",
+      "prompt": "bench_prompt_vi.txt",
+      "error": null,
+      "runs": 3,
+      "run_tps": [
+        147.488,
+        150.825,
+        150.529
+      ],
+      "avg_decode_tps": 149.614,
+      "median_decode_tps": 150.529,
+      "best_decode_tps": 150.825,
+      "accept_rate": 0.6318,
+      "accepted": 393,
+      "offered": 622,
+      "vs_ref": "MATCH",
+      "all_diffs": [
+        "MATCH",
+        "MATCH",
+        "MATCH"
+      ],
+      "all_eq": true,
+      "blobs": [
+        "0/0",
+        "0/0",
+        "0/0"
+      ],
+      "gen_lens": [
+        384,
+        384,
+        384
+      ],
+      "prompt_tag": "viet",
+      "vocab_tag": "64k_clean_envi",
+      "patch": {
+        "STRATA_DF2_FULL_LSE": "1",
+        "STRATA_DF2_LOWP_CAP3_THRESH": "0.40",
+        "STRATA_OSP_ALT_ROOTS": "1",
+        "STRATA_OSP_ALT_MAX_P1": "0.45",
+        "STRATA_OSP_ALT_MIN_P": "0.14",
+        "STRATA_RDNA_DENSE_REPACK_W32": "2",
+        "STRATA_RDNA_DENSE_REPACK_W32_NT": "1",
+        "STRATA_EXPERT_REPACK_W64_V2": "1"
+      },
+      "timing": {
+        "windows": 251.0,
+        "avg_t": 1.83,
+        "tok_win": 1.53,
+        "win_ms": 10.15,
+        "verify_ms": 10.15,
+        "commit_ms": 0.0,
+        "draft_ms": 0.0
+      },
+      "pipe_stats": {
+        "fresh_w": 110.0,
+        "fresh_ms": 13.23,
+        "fresh_tok": 1.33,
+        "spec_w": 141.0,
+        "spec_ms": 7.73,
+        "spec_tok": 1.69,
+        "on_path": 141.0,
+        "rollbacks": 106.5,
+        "below_gate": 2.5,
+        "df2_dev": "CUDA1",
+        "df2_ms_round": 1.773,
+        "chains": 250.0,
+        "df2_rounds": 250.0
+      },
+      "err_lines": [],
+      "bad_lines": [],
+      "lossless": true,
+      "host_load": {
+        "cpu_pre": 0.0,
+        "cpu_post": 2.8,
+        "ram_pre_gib": 18.21,
+        "attempt": 1
+      }
+    },
+    "w5sd_pb_k_winner_plus_df2v4_tech": {
+      "name": "w5sd_pb_k_winner_plus_df2v4_tech",
+      "prompt": "bench_prompt.txt",
+      "error": null,
+      "runs": 3,
+      "run_tps": [
+        171.804,
+        174.665,
+        174.205
+      ],
+      "avg_decode_tps": 173.558,
+      "median_decode_tps": 174.205,
+      "best_decode_tps": 174.665,
+      "accept_rate": 0.7465,
+      "accepted": 536,
+      "offered": 718,
+      "vs_ref": "MATCH",
+      "all_diffs": [
+        "MATCH",
+        "MATCH",
+        "MATCH"
+      ],
+      "all_eq": true,
+      "blobs": [
+        "0/0",
+        "0/0",
+        "0/0"
+      ],
+      "gen_lens": [
+        384,
+        384,
+        384
+      ],
+      "prompt_tag": "tech",
+      "vocab_tag": "64k_clean_envi",
+      "patch": {
+        "STRATA_DF2_FULL_LSE": "1",
+        "STRATA_DF2_LOWP_CAP3_THRESH": "0.40",
+        "STRATA_OSP_ALT_ROOTS": "1",
+        "STRATA_OSP_ALT_MAX_P1": "0.45",
+        "STRATA_OSP_ALT_MIN_P": "0.14",
+        "STRATA_DF2_Q4_REPACK_V4": "1"
+      },
+      "timing": {
+        "windows": 204.5,
+        "avg_t": 2.17,
+        "tok_win": 1.88,
+        "win_ms": 10.77,
+        "verify_ms": 10.77,
+        "commit_ms": 0.0,
+        "draft_ms": 0.0
+      },
+      "pipe_stats": {
+        "fresh_w": 88.0,
+        "fresh_ms": 13.38,
+        "fresh_tok": 1.44,
+        "spec_w": 116.5,
+        "spec_ms": 8.78,
+        "spec_tok": 2.21,
+        "on_path": 116.5,
+        "rollbacks": 77.0,
+        "below_gate": 10.0,
+        "df2_dev": "CUDA1",
+        "df2_ms_round": 1.827,
+        "chains": 203.5,
+        "df2_rounds": 203.5
+      },
+      "err_lines": [],
+      "bad_lines": [],
+      "lossless": true,
+      "host_load": {
+        "cpu_pre": 0.0,
+        "cpu_post": 20.4,
+        "ram_pre_gib": 17.84,
+        "attempt": 1
+      }
+    },
+    "w5sd_pb_k_winner_plus_df2v4_code": {
+      "name": "w5sd_pb_k_winner_plus_df2v4_code",
+      "prompt": "bench_prompt_code.txt",
+      "error": "Engine ERR on run3: ERR verify: layer split: the hand-off into layer 22 did not arrive within 1200 ms (STRATA_SPLIT_WAIT_MS); the window was not used. STRATA_SPLIT_OVERLAP=0 runs the serial order",
+      "runs": 3,
+      "run_tps": [
+        167.08,
+        169.874
+      ],
+      "avg_decode_tps": 168.477,
+      "median_decode_tps": 168.477,
+      "best_decode_tps": 169.874,
+      "accept_rate": 0.7685,
+      "accepted": 312,
+      "offered": 406,
+      "vs_ref": "MATCH",
+      "all_diffs": [
+        "MATCH",
+        "MATCH"
+      ],
+      "all_eq": false,
+      "blobs": [
+        "0/0",
+        "0/0",
+        "0/0"
+      ],
+      "gen_lens": [
+        384,
+        384
+      ],
+      "prompt_tag": "code",
+      "vocab_tag": "64k_clean_envi",
+      "patch": {
+        "STRATA_DF2_FULL_LSE": "1",
+        "STRATA_DF2_LOWP_CAP3_THRESH": "0.40",
+        "STRATA_OSP_ALT_ROOTS": "1",
+        "STRATA_OSP_ALT_MAX_P1": "0.45",
+        "STRATA_OSP_ALT_MIN_P": "0.14",
+        "STRATA_RDNA_DENSE_REPACK_W32": "2",
+        "STRATA_RDNA_DENSE_REPACK_W32_NT": "1",
+        "STRATA_EXPERT_REPACK_W64_V2": "1",
+        "STRATA_DF2_Q4_REPACK_V4": "1"
+      },
+      "timing": {
+        "windows": 228.0,
+        "avg_t": 1.89,
+        "tok_win": 1.69,
+        "win_ms": 10.0,
+        "verify_ms": 10.0,
+        "commit_ms": 0.0,
+        "draft_ms": 0.0
+      },
+      "pipe_stats": {
+        "fresh_w": 86.0,
+        "fresh_ms": 13.45,
+        "fresh_tok": 1.44,
+        "spec_w": 142.0,
+        "spec_ms": 7.9,
+        "spec_tok": 1.83,
+        "on_path": 142.0,
+        "rollbacks": 79.0,
+        "below_gate": 6.0,
+        "df2_dev": "CUDA1",
+        "df2_ms_round": 1.843,
+        "chains": 227.0,
+        "df2_rounds": 227.0
+      },
+      "err_lines": [
+        "strata serve: pipelined decode: verify: layer split: the hand-off into layer 22 did not arrive within 1200 ms (STRATA_SPLIT_WAIT_MS); the window was not used. STRATA_SPLIT_OVERLAP=0 runs the serial order"
+      ],
+      "bad_lines": [],
+      "lossless": false,
+      "host_load": {
+        "cpu_pre": 1.5,
+        "cpu_post": 19.5,
+        "ram_pre_gib": 18.17,
+        "attempt": 2
+      }
+    },
+    "w5sd_pb_k_winner_plus_df2v4_long": {
+      "name": "w5sd_pb_k_winner_plus_df2v4_long",
+      "prompt": "bench_prompt_long.txt",
+      "error": null,
+      "runs": 3,
+      "run_tps": [
+        154.18,
+        154.099,
+        154.062
+      ],
+      "avg_decode_tps": 154.114,
+      "median_decode_tps": 154.099,
+      "best_decode_tps": 154.18,
+      "accept_rate": 0.7312,
+      "accepted": 438,
+      "offered": 599,
+      "vs_ref": "MATCH",
+      "all_diffs": [
+        "MATCH",
+        "MATCH",
+        "MATCH"
+      ],
+      "all_eq": true,
+      "blobs": [
+        "0/0",
+        "0/0",
+        "0/0"
+      ],
+      "gen_lens": [
+        384,
+        384,
+        384
+      ],
+      "prompt_tag": "long",
+      "vocab_tag": "64k_clean_envi",
+      "patch": {
+        "STRATA_DF2_FULL_LSE": "1",
+        "STRATA_DF2_LOWP_CAP3_THRESH": "0.40",
+        "STRATA_OSP_ALT_ROOTS": "1",
+        "STRATA_OSP_ALT_MAX_P1": "0.45",
+        "STRATA_OSP_ALT_MIN_P": "0.14",
+        "STRATA_DF2_Q4_REPACK_V4": "1"
+      },
+      "timing": {
+        "windows": 238.0,
+        "avg_t": 1.85,
+        "tok_win": 1.61,
+        "win_ms": 10.47,
+        "verify_ms": 10.47,
+        "commit_ms": 0.0,
+        "draft_ms": 0.0
+      },
+      "pipe_stats": {
+        "fresh_w": 98.5,
+        "fresh_ms": 13.93,
+        "fresh_tok": 1.43,
+        "spec_w": 139.5,
+        "spec_ms": 8.02,
+        "spec_tok": 1.74,
+        "on_path": 139.5,
+        "rollbacks": 82.0,
+        "below_gate": 15.5,
+        "df2_dev": "CUDA1",
+        "df2_ms_round": 2.034,
+        "chains": 237.0,
+        "df2_rounds": 237.0
+      },
+      "err_lines": [],
+      "bad_lines": [],
+      "lossless": true,
+      "host_load": {
+        "cpu_pre": 1.6,
+        "cpu_post": 7.1,
+        "ram_pre_gib": 17.86,
+        "attempt": 1
+      }
+    },
+    "w5sd_pb_k_winner_plus_df2v4_viet": {
+      "name": "w5sd_pb_k_winner_plus_df2v4_viet",
+      "prompt": "bench_prompt_vi.txt",
+      "error": null,
+      "runs": 3,
+      "run_tps": [
+        146.353,
+        149.76,
+        149.585
+      ],
+      "avg_decode_tps": 148.566,
+      "median_decode_tps": 149.585,
+      "best_decode_tps": 149.76,
+      "accept_rate": 0.6364,
+      "accepted": 392,
+      "offered": 616,
+      "vs_ref": "MATCH",
+      "all_diffs": [
+        "MATCH",
+        "MATCH",
+        "MATCH"
+      ],
+      "all_eq": true,
+      "blobs": [
+        "0/0",
+        "0/0",
+        "0/0"
+      ],
+      "gen_lens": [
+        384,
+        384,
+        384
+      ],
+      "prompt_tag": "viet",
+      "vocab_tag": "64k_clean_envi",
+      "patch": {
+        "STRATA_DF2_FULL_LSE": "1",
+        "STRATA_DF2_LOWP_CAP3_THRESH": "0.40",
+        "STRATA_OSP_ALT_ROOTS": "1",
+        "STRATA_OSP_ALT_MAX_P1": "0.45",
+        "STRATA_OSP_ALT_MIN_P": "0.14",
+        "STRATA_DF2_Q4_REPACK_V4": "1"
+      },
+      "timing": {
+        "windows": 251.5,
+        "avg_t": 1.81,
+        "tok_win": 1.53,
+        "win_ms": 10.2,
+        "verify_ms": 10.2,
+        "commit_ms": 0.0,
+        "draft_ms": 0.0
+      },
+      "pipe_stats": {
+        "fresh_w": 110.5,
+        "fresh_ms": 13.32,
+        "fresh_tok": 1.33,
+        "spec_w": 141.0,
+        "spec_ms": 7.74,
+        "spec_tok": 1.67,
+        "on_path": 141.0,
+        "rollbacks": 107.0,
+        "below_gate": 2.5,
+        "df2_dev": "CUDA1",
+        "df2_ms_round": 1.812,
+        "chains": 250.5,
+        "df2_rounds": 250.5
+      },
+      "err_lines": [],
+      "bad_lines": [],
+      "lossless": true,
+      "host_load": {
+        "cpu_pre": 1.9,
+        "cpu_post": 4.2,
+        "ram_pre_gib": 18.26,
+        "attempt": 1
+      }
+    }
+  },
+  "part_a_policy_tl": [
+    {
+      "name": "p_b1_anchor",
+      "vocab_tag": "64k_clean_envi",
+      "patch": {
+        "STRATA_DF2_FULL_LSE": "1",
+        "STRATA_DF2_LOWP_CAP3_THRESH": "0.40",
+        "STRATA_OSP_ALT_ROOTS": "1",
+        "STRATA_OSP_ALT_MAX_P1": "0.65",
+        "STRATA_OSP_ALT_MIN_P": "0.14"
+      },
+      "lossless": true,
+      "mean_tl": 163.579,
+      "tech": 173.976,
+      "long": 153.181,
+      "tech_win_ms": 10.69,
+      "long_win_ms": 10.54
+    },
+    {
+      "name": "p_alt_p45_c40",
+      "vocab_tag": "64k_clean_envi",
+      "patch": {
+        "STRATA_DF2_FULL_LSE": "1",
+        "STRATA_DF2_LOWP_CAP3_THRESH": "0.40",
+        "STRATA_OSP_ALT_ROOTS": "1",
+        "STRATA_OSP_ALT_MAX_P1": "0.45",
+        "STRATA_OSP_ALT_MIN_P": "0.14"
+      },
+      "lossless": true,
+      "mean_tl": 164.113,
+      "tech": 173.624,
+      "long": 154.602,
+      "tech_win_ms": 10.79,
+      "long_win_ms": 10.44
+    },
+    {
+      "name": "p_alt_p50_m18_c40",
+      "vocab_tag": "64k_clean_envi",
+      "patch": {
+        "STRATA_DF2_FULL_LSE": "1",
+        "STRATA_DF2_LOWP_CAP3_THRESH": "0.40",
+        "STRATA_OSP_ALT_ROOTS": "1",
+        "STRATA_OSP_ALT_MAX_P1": "0.50",
+        "STRATA_OSP_ALT_MIN_P": "0.18"
+      },
+      "lossless": false,
+      "mean_tl": 87.366,
+      "tech": 174.732,
+      "long": 0.0,
+      "tech_win_ms": 10.82,
+      "long_win_ms": 25.66
+    },
+    {
+      "name": "p_alt_p45_nocap3",
+      "vocab_tag": "64k_clean_envi",
+      "patch": {
+        "STRATA_DF2_FULL_LSE": "1",
+        "STRATA_DF2_LOWP_CAP3_THRESH": "0",
+        "STRATA_OSP_ALT_ROOTS": "1",
+        "STRATA_OSP_ALT_MAX_P1": "0.45",
+        "STRATA_OSP_ALT_MIN_P": "0.14"
+      },
+      "lossless": true,
+      "mean_tl": 163.135,
+      "tech": 172.379,
+      "long": 153.891,
+      "tech_win_ms": 10.79,
+      "long_win_ms": 10.48
+    },
+    {
+      "name": "p_alt_p55_nocap3",
+      "vocab_tag": "64k_clean_envi",
+      "patch": {
+        "STRATA_DF2_FULL_LSE": "1",
+        "STRATA_DF2_LOWP_CAP3_THRESH": "0",
+        "STRATA_OSP_ALT_ROOTS": "1",
+        "STRATA_OSP_ALT_MAX_P1": "0.55",
+        "STRATA_OSP_ALT_MIN_P": "0.14"
+      },
+      "lossless": true,
+      "mean_tl": 163.601,
+      "tech": 173.517,
+      "long": 153.685,
+      "tech_win_ms": 10.77,
+      "long_win_ms": 10.5
+    },
+    {
+      "name": "p_alt_p50_72k",
+      "vocab_tag": "72k_code_envi",
+      "patch": {
+        "STRATA_DF2_FULL_LSE": "1",
+        "STRATA_DF2_LOWP_CAP3_THRESH": "0.40",
+        "STRATA_OSP_ALT_ROOTS": "1",
+        "STRATA_OSP_ALT_MAX_P1": "0.50",
+        "STRATA_OSP_ALT_MIN_P": "0.14"
+      },
+      "lossless": true,
+      "mean_tl": 163.772,
+      "tech": 173.399,
+      "long": 154.145,
+      "tech_win_ms": 10.78,
+      "long_win_ms": 10.47
+    }
+  ],
+  "part_a_winner": {
+    "name": "p_alt_p45_c40",
+    "vocab_tag": "64k_clean_envi",
+    "patch": {
+      "STRATA_DF2_FULL_LSE": "1",
+      "STRATA_DF2_LOWP_CAP3_THRESH": "0.40",
+      "STRATA_OSP_ALT_ROOTS": "1",
+      "STRATA_OSP_ALT_MAX_P1": "0.45",
+      "STRATA_OSP_ALT_MIN_P": "0.14"
+    },
+    "lossless": true,
+    "mean_tl": 164.113,
+    "tech": 173.624,
+    "long": 154.602,
+    "tech_win_ms": 10.79,
+    "long_win_ms": 10.44
+  },
+  "part_b_4p": {
+    "k_b1_only": {
+      "mean_4p": 161.351,
+      "median_4p": 161.758,
+      "best_mean_4p": 162.256,
+      "all4_lossless": true,
+      "lossless_count": 4,
+      "prompts": {
+        "tech": {
+          "avg": 173.873,
+          "median": 174.023,
+          "best": 175.19,
+          "run_tps": [
+            172.406,
+            174.023,
+            175.19
+          ],
+          "lossless": true,
+          "acc": 74.72,
+          "win_ms": 10.76,
+          "fresh_ms": 13.38,
+          "spec_ms": 8.76,
+          "df2_ms": 1.807,
+          "rb": 77.0,
+          "bg": 10.0
+        },
+        "code": {
+          "avg": 168.699,
+          "median": 169.417,
+          "best": 169.679,
+          "run_tps": [
+            167.0,
+            169.417,
+            169.679
+          ],
+          "lossless": true,
+          "acc": 76.32,
+          "win_ms": 10.13,
+          "fresh_ms": 13.55,
+          "spec_ms": 7.92,
+          "df2_ms": 1.78,
+          "rb": 81.0,
+          "bg": 5.5
+        },
+        "long": {
+          "avg": 154.071,
+          "median": 154.192,
+          "best": 154.26,
+          "run_tps": [
+            154.26,
+            154.192,
+            153.76
+          ],
+          "lossless": true,
+          "acc": 73.0,
+          "win_ms": 10.48,
+          "fresh_ms": 13.94,
+          "spec_ms": 8.02,
+          "df2_ms": 2.029,
+          "rb": 82.0,
+          "bg": 15.5
+        },
+        "viet": {
+          "avg": 148.762,
+          "median": 149.399,
+          "best": 149.895,
+          "run_tps": [
+            146.991,
+            149.895,
+            149.399
+          ],
+          "lossless": true,
+          "acc": 63.58,
+          "win_ms": 10.18,
+          "fresh_ms": 13.14,
+          "spec_ms": 7.83,
+          "df2_ms": 1.773,
+          "rb": 108.0,
+          "bg": 2.0
+        }
+      },
+      "b2_patch": {}
+    },
+    "k_moe_w32_v2": {
+      "mean_4p": 160.496,
+      "median_4p": 160.518,
+      "best_mean_4p": 161.83,
+      "all4_lossless": true,
+      "lossless_count": 4,
+      "prompts": {
+        "tech": {
+          "avg": 173.045,
+          "median": 172.872,
+          "best": 174.927,
+          "run_tps": [
+            171.337,
+            172.872,
+            174.927
+          ],
+          "lossless": true,
+          "acc": 74.38,
+          "win_ms": 10.82,
+          "fresh_ms": 13.43,
+          "spec_ms": 8.84,
+          "df2_ms": 1.858,
+          "rb": 75.5,
+          "bg": 11.5
+        },
+        "code": {
+          "avg": 166.928,
+          "median": 166.342,
+          "best": 168.724,
+          "run_tps": [
+            165.717,
+            168.724,
+            166.342
+          ],
+          "lossless": true,
+          "acc": 75.92,
+          "win_ms": 10.23,
+          "fresh_ms": 13.79,
+          "spec_ms": 7.95,
+          "df2_ms": 1.863,
+          "rb": 80.5,
+          "bg": 5.5
+        },
+        "long": {
+          "avg": 153.932,
+          "median": 154.007,
+          "best": 154.397,
+          "run_tps": [
+            154.007,
+            154.397,
+            153.391
+          ],
+          "lossless": true,
+          "acc": 73.12,
+          "win_ms": 10.48,
+          "fresh_ms": 13.96,
+          "spec_ms": 8.01,
+          "df2_ms": 2.05,
+          "rb": 82.0,
+          "bg": 15.5
+        },
+        "viet": {
+          "avg": 148.081,
+          "median": 148.849,
+          "best": 149.271,
+          "run_tps": [
+            146.124,
+            149.271,
+            148.849
+          ],
+          "lossless": true,
+          "acc": 64.1,
+          "win_ms": 10.23,
+          "fresh_ms": 13.26,
+          "spec_ms": 7.83,
+          "df2_ms": 1.83,
+          "rb": 107.0,
+          "bg": 2.5
+        }
+      },
+      "b2_patch": {
+        "STRATA_EXPERT_REPACK_W32_V2": "1",
+        "STRATA_EXPERT_REPACK_W32_NT": "1"
+      }
+    },
+    "k_moe_both_v2": {
+      "mean_4p": 161.154,
+      "median_4p": 161.399,
+      "best_mean_4p": 162.563,
+      "all4_lossless": true,
+      "lossless_count": 4,
+      "prompts": {
+        "tech": {
+          "avg": 174.168,
+          "median": 173.866,
+          "best": 176.779,
+          "run_tps": [
+            171.858,
+            173.866,
+            176.779
+          ],
+          "lossless": true,
+          "acc": 75.64,
+          "win_ms": 10.66,
+          "fresh_ms": 13.41,
+          "spec_ms": 8.67,
+          "df2_ms": 1.847,
+          "rb": 74.5,
+          "bg": 10.5
+        },
+        "code": {
+          "avg": 167.972,
+          "median": 168.554,
+          "best": 169.387,
+          "run_tps": [
+            165.975,
+            168.554,
+            169.387
+          ],
+          "lossless": true,
+          "acc": 75.68,
+          "win_ms": 10.17,
+          "fresh_ms": 13.64,
+          "spec_ms": 7.93,
+          "df2_ms": 1.829,
+          "rb": 81.0,
+          "bg": 5.5
+        },
+        "long": {
+          "avg": 154.082,
+          "median": 154.019,
+          "best": 154.546,
+          "run_tps": [
+            154.019,
+            154.546,
+            153.68
+          ],
+          "lossless": true,
+          "acc": 73.49,
+          "win_ms": 10.47,
+          "fresh_ms": 13.96,
+          "spec_ms": 8.0,
+          "df2_ms": 2.032,
+          "rb": 82.0,
+          "bg": 15.5
+        },
+        "viet": {
+          "avg": 148.392,
+          "median": 149.155,
+          "best": 149.539,
+          "run_tps": [
+            146.481,
+            149.155,
+            149.539
+          ],
+          "lossless": true,
+          "acc": 64.04,
+          "win_ms": 10.18,
+          "fresh_ms": 13.29,
+          "spec_ms": 7.77,
+          "df2_ms": 1.804,
+          "rb": 106.5,
+          "bg": 2.5
+        }
+      },
+      "b2_patch": {
+        "STRATA_EXPERT_REPACK_W32_V2": "1",
+        "STRATA_EXPERT_REPACK_W32_NT": "1",
+        "STRATA_EXPERT_REPACK_W64_V2": "1"
+      }
+    },
+    "k_rdna_q6k_moe64": {
+      "mean_4p": 161.99,
+      "median_4p": 162.474,
+      "best_mean_4p": 162.843,
+      "all4_lossless": true,
+      "lossless_count": 4,
+      "prompts": {
+        "tech": {
+          "avg": 174.386,
+          "median": 174.665,
+          "best": 175.784,
+          "run_tps": [
+            172.708,
+            175.784,
+            174.665
+          ],
+          "lossless": true,
+          "acc": 74.52,
+          "win_ms": 10.77,
+          "fresh_ms": 13.41,
+          "spec_ms": 8.74,
+          "df2_ms": 1.82,
+          "rb": 77.0,
+          "bg": 10.0
+        },
+        "code": {
+          "avg": 168.967,
+          "median": 169.581,
+          "best": 169.604,
+          "run_tps": [
+            167.715,
+            169.581,
+            169.604
+          ],
+          "lossless": true,
+          "acc": 76.32,
+          "win_ms": 10.13,
+          "fresh_ms": 13.62,
+          "spec_ms": 7.88,
+          "df2_ms": 1.817,
+          "rb": 81.0,
+          "bg": 5.5
+        },
+        "long": {
+          "avg": 154.993,
+          "median": 155.12,
+          "best": 155.158,
+          "run_tps": [
+            155.12,
+            155.158,
+            154.701
+          ],
+          "lossless": true,
+          "acc": 72.88,
+          "win_ms": 10.41,
+          "fresh_ms": 13.87,
+          "spec_ms": 7.96,
+          "df2_ms": 1.997,
+          "rb": 82.0,
+          "bg": 15.5
+        },
+        "viet": {
+          "avg": 149.614,
+          "median": 150.529,
+          "best": 150.825,
+          "run_tps": [
+            147.488,
+            150.825,
+            150.529
+          ],
+          "lossless": true,
+          "acc": 63.18,
+          "win_ms": 10.15,
+          "fresh_ms": 13.23,
+          "spec_ms": 7.73,
+          "df2_ms": 1.773,
+          "rb": 106.5,
+          "bg": 2.5
+        }
+      },
+      "b2_patch": {
+        "STRATA_RDNA_DENSE_REPACK_W32": "2",
+        "STRATA_RDNA_DENSE_REPACK_W32_NT": "1",
+        "STRATA_EXPERT_REPACK_W64_V2": "1"
+      }
+    },
+    "k_winner_plus_df2v4": {
+      "mean_4p": 161.179,
+      "median_4p": 161.591,
+      "best_mean_4p": 162.12,
+      "all4_lossless": false,
+      "lossless_count": 3,
+      "prompts": {
+        "tech": {
+          "avg": 173.558,
+          "median": 174.205,
+          "best": 174.665,
+          "run_tps": [
+            171.804,
+            174.665,
+            174.205
+          ],
+          "lossless": true,
+          "acc": 74.65,
+          "win_ms": 10.77,
+          "fresh_ms": 13.38,
+          "spec_ms": 8.78,
+          "df2_ms": 1.827,
+          "rb": 77.0,
+          "bg": 10.0
+        },
+        "code": {
+          "avg": 168.477,
+          "median": 168.477,
+          "best": 169.874,
+          "run_tps": [
+            167.08,
+            169.874
+          ],
+          "lossless": false,
+          "acc": 76.85,
+          "win_ms": 10.0,
+          "fresh_ms": 13.45,
+          "spec_ms": 7.9,
+          "df2_ms": 1.843,
+          "rb": 79.0,
+          "bg": 6.0
+        },
+        "long": {
+          "avg": 154.114,
+          "median": 154.099,
+          "best": 154.18,
+          "run_tps": [
+            154.18,
+            154.099,
+            154.062
+          ],
+          "lossless": true,
+          "acc": 73.12,
+          "win_ms": 10.47,
+          "fresh_ms": 13.93,
+          "spec_ms": 8.02,
+          "df2_ms": 2.034,
+          "rb": 82.0,
+          "bg": 15.5
+        },
+        "viet": {
+          "avg": 148.566,
+          "median": 149.585,
+          "best": 149.76,
+          "run_tps": [
+            146.353,
+            149.76,
+            149.585
+          ],
+          "lossless": true,
+          "acc": 63.64,
+          "win_ms": 10.2,
+          "fresh_ms": 13.32,
+          "spec_ms": 7.74,
+          "df2_ms": 1.812,
+          "rb": 107.0,
+          "bg": 2.5
+        }
+      },
+      "b2_patch": {
+        "STRATA_RDNA_DENSE_REPACK_W32": "2",
+        "STRATA_RDNA_DENSE_REPACK_W32_NT": "1",
+        "STRATA_EXPERT_REPACK_W64_V2": "1",
+        "STRATA_DF2_Q4_REPACK_V4": "1"
+      }
+    }
+  },
+  "best_wave5_final": {
+    "winner_arm": "k_rdna_q6k_moe64",
+    "base_top_arm_before_df2v4": "k_rdna_q6k_moe64",
+    "vocab_tag": "64k_clean_envi",
+    "vocab_path": "<DATA_DIR>/draft_vocab_64k_clean_envi.bin",
+    "b1_kernel_patch": {
+      "STRATA_GDN_OUT_NORM_128": "1",
+      "STRATA_ROUTER_W32_V4": "1"
+    },
+    "policy_name": "p_alt_p45_c40",
+    "policy_patch": {
+      "STRATA_DF2_FULL_LSE": "1",
+      "STRATA_DF2_LOWP_CAP3_THRESH": "0.40",
+      "STRATA_OSP_ALT_ROOTS": "1",
+      "STRATA_OSP_ALT_MAX_P1": "0.45",
+      "STRATA_OSP_ALT_MIN_P": "0.14"
+    },
+    "b2_patch": {
+      "STRATA_RDNA_DENSE_REPACK_W32": "2",
+      "STRATA_RDNA_DENSE_REPACK_W32_NT": "1",
+      "STRATA_EXPERT_REPACK_W64_V2": "1"
+    },
+    "full_patch": {
+      "STRATA_GDN_OUT_NORM_128": "1",
+      "STRATA_ROUTER_W32_V4": "1",
+      "STRATA_DF2_FULL_LSE": "1",
+      "STRATA_DF2_LOWP_CAP3_THRESH": "0.40",
+      "STRATA_OSP_ALT_ROOTS": "1",
+      "STRATA_OSP_ALT_MAX_P1": "0.45",
+      "STRATA_OSP_ALT_MIN_P": "0.14",
+      "STRATA_RDNA_DENSE_REPACK_W32": "2",
+      "STRATA_RDNA_DENSE_REPACK_W32_NT": "1",
+      "STRATA_EXPERT_REPACK_W64_V2": "1"
+    },
+    "mean_4p": 161.99,
+    "median_4p": 162.474,
+    "best_mean_4p": 162.843,
+    "all4_lossless": true,
+    "lossless_count": 4,
+    "prompts": {
+      "tech": {
+        "avg": 174.386,
+        "median": 174.665,
+        "best": 175.784,
+        "run_tps": [
+          172.708,
+          175.784,
+          174.665
+        ],
+        "lossless": true,
+        "acc": 74.52,
+        "win_ms": 10.77,
+        "fresh_ms": 13.41,
+        "spec_ms": 8.74,
+        "df2_ms": 1.82,
+        "rb": 77.0,
+        "bg": 10.0
+      },
+      "code": {
+        "avg": 168.967,
+        "median": 169.581,
+        "best": 169.604,
+        "run_tps": [
+          167.715,
+          169.581,
+          169.604
+        ],
+        "lossless": true,
+        "acc": 76.32,
+        "win_ms": 10.13,
+        "fresh_ms": 13.62,
+        "spec_ms": 7.88,
+        "df2_ms": 1.817,
+        "rb": 81.0,
+        "bg": 5.5
+      },
+      "long": {
+        "avg": 154.993,
+        "median": 155.12,
+        "best": 155.158,
+        "run_tps": [
+          155.12,
+          155.158,
+          154.701
+        ],
+        "lossless": true,
+        "acc": 72.88,
+        "win_ms": 10.41,
+        "fresh_ms": 13.87,
+        "spec_ms": 7.96,
+        "df2_ms": 1.997,
+        "rb": 82.0,
+        "bg": 15.5
+      },
+      "viet": {
+        "avg": 149.614,
+        "median": 150.529,
+        "best": 150.825,
+        "run_tps": [
+          147.488,
+          150.825,
+          150.529
+        ],
+        "lossless": true,
+        "acc": 63.18,
+        "win_ms": 10.15,
+        "fresh_ms": 13.23,
+        "spec_ms": 7.73,
+        "df2_ms": 1.773,
+        "rb": 106.5,
+        "bg": 2.5
+      }
+    }
+  }
+}
