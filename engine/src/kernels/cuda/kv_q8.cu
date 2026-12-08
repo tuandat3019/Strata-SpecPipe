@@ -5,6 +5,7 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 
@@ -27,7 +28,31 @@ void validate(const QsaShapes& s, const char* what) {
     }
 }
 
-// One block = one 64-value group of one KV head of K (blockIdx.z = 0) or V (1); 64 threads, one value each.
+#if defined(__HIPCC__)
+bool kv_is_wave64_dev() {
+    static std::atomic<int> per_dev[64]{};   // 0 unknown, 1 wave32, 2 wave64
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    int s = per_dev[dev].load(std::memory_order_relaxed);
+    if (s == 0) {
+        int ws = 0;
+        const bool ok = hipDeviceGetAttribute(&ws, hipDeviceAttributeWarpSize, dev) == hipSuccess;
+        if (!ok) (void) cudaGetLastError();
+        s = (ok && ws == 64) ? 2 : 1;
+        per_dev[dev].store(s, std::memory_order_relaxed);
+    }
+    return s == 2;
+}
+
+unsigned kv_append_block_dim() {
+    return kv_is_wave64_dev() ? (unsigned) KV_Q8_GROUP : (unsigned) (KV_Q8_GROUP / 2);
+}
+#else
+constexpr unsigned kv_append_block_dim() { return (unsigned) KV_Q8_GROUP; }
+#endif
+
+// One block = one 64-value group of one KV head of K (blockIdx.z = 0) or V (1); 64 threads (CUDA / Wave64) or
+// 32 threads at 2 values/thread (HIP Wave32) with zero-LDS wave reduction.
 // MULTI (S26 STRATA_LFUSE): blockIdx.z = 2 * token + (K / V); token j reads step + j * step_stride and its rows at
 // kcur / vcur + j * cur_stride - every token's code is the single launch's
 template <bool MULTI = false>
@@ -45,34 +70,72 @@ __global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict
     const int h = blockIdx.x, g = blockIdx.y, t = threadIdx.x;
     const bool is_v = MULTI ? (blockIdx.z & 1) == 1 : blockIdx.z == 1;
     const int groups = head_dim / KV_Q8_GROUP;
+#if defined(__HIP_DEVICE_COMPILE__) && !(defined(__gfx906__) || defined(__GFX9__) || (defined(__AMDGCN_WAVEFRONT_SIZE__) && __AMDGCN_WAVEFRONT_SIZE__ == 64))
+    // HIP Wave32 (blockDim=32): 2 values/thread + DPP max reduction (0 LDS, 0 barrier, 0 buffer_gl0_inv).
+    const int group_off = h * head_dim + g * KV_Q8_GROUP;
+    const float* src = (is_v ? vcur : kcur) + group_off;
+    const float x0 = src[t];
+    const float x1 = src[t + 32];
+    float amax = fmaxf(fabsf(x0), fabsf(x1));
+    amax = fmaxf(amax, __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(amax), 0x76543210, 0xfedcba98, false, false)));
+    amax = fmaxf(amax, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(amax), 0x168, 0xf, 0xf, false)));
+    amax = fmaxf(amax, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(amax), 0x164, 0xf, 0xf, false)));
+    amax = fmaxf(amax, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(amax), 0x162, 0xf, 0xf, false)));
+    amax = fmaxf(amax, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(amax), 0x161, 0xf, 0xf, false)));
+#else
     const float x = (is_v ? vcur : kcur)[h * head_dim + g * KV_Q8_GROUP + t];
-    // max |x| over the 64 values: two warps, then combine through shared memory in a fixed order
     float a = fabsf(x);
+#if defined(__HIP_DEVICE_COMPILE__)
+    // HIP Wave64 (blockDim=64): warp-wide max reduction, 0 LDS, 0 barrier.
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor(a, o, 64));
+    const float amax = fmaxf(a, __shfl_xor(a, 32, 64));
+#else
+    // CUDA / host pass: max |x| over the 64 values: two warps, then combine through shared memory in a fixed order
     for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
     __shared__ float warp_max[2];
     if ((t & 31) == 0) warp_max[t >> 5] = a;
     __syncthreads();
     const float amax = fmaxf(warp_max[0], warp_max[1]);
+#endif
+#endif
     const uint16_t sbits = f16_from_f32(amax / (STRATA_KVF8_IS(fp8) ? kKvFp8Max : 127.0f));
     const float sf = f32_from_f16(sbits);                          // quantize against the STORED scale
-    int q = 0;
-    if (STRATA_KVF8_IS(fp8)) {   // --kv fp8: E4M3 bytes in the int8 layout (kv_fp8.hpp)
-        if (sf > 0.0f) q = (int) (int8_t) kv_fp8_from_f32(x / sf);
-    } else if (sf > 0.0f) {
-        q = __float2int_rn(x / sf);
-        q = q < -127 ? -127 : (q > 127 ? 127 : q);
-    }
+    auto quant_val = [&](float xv) -> int8_t {
+        int q = 0;
+        if (STRATA_KVF8_IS(fp8)) {   // --kv fp8: E4M3 bytes in the int8 layout (kv_fp8.hpp)
+            if (sf > 0.0f) q = (int) (int8_t) kv_fp8_from_f32(xv / sf);
+        } else if (sf > 0.0f) {
+            q = __float2int_rn(xv / sf);
+            q = q < -127 ? -127 : (q > 127 ? 127 : q);
+        }
+        return (int8_t) q;
+    };
+#if defined(__HIP_DEVICE_COMPILE__) && !(defined(__gfx906__) || defined(__GFX9__) || (defined(__AMDGCN_WAVEFRONT_SIZE__) && __AMDGCN_WAVEFRONT_SIZE__ == 64))
+    const int8_t q0 = quant_val(x0);
+    const int8_t q1 = quant_val(x1);
+    auto store_group = [&](int8_t* dst, uint16_t* dst_scale, long long row) {
+        int8_t* p = dst + row * head_dim + g * KV_Q8_GROUP;
+        p[t] = q0;
+        p[t + 32] = q1;
+        if (t == 0) dst_scale[row * groups + g] = sbits;
+    };
+#else
+    const int8_t q = quant_val(x);
+    auto store_group = [&](int8_t* dst, uint16_t* dst_scale, long long row) {
+        dst[row * head_dim + g * KV_Q8_GROUP + t] = q;
+        if (t == 0) dst_scale[row * groups + g] = sbits;
+    };
+#endif
     // KV streaming: the host copy (identity layout) always, the VRAM page only if the block is resident
     const long long page = (long long) table[pos / page_size];
     if (page >= 0) {
         const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
-        (is_v ? v_q : k_q)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
-        if (t == 0) (is_v ? v_scale : k_scale)[row * groups + g] = sbits;
+        store_group(is_v ? v_q : k_q, is_v ? v_scale : k_scale, row);
     }
     if (host.k_q != nullptr) {
         const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
-        (is_v ? host.v_q : host.k_q)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
-        if (t == 0) (is_v ? host.v_scale : host.k_scale)[row * groups + g] = sbits;
+        store_group(is_v ? host.v_q : host.k_q, is_v ? host.v_scale : host.k_scale, row);
     }
 }
 
@@ -195,7 +258,7 @@ void kv_append_q8_step(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_
                        const KvHostPools* host) {
     validate(s, "kv_append_q8");
     const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / KV_Q8_GROUP), 2);
-    kv_append_q8_kernel<<<grid, KV_Q8_GROUP, 0, (cudaStream_t) stream>>>(
+    kv_append_q8_kernel<<<grid, kv_append_block_dim(), 0, (cudaStream_t) stream>>>(
         k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
         (int) s.page_size, host ? *host : KvHostPools{} STRATA_KVF8_ARG3);
     check("kv_append_q8 launch");
@@ -207,7 +270,7 @@ void kv_append_q8_steps(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v
     validate(s, "kv_append_q8 (steps)");
     if (n_tok < 1) return;
     const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / KV_Q8_GROUP), (unsigned) (2 * n_tok));
-    kv_append_q8_kernel<true><<<grid, KV_Q8_GROUP, 0, (cudaStream_t) stream>>>(
+    kv_append_q8_kernel<true><<<grid, kv_append_block_dim(), 0, (cudaStream_t) stream>>>(
         k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
         (int) s.page_size, host ? *host : KvHostPools{}, step_stride, cur_stride STRATA_KVF8_ARG);
     check("kv_append_q8 (steps) launch");

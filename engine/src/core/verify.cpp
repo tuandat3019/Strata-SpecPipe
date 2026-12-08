@@ -2081,10 +2081,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     if (hflag_out_d_ != nullptr && hcount_d_ == nullptr) {   // the overlapped split's hand-off counter
         if (cudaMalloc((void**) &hcount_d_, 64) != cudaSuccess) { err = "verify: hand-off counter allocation failed"; return false; }
         cudaMemset(hcount_d_, 0, 64);
-        if (!mapped(64, (void**) &hdrop_h_, (void**) &hdrop_d_)) { err = "verify: hand-off test word allocation failed"; return false; }
+        if (!mapped_flag_word(64, (void**) &hdrop_h_, (void**) &hdrop_d_)) { err = "verify: hand-off test word allocation failed"; return false; }
     }
     if (hflag_in_d_ != nullptr && herr_h_ == nullptr &&
-        !mapped(64, (void**) &herr_h_, (void**) &herr_d_)) { err = "verify: hand-off error word allocation failed"; return false; }
+        !mapped_flag_word(64, (void**) &herr_h_, (void**) &herr_d_)) { err = "verify: hand-off error word allocation failed"; return false; }
     if (g_trace && trace_h_ == nullptr) {   // #649: the breadcrumbs, mapped so they read while the GPU hangs
         trace_n_ = (size_t) (g.n_layers + 1) * kProfPer * 2;
         if (!mapped(trace_n_ * 8, (void**) &trace_h_, (void**) &trace_m_)) {
@@ -5704,6 +5704,8 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     sel_long_ = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;   // the variant the previous stage captured
     last_sl_ = sel_long_;
     head_logits_materialized_ = false;
+    pl_handoff_src_T_ = 0;
+    pl_handoff_row_off_ = 0;
     cudaGraphExec_t exec_t = ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T];   // #871: the variant the previous stage refreshed
     if (T < 1 || T > max_t_ || exec_t == nullptr) { err = "verify: prelaunch before the window was captured"; return false; }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
@@ -5844,6 +5846,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     last_batch_ = false;
     split_logits_materialized_ = false;
     head_logits_materialized_ = false;
+    pl_handoff_src_T_ = 0;
+    pl_handoff_row_off_ = 0;
 #ifdef STRATA_WITH_LOOP
     // a cyclic split: which hop of the itinerary this call runs (the caller enters at the first)
     const int hop = (cyclic() && !bypass_loaded_) ? (cyc_entered_ ? cyc_hop_ : 0) : -1;
@@ -8312,11 +8316,7 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     sentinel_armed_ = done_sentinel_on() && !use_chunked && last_stage() && sentinel_ok && h_out_ != nullptr && T > 0 &&
                       (hflag_in_h_ != nullptr || hflag_out_h_ != nullptr);
     if (sentinel_armed_) {
-        if (osp_coherent_sync_on() || osp_coherent_flags_on()) {
-            for (int t = 0; t < T; ++t) ((volatile int32_t*) h_out_)[t] = -1;
-        } else {
-            ((volatile int32_t*) h_out_)[T - 1] = -1;
-        }
+        for (int t = 0; t < T; ++t) ((volatile int32_t*) h_out_)[t] = -1;
     }
     if (hflag_out_h_ != nullptr || herr_h_ != nullptr || hdrop_h_ != nullptr || sentinel_armed_) {
         if (hflag_out_h_ != nullptr && hflag_out_exp_d_ == nullptr) *(volatile uint32_t*) hflag_out_h_ = 0u;
@@ -8503,7 +8503,6 @@ bool Verifier::done(std::string& err) {
                               (herr_h_ == nullptr || *(volatile uint32_t*) herr_h_ == 0u);
     auto all_out_ready = [&]() -> bool {
         if (h_out_ == nullptr || fl_T_ <= 0) return false;
-        if (!(osp_coherent_sync_on() || osp_coherent_flags_on())) return ((volatile int32_t*) h_out_)[fl_T_ - 1] >= 0;
         for (int t = 0; t < fl_T_; ++t) {
             if (((volatile int32_t*) h_out_)[t] < 0) return false;
         }
@@ -8621,7 +8620,17 @@ bool Verifier::pl_commit_is_noop(int n_keep) const {
            one_token_self_commit() && !STRATA_QFUSE_BLOCKS_SELF_COMMIT();
 }
 
-bool Verifier::pl_commit_async(int n_keep, std::string& err, bool flush, int row0) {
+bool Verifier::pl_finalize_commit(bool flush, std::string& err) {
+    const OnDevice on_device(device_);
+    if (ev_commit_ == nullptr) { err = "verify: pipelined commit not prepared"; return false; }
+    if (cudaEventRecord(ev_commit_, cs_) != cudaSuccess) { err = "verify: event record failed"; return false; }
+    if (flush) (void) window_query();
+    commit_live_ = true;
+    commit_covered_ = false;
+    return true;
+}
+
+bool Verifier::pl_commit_async(int n_keep, std::string& err, bool flush, int row0, bool defer_finalize) {
     const bool qsa_only_req = (g_pl_commit_qsa_only_req == this);
     g_pl_commit_qsa_only_req = nullptr;
     const OnDevice on_device(device_);
@@ -8673,10 +8682,7 @@ bool Verifier::pl_commit_async(int n_keep, std::string& err, bool flush, int row
     }
     const cudaError_t le = cudaGraphLaunch(exec_to_launch, cs_);
     if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
-    if (cudaEventRecord(ev_commit_, cs_) != cudaSuccess) { err = "verify: event record failed"; return false; }
-    if (flush) (void) window_query();
-    commit_live_ = true;
-    commit_covered_ = false;
+    if (!defer_finalize && !pl_finalize_commit(flush, err)) return false;
     if (ple_stage())
         for (int t = 0; t < n_keep; ++t) {
             ss_->ple_prev[0] = ss_->ple_prev[1];
@@ -8686,13 +8692,13 @@ bool Verifier::pl_commit_async(int n_keep, std::string& err, bool flush, int row
     return true;
 }
 
-bool pl_commit_async_qsa_only(Verifier& v, int n_keep, std::string& err, bool flush, int row0) {
+bool pl_commit_async_qsa_only(Verifier& v, int n_keep, std::string& err, bool flush, int row0, bool defer_finalize) {
     struct Guard {
         const Verifier*& slot;
         explicit Guard(const Verifier*& s, const Verifier* val) : slot(s) { slot = val; }
         ~Guard() { slot = nullptr; }
     } guard(g_pl_commit_qsa_only_req, &v);
-    return v.pl_commit_async(n_keep, err, flush, row0);
+    return v.pl_commit_async(n_keep, err, flush, row0, defer_finalize);
 }
 
 bool Verifier::set_gdn_bank_b1(float* state_b1) {
@@ -8740,13 +8746,29 @@ bool Verifier::set_alt_roots_enabled(bool on) {
     if (device_ < 0 || g_ == nullptr || max_t_ < 2) return false;
     const OnDevice on_device(device_);
     if (lb_ == 0 && !last_stage()) {
-        if (h_t_main_ == nullptr && !mapped(64, (void**) &h_t_main_, (void**) &m_t_main_)) return false;
+        if (ss_ != nullptr && ss_->ple.ready()) {
+            const char* pb_env = std::getenv("STRATA_PLE_BATCH");
+            const bool pb_enabled = !pb_env || pb_env[0] != '0';
+            const bool pb_eq_1 = pb_env != nullptr && pb_env[0] == '1';
+            const bool ple_batch_kv_ok = pb_enabled && ss_->ple.w.key_bf16 != nullptr &&
+                                         ss_->ple.w.value_bf16 != nullptr &&
+                                         strata::kernels::ple_native_bf16_enabled() &&
+                                         strata::kernels::ple_native_postops_enabled();
+            const bool nkey = ss_->ple.w.key_native_data != nullptr && ss_->ple.w.key_bf16 == nullptr;
+            const bool ple_batched_ok = !ple_batch_kv_ok && pb_eq_1 &&
+                                        (ss_->ple.w.key_bf16 != nullptr || nkey) &&
+                                        strata::kernels::ple_native_bf16_enabled() &&
+                                        strata::kernels::ple_native_postops_enabled() &&
+                                        (int) (g_->hc * g_->n_embd) == strata::kernels::NG_HC_DIM;
+            if (!ple_batch_kv_ok && !ple_batched_ok) return false;
+        }
+        if (h_t_main_ == nullptr && !mapped_flag_word(64, (void**) &h_t_main_, (void**) &m_t_main_)) return false;
         h_t_main_[0] = max_t_;
         if (d_t_main_ == nullptr) {
             if (cudaMalloc((void**) &d_t_main_, 64) != cudaSuccess) { (void) cudaGetLastError(); return false; }
             if (cudaMemset(d_t_main_, 0, 64) != cudaSuccess) { (void) cudaGetLastError(); return false; }
         }
-        if (h_commit_row0_ == nullptr && !mapped(64, (void**) &h_commit_row0_, (void**) &m_commit_row0_)) return false;
+        if (h_commit_row0_ == nullptr && !mapped_flag_word(64, (void**) &h_commit_row0_, (void**) &m_commit_row0_)) return false;
         h_commit_row0_[0] = 0;
         if (d_commit_row0_ == nullptr) {
             if (cudaMalloc((void**) &d_commit_row0_, 64) != cudaSuccess) { (void) cudaGetLastError(); return false; }
@@ -8760,7 +8782,7 @@ bool Verifier::set_alt_roots_enabled(bool on) {
         }
     }
     if (lb_ > 0) {
-        if (h_hoff_sel_ == nullptr && !mapped(64, (void**) &h_hoff_sel_, (void**) &m_hoff_sel_)) return false;
+        if (h_hoff_sel_ == nullptr && !mapped_flag_word(64, (void**) &h_hoff_sel_, (void**) &m_hoff_sel_)) return false;
         h_hoff_sel_[0] = 0;
         h_hoff_sel_[1] = 0;
         if (d_hoff_sel_ == nullptr) {

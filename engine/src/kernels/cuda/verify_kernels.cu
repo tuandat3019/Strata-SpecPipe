@@ -253,6 +253,14 @@ bool gdn_fuse_norm_on() {
     return on;
 }
 
+[[maybe_unused]] bool router_w32_v4_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_ROUTER_W32_V4");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
 [[maybe_unused]] bool coherent_spin_backoff_on() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_COHERENT_SPIN_BACKOFF");
@@ -787,7 +795,7 @@ __global__ void __launch_bounds__(S) gdn_conv_ab_64blk_w64_kernel(
 }
 
 // STRATA_GDN_CONVAB_1D (gfx1030 / wave32): 1D grid (ab_blocks + conv_blocks * T) eliminating T-stride waste,
-// <= 64 VGPR (0 private scratch), and slc non-temporal loads on wa/wb.
+// <= 64 VGPR (0 private scratch), software-pipelined jj, and slc=0 cached loads on wa/wb.
 template <int MAX_T, bool EXACT_T, bool NT_W>
 __device__ __forceinline__ void gdn_ab_1d_pass(const STRATA_VK_GLOBAL_AS uint4* __restrict__ w4,
                                                const float* __restrict__ x, int j, int n, int T,
@@ -804,8 +812,75 @@ __device__ __forceinline__ void gdn_ab_1d_pass(const STRATA_VK_GLOBAL_AS uint4* 
         }
         gdn_ab_pass_tok(w0, w1, w2, w3, w4f, w5, w6, w7, x, j, n, k, acc[k]);
 #if defined(__HIP_DEVICE_COMPILE__)
-        asm volatile("" : "+v"(acc[k]) :: "memory");
+        asm volatile("" : "+v"(acc[k]));
 #endif
+    }
+}
+
+template <int MAX_T, bool EXACT_T, bool NT_W, int N_CHUNKS>
+__device__ __forceinline__ void gdn_ab_1d_run_chunks(const STRATA_VK_GLOBAL_AS uint4* __restrict__ w4,
+                                                     const STRATA_VK_GLOBAL_AS float* __restrict__ x_base,
+                                                     int lane, int n, int T, float (&acc)[MAX_T]) {
+    constexpr int STEP = 32;
+    auto load_w = [&](int j) -> uint4 {
+        return NT_W ? vk_nt_load_u4(w4 + j) : vk_ca_load_u4(w4 + j);
+    };
+    auto load_x_pair = [&](int j, int k, float4& xa, float4& xb) {
+        const STRATA_VK_GLOBAL_AS float* xt = x_base + (size_t) k * n + j * 8;
+        xa = vk_ca_load_f4(reinterpret_cast<const STRATA_VK_GLOBAL_AS float4*>(xt));
+        xb = vk_ca_load_f4(reinterpret_cast<const STRATA_VK_GLOBAL_AS float4*>(xt + 4));
+    };
+    uint4 wv = load_w(lane);
+    float4 xa, xb;
+    load_x_pair(lane, 0, xa, xb);
+#pragma unroll 2
+    for (int jj = 0; jj < N_CHUNKS; ++jj) {
+        const int j = lane + STEP * jj;
+        uint4 next_wv{};
+        if (jj + 1 < N_CHUNKS) next_wv = load_w(j + STEP);
+        float4 next_xa0{}, next_xb0{};
+        if constexpr (MAX_T == 1) {
+            if (jj + 1 < N_CHUNKS) load_x_pair(j + STEP, 0, next_xa0, next_xb0);
+        }
+        const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);
+        const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xffff0000u);
+        const float w4f = __uint_as_float(wv.z << 16), w5 = __uint_as_float(wv.z & 0xffff0000u);
+        const float w6 = __uint_as_float(wv.w << 16), w7 = __uint_as_float(wv.w & 0xffff0000u);
+#pragma unroll
+        for (int k = 0; k < MAX_T; ++k) {
+            if constexpr (!EXACT_T) {
+                if (k >= T) break;
+            }
+            float4 nxa{}, nxb{};
+            if constexpr (MAX_T > 1) {
+                const bool has_next_k = (k + 1 < MAX_T) && (EXACT_T || (k + 1 < T));
+                if (has_next_k) {
+                    load_x_pair(j, k + 1, nxa, nxb);
+                } else if (jj + 1 < N_CHUNKS) {
+                    load_x_pair(j + STEP, 0, nxa, nxb);
+                }
+            }
+            float a = acc[k];
+            a = fmaf(w0, xa.x, a); a = fmaf(w1, xa.y, a);
+            a = fmaf(w2, xa.z, a); a = fmaf(w3, xa.w, a);
+            a = fmaf(w4f, xb.x, a); a = fmaf(w5, xb.y, a);
+            a = fmaf(w6, xb.z, a); a = fmaf(w7, xb.w, a);
+            acc[k] = a;
+#if defined(__HIP_DEVICE_COMPILE__)
+            asm volatile("" : "+v"(acc[k]));
+#endif
+            if constexpr (MAX_T > 1) {
+                xa = nxa;
+                xb = nxb;
+            }
+        }
+        if (jj + 1 < N_CHUNKS) {
+            wv = next_wv;
+            if constexpr (MAX_T == 1) {
+                xa = next_xa0;
+                xb = next_xb0;
+            }
+        }
     }
 }
 
@@ -822,22 +897,17 @@ __device__ __forceinline__ void gdn_ab_1d_body(const int bx, const float* __rest
     const int r = is_beta ? row - h_v : row;
     const STRATA_VK_GLOBAL_AS uint4* w4 = vk_readfirstlane_cptr(
         reinterpret_cast<const uint4*>((is_beta ? wb : wa) + (size_t) r * n));
+    const STRATA_VK_GLOBAL_AS float* x_base = vk_readfirstlane_cptr(x);
     float acc[MAX_T];
 #pragma unroll
     for (int k = 0; k < MAX_T; ++k) acc[k] = 0.0f;
 #ifdef STRATA_Q4_OPT
     if (fast != 0 && n == 2048) {
-#pragma unroll 1
-        for (int jj = 0; jj < 256 / STEP; ++jj) {
-            gdn_ab_1d_pass<MAX_T, EXACT_T, NT_W>(w4, x, lane + STEP * jj, n, T, acc);
-        }
+        gdn_ab_1d_run_chunks<MAX_T, EXACT_T, NT_W, 256 / STEP>(w4, x_base, lane, n, T, acc);
     } else
 #endif
     if (fast != 0 && n == 2560) {
-#pragma unroll 1
-        for (int jj = 0; jj < 320 / STEP; ++jj) {
-            gdn_ab_1d_pass<MAX_T, EXACT_T, NT_W>(w4, x, lane + STEP * jj, n, T, acc);
-        }
+        gdn_ab_1d_run_chunks<MAX_T, EXACT_T, NT_W, 320 / STEP>(w4, x_base, lane, n, T, acc);
     } else {
         for (int j = lane; j < n / 8; j += STEP) {
             gdn_ab_1d_pass<MAX_T, EXACT_T, NT_W>(w4, x, j, n, T, acc);
@@ -873,12 +943,12 @@ __global__ void __launch_bounds__(S, 8) gdn_conv_ab_1d_kernel(
         const float* __restrict__ dt, const float* __restrict__ ssm_a,
         float* __restrict__ gate, float* __restrict__ beta, int n, int h_v, int T,
         int fast, void* conv_b1 = nullptr, const int32_t* bank_sel_d = nullptr,
-        const int32_t* t_main_d = nullptr) {
+        const int32_t* t_main_d = nullptr, uint32_t conv_mul = 0u, uint32_t conv_shift = 0u) {
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx906__) || defined(__GFX9__))
     (void) conv_blocks; (void) hist; (void) qkv; (void) w; (void) h; (void) C; (void) qk_heads;
     (void) eps; (void) t_begin; (void) commit; (void) x; (void) wa; (void) wb; (void) dt;
     (void) ssm_a; (void) gate; (void) beta; (void) n; (void) h_v; (void) T; (void) fast;
-    (void) conv_b1; (void) bank_sel_d; (void) t_main_d;
+    (void) conv_b1; (void) bank_sel_d; (void) t_main_d; (void) conv_mul; (void) conv_shift;
     return;
 #else
     const int ab_blocks = (2 * h_v + 1) / 2;
@@ -889,8 +959,24 @@ __global__ void __launch_bounds__(S, 8) gdn_conv_ab_1d_kernel(
         }
     } else {
         const int idx = bx - ab_blocks;
-        const int by = idx / conv_blocks;
-        const int cbx = idx - by * conv_blocks;
+        int by = 0;
+        int cbx = idx;
+        if constexpr (EXACT_T && MAX_T == 1) {
+            by = 0;
+            cbx = idx;
+        } else if (conv_mul != 0u) {
+            by = (int) (((uint64_t) (uint32_t) idx * (uint64_t) conv_mul) >> (32u + conv_shift));
+            cbx = idx - by * conv_blocks;
+        } else if ((conv_blocks & (conv_blocks - 1)) == 0) {
+            const int sh = __ffs(conv_blocks) - 1;
+            by = idx >> sh;
+            cbx = idx & (conv_blocks - 1);
+        } else {
+            while (cbx >= conv_blocks) {
+                cbx -= conv_blocks;
+                ++by;
+            }
+        }
         hist = vk_select_bank_mut(hist, conv_b1, bank_sel_d, 0);
         gdn_conv_l2_body(cbx, by, hist, qkv, w, h, C, qk_heads, eps, t_begin, commit, t_main_d);
     }
@@ -2115,9 +2201,16 @@ __global__ void __launch_bounds__(S * OUT_RG) gdn_out_norm_kernel(const float* _
     float oc = 0.0f, sq_part = 0.0f;
     if (rg == 0) {
         oc = y[(size_t) t * value_dim + head * S + col];
-        sq_part = oc * oc;
+#if defined(__HIPCC__)
+        {
+#pragma clang fp contract(off)
+            sq_part = __fmul_rn(oc, oc);
+        }
+#else
+        sq_part = __fmul_rn(oc, oc);
+#endif
     }
-    sq_part = gdn_wsum32(sq_part);
+    sq_part = gdn_wsum32_exact(sq_part);
     if ((tid & 31) == 0) wsum[tid >> 5] = sq_part;
     __syncthreads();
     if (rg == 0) {
@@ -2877,15 +2970,23 @@ void launch_gdn_conv_ab_1d(unsigned grid_x, cudaStream_t st, int conv_blocks, fl
                            const float* dt, const float* ssm_a, float* gate, float* beta, int n_embd, int h_v,
                            int n_tok, int fast, void* conv_b1, const int32_t* bank_sel_d,
                            const int32_t* t_main_d) {
+    uint32_t conv_mul = 0u, conv_shift = 0u;
+    if (conv_blocks > 1 && (conv_blocks & (conv_blocks - 1)) != 0) {
+        uint32_t s = 0u;
+        for (uint32_t d = (uint32_t) conv_blocks; d > 1u; d >>= 1) ++s;
+        conv_mul = (uint32_t) (((1ULL << (32u + s)) + (uint64_t) (uint32_t) conv_blocks - 1ULL) /
+                               (uint64_t) (uint32_t) conv_blocks);
+        conv_shift = s;
+    }
     switch (n_tok) {
-        case 1: gdn_conv_ab_1d_kernel<1, true, NT_W><<<grid_x, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast, conv_b1, bank_sel_d, t_main_d); break;
-        case 2: gdn_conv_ab_1d_kernel<2, true, NT_W><<<grid_x, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast, conv_b1, bank_sel_d, t_main_d); break;
-        case 3: gdn_conv_ab_1d_kernel<3, true, NT_W><<<grid_x, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast, conv_b1, bank_sel_d, t_main_d); break;
-        case 4: gdn_conv_ab_1d_kernel<4, true, NT_W><<<grid_x, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast, conv_b1, bank_sel_d, t_main_d); break;
-        case 5: gdn_conv_ab_1d_kernel<5, true, NT_W><<<grid_x, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast, conv_b1, bank_sel_d, t_main_d); break;
-        case 6: gdn_conv_ab_1d_kernel<6, true, NT_W><<<grid_x, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast, conv_b1, bank_sel_d, t_main_d); break;
-        case 7: case 8: gdn_conv_ab_1d_kernel<kVerifyNarrowT, false, NT_W><<<grid_x, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast, conv_b1, bank_sel_d, t_main_d); break;
-        default: gdn_conv_ab_1d_kernel<kVerifyMaxT, false, NT_W><<<grid_x, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast, conv_b1, bank_sel_d, t_main_d); break;
+        case 1: gdn_conv_ab_1d_kernel<1, true, NT_W><<<grid_x, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast, conv_b1, bank_sel_d, t_main_d, conv_mul, conv_shift); break;
+        case 2: gdn_conv_ab_1d_kernel<2, true, NT_W><<<grid_x, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast, conv_b1, bank_sel_d, t_main_d, conv_mul, conv_shift); break;
+        case 3: gdn_conv_ab_1d_kernel<3, true, NT_W><<<grid_x, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast, conv_b1, bank_sel_d, t_main_d, conv_mul, conv_shift); break;
+        case 4: gdn_conv_ab_1d_kernel<4, true, NT_W><<<grid_x, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast, conv_b1, bank_sel_d, t_main_d, conv_mul, conv_shift); break;
+        case 5: gdn_conv_ab_1d_kernel<5, true, NT_W><<<grid_x, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast, conv_b1, bank_sel_d, t_main_d, conv_mul, conv_shift); break;
+        case 6: gdn_conv_ab_1d_kernel<6, true, NT_W><<<grid_x, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast, conv_b1, bank_sel_d, t_main_d, conv_mul, conv_shift); break;
+        case 7: case 8: gdn_conv_ab_1d_kernel<kVerifyNarrowT, false, NT_W><<<grid_x, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast, conv_b1, bank_sel_d, t_main_d, conv_mul, conv_shift); break;
+        default: gdn_conv_ab_1d_kernel<kVerifyMaxT, false, NT_W><<<grid_x, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast, conv_b1, bank_sel_d, t_main_d, conv_mul, conv_shift); break;
     }
 }
 
@@ -2945,9 +3046,9 @@ void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv
     } else if (gdn_convab_1d_on()) {
         const int ab_blocks = (2 * h_v + 1) / 2;
         const unsigned grid_x = (unsigned) (ab_blocks + conv_blocks * n_tok);
-        launch_gdn_conv_ab_1d<true>(grid_x, st, conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin,
-                                    commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast,
-                                    conv_b1, bank_sel_d, t_main_d);
+        launch_gdn_conv_ab_1d<false>(grid_x, st, conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin,
+                                     commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast,
+                                     conv_b1, bank_sel_d, t_main_d);
     } else {
         const dim3 grid((unsigned) (conv_blocks + (2 * h_v + 1) / 2), (unsigned) n_tok);
         launch_gdn_conv_ab<false, false>(grid, st, conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin,
@@ -3363,7 +3464,11 @@ __global__ void wait_handoff_gen_kernel(const uint32_t* flag, const uint32_t* ex
     constexpr unsigned long long kWddmCapNs = 1'200'000'000ull;
     if (timeout_ns == 0ull || timeout_ns > kWddmCapNs) timeout_ns = kWddmCapNs;
 #endif
+#if defined(__HIP_DEVICE_COMPILE__)
+    const uint32_t target = __hip_atomic_load(expected_val, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
     const uint32_t target = *(const volatile uint32_t*) expected_val;
+#endif
     const unsigned long long t0 = timeout_ns ? strata_now_ns() : 0ull;
 #if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
     unsigned sleep_ns = 100u;
@@ -3371,7 +3476,7 @@ __global__ void wait_handoff_gen_kernel(const uint32_t* flag, const uint32_t* ex
     uint32_t iter = 0;
     for (;;) {
 #if defined(__HIP_DEVICE_COMPILE__)
-        const uint32_t cur = __hip_atomic_load(flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+        const uint32_t cur = __hip_atomic_load(flag, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
 #else
         const uint32_t cur = *(const volatile uint32_t*) flag;
 #endif
@@ -3381,15 +3486,19 @@ __global__ void wait_handoff_gen_kernel(const uint32_t* flag, const uint32_t* ex
         if (sleep_ns < 1000u) sleep_ns = sleep_ns < 500u ? (sleep_ns << 1) : 1000u;
 #elif defined(__HIP_DEVICE_COMPILE__)
         if constexpr (COHERENT_SPIN) {
-            __builtin_amdgcn_s_sleep(4);
+            __builtin_amdgcn_s_sleep(8);
         } else {
-            __builtin_amdgcn_s_sleep(2);
+            __builtin_amdgcn_s_sleep(4);
         }
 #else
         strata_spin_pause();
 #endif
         if (timeout_ns && (++iter & 255u) == 0u && strata_now_ns() - t0 > timeout_ns) {
+#if defined(__HIP_DEVICE_COMPILE__)
+            __builtin_nontemporal_store(1u, err);
+#else
             *(volatile uint32_t*) err = 1u;
+#endif
             __threadfence_system();
             return;
         }
@@ -3406,20 +3515,31 @@ __device__ __forceinline__ void handoff_publish_finish(uint32_t* counter, uint32
     if (threadIdx.x == 0) {
         const uint32_t prev = atomicAdd(counter, 1u);
         if (prev == gridDim.x - 1) {   // every block's payload is out: raise the next stage's flag
+#if defined(__HIP_DEVICE_COMPILE__)
+            (void) atomicExch(counter, 0u);
+#else
             *(volatile uint32_t*) counter = 0u;
+#endif
             __threadfence_system();
             if (drop == nullptr || *drop == 0u) {   // test hook (STRATA_TEST_HANDOFF_DROP): a lost publish
                 if constexpr (HAS_GEN) {
+#if defined(__HIP_DEVICE_COMPILE__)
+                    const uint32_t gen = __hip_atomic_load(expected_val, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+                    __threadfence_system();
+                    __builtin_nontemporal_store(gen, flag);
+                    __threadfence_system();
+#else
                     const uint32_t gen = *(const volatile uint32_t*) expected_val;
                     __threadfence_system();
-#if defined(__HIP_DEVICE_COMPILE__)
-                    __hip_atomic_store(flag, gen, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-#else
                     *(volatile uint32_t*) flag = gen;
-#endif
                     __threadfence_system();
+#endif
                 } else {
+#if defined(__HIP_DEVICE_COMPILE__)
+                    __builtin_nontemporal_store(1u, flag);
+#else
                     *(volatile uint32_t*) flag = 1u;
+#endif
                     __threadfence_system();
                 }
             }
@@ -3483,9 +3603,17 @@ __global__ void handoff_unpack_f4_kernel(float4* __restrict__ R4, float4* __rest
 #if defined(__HIPCC__)
     const int64_t nr = nr4 * 4, nb = nb4 * 4, n = (nr4 + nb4 + ni4) * 4;
     const int64_t rr = rr4 * 4, br = br4 * 4, ir = ir4 * 4;
+#if defined(__HIP_DEVICE_COMPILE__)
+    const int64_t src_T = hoff_sel_d != nullptr
+        ? (int64_t) __hip_atomic_load(hoff_sel_d, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) : 0;
+    const bool use_sel = (src_T > 0);
+    const int64_t row_off = use_sel
+        ? (int64_t) __hip_atomic_load(hoff_sel_d + 1, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) : 0;
+#else
     const int64_t src_T = hoff_sel_d != nullptr ? (int64_t) hoff_sel_d[0] : 0;
     const bool use_sel = (src_T > 0);
     const int64_t row_off = use_sel ? (int64_t) hoff_sel_d[1] : 0;
+#endif
     const int64_t r_base = use_sel ? (row_off * rr) : 0;
     const int64_t b_base = use_sel ? (src_T * rr + row_off * br) : nr;
     const int64_t i_base = use_sel ? (src_T * (rr + br) + row_off * ir) : (nr + nb);
@@ -3530,9 +3658,17 @@ __global__ void handoff_unpack_f4_vec4_kernel(float4* __restrict__ R4, float4* _
     typedef float f4_t __attribute__((ext_vector_type(4)));
     const f4_t* __restrict__ h4 = reinterpret_cast<const f4_t*>(hin4);
     const int64_t n4 = nr4 + nb4 + ni4;
+#if defined(__HIP_DEVICE_COMPILE__)
+    const int64_t src_T = hoff_sel_d != nullptr
+        ? (int64_t) __hip_atomic_load(hoff_sel_d, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) : 0;
+    const bool use_sel = (src_T > 0);
+    const int64_t row_off = use_sel
+        ? (int64_t) __hip_atomic_load(hoff_sel_d + 1, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) : 0;
+#else
     const int64_t src_T = hoff_sel_d != nullptr ? (int64_t) hoff_sel_d[0] : 0;
     const bool use_sel = (src_T > 0);
     const int64_t row_off = use_sel ? (int64_t) hoff_sel_d[1] : 0;
+#endif
     const int64_t r_base4 = use_sel ? (row_off * rr4) : 0;
     const int64_t b_base4 = use_sel ? (src_T * rr4 + row_off * br4) : nr4;
     const int64_t i_base4 = use_sel ? (src_T * (rr4 + br4) + row_off * ir4) : (nr4 + nb4);
@@ -5529,6 +5665,182 @@ __global__ void __launch_bounds__(128, 4) bf16_router_fused_plan_256x8_w32_64cta
     }
 #endif
 }
+
+// STRATA_ROUTER_W32_V4 (gfx1030 / wave32): 64 expert CTAs (4 experts/CTA @ 2 waves/expert) + 1 parallel w_aux CTA
+// (grid=65, block=256), K_TILE=1024 2-pass s_x LDS staging (<= 26 KB static LDS -> >= 2 WGs/CU on RDNA2), single
+// running acc across both passes for exact 0-ULP FMA order, slc=0 cached weight loads, <= 64 VGPR, 0 priv/spill.
+template <int MODE, bool HAS_AUX, bool FAST>
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx906__) || defined(__GFX9__))
+__global__ void __launch_bounds__(256) bf16_router_fused_plan_256x8_w32_v4_kernel(
+#else
+__global__ void __launch_bounds__(256, 4) bf16_router_fused_plan_256x8_w32_v4_kernel(
+#endif
+    const float* __restrict__ x, const uint16_t* __restrict__ w_bf16,
+    const uint16_t* __restrict__ w_aux_bf16, float* __restrict__ y_aux,
+    float* __restrict__ logits_scratch, int32_t* __restrict__ ids, float* __restrict__ weights,
+    int n_tok, const int32_t* __restrict__ res_layer, const uint8_t* cache_base,
+    const unsigned long long* slot_off, long long blob, int32_t* __restrict__ plan,
+    long long capx, uint32_t* __restrict__ done_counter, volatile uint32_t* plan_err) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx906__) || defined(__GFX9__))
+    (void) x; (void) w_bf16; (void) w_aux_bf16; (void) y_aux;
+    (void) logits_scratch; (void) ids; (void) weights; (void) n_tok;
+    (void) res_layer; (void) cache_base; (void) slot_off; (void) blob;
+    (void) plan; (void) capx; (void) done_counter; (void) plan_err;
+    return;
+#else
+#pragma clang fp contract(off)
+    if constexpr (!HAS_AUX) { (void) w_aux_bf16; (void) y_aux; }
+    if constexpr (MODE == 0) (void) n_tok;
+    constexpr int K_TILE = 1024;
+    constexpr int PASS_NT = (MODE == 0) ? 1 : ((MODE == 2) ? 6 : 4);
+    constexpr int N_PASS = (MODE == 3) ? 2 : 1;
+    __shared__ __align__(16) float s_x[PASS_NT][K_TILE];
+    __shared__ float s_wB[4][4][PASS_NT];
+    const int tid = (int) threadIdx.x;
+    const int lane32 = tid & 31;
+    int wave32 = tid >> 5;
+#if defined(__HIP_DEVICE_COMPILE__)
+    wave32 = (int) __builtin_amdgcn_readfirstlane(wave32);
+#endif
+    const int expert_local = wave32 >> 1;
+    const int ab = wave32 & 1;
+    const bool is_aux = HAS_AUX && ((int) blockIdx.x == 64);
+    const bool active_wave = !is_aux || (expert_local == 0);
+    const int row = (int) blockIdx.x * 4 + expert_local;
+    const STRATA_VK_GLOBAL_AS uint4* w4 = nullptr;
+    if (active_wave) {
+        const uint16_t* row_bf16 = is_aux ? w_aux_bf16 : (w_bf16 + (size_t) (row & 255) * 2048);
+        w4 = vk_readfirstlane_cptr(reinterpret_cast<const uint4*>(row_bf16));
+    }
+    const int grp = lane32 & 7;
+    const int g = lane32 >> 3;
+    const int nt_total = (MODE == 0) ? 1 : n_tok;
+
+#pragma unroll
+    for (int pass = 0; pass < N_PASS; ++pass) {
+        const int k0 = pass * PASS_NT;
+        const int nt_p = (MODE == 0) ? 1 : ((nt_total - k0) < PASS_NT ? (nt_total - k0) : PASS_NT);
+        float acc[PASS_NT][4];
+#pragma unroll
+        for (int kp = 0; kp < PASS_NT; ++kp) {
+            acc[kp][0] = 0.0f;
+            acc[kp][1] = 0.0f;
+            acc[kp][2] = 0.0f;
+            acc[kp][3] = 0.0f;
+        }
+#pragma unroll
+        for (int kt = 0; kt < 2; ++kt) {
+            if (pass > 0 || kt > 0) __syncthreads();
+#pragma unroll
+            for (int kp = 0; kp < PASS_NT; ++kp) {
+                if (MODE == 0 || kp < nt_p) {
+                    const STRATA_VK_GLOBAL_AS float4* const xk4 = reinterpret_cast<const STRATA_VK_GLOBAL_AS float4*>(
+                        vk_readfirstlane_cptr(x + (size_t) (k0 + kp) * 2048 + kt * K_TILE));
+                    float4* sk4 = reinterpret_cast<float4*>(&s_x[kp][0]);
+                    sk4[tid] = vk_ca_load_f4(xk4 + tid);
+                }
+            }
+            __syncthreads();
+            if (active_wave) {
+                uint4 wv[2];
+#pragma unroll
+                for (int ql = 0; ql < 2; ++ql) {
+                    const int q = kt * 2 + ql;
+                    wv[ql] = vk_ca_load_u4(w4 + 64 * q + 32 * ab + lane32);
+                }
+#pragma unroll
+                for (int kp = 0; kp < PASS_NT; ++kp) {
+                    if (MODE == 0 || kp < nt_p) {
+                        const float4* sk4 = reinterpret_cast<const float4*>(&s_x[kp][0]);
+#pragma unroll
+                        for (int ql = 0; ql < 2; ++ql) {
+                            const int f4_i = 128 * ql + 64 * ab + 2 * lane32;
+                            vk_bf16_u4_dot_step(wv[ql], sk4[f4_i], sk4[f4_i + 1], acc[kp]);
+                        }
+                    }
+                }
+            }
+        }
+        if (active_wave) {
+#pragma unroll
+            for (int kp = 0; kp < PASS_NT; ++kp) {
+                if (MODE == 0 || kp < nt_p) {
+                    const float w_raw = vk_r32_fold_u4_exact(acc[kp], grp);
+                    const float w = (__float_as_uint(w_raw) == 0x80000000u) ? 0.0f : w_raw;
+                    if (ab == 0) {
+                        acc[kp][0] = w;
+                    } else if (grp == 0) {
+                        s_wB[expert_local][g][kp] = w;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        if (active_wave && ab == 0) {
+#pragma unroll
+            for (int kp = 0; kp < PASS_NT; ++kp) {
+                if (MODE == 0 || kp < nt_p) {
+                    float sum04 = acc[kp][0] + s_wB[expert_local][g][kp];
+                    sum04 += vk_dpp_xor_f<16>(sum04);
+                    const float total = sum04 + vk_dpp_xor_f<8>(sum04);
+                    if (lane32 == 0) {
+                        const int kg = k0 + kp;
+                        if (is_aux) y_aux[kg] = total;
+                        else logits_scratch[(size_t) kg * 256 + row] = total;
+                    }
+                }
+            }
+        }
+    }
+    if (is_aux) return;
+
+    __syncthreads();
+#if defined(__HIP_DEVICE_COMPILE__)
+#if defined(__GFX12__)
+    asm volatile("s_wait_storecnt 0x0" ::: "memory");
+#elif defined(__GFX10__) || defined(__GFX11__) || defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__)
+    asm volatile("s_waitcnt vmcnt(0)\n\ts_waitcnt_vscnt null, 0" ::: "memory");
+#else
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+#endif
+#endif
+    __syncthreads();
+
+    __shared__ int s_last;
+    if (tid == 0) {
+#if defined(__HIP_DEVICE_COMPILE__)
+        const unsigned prev = __hip_atomic_fetch_add(done_counter, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        const bool is_last = (prev == 63u);
+        if (is_last) __hip_atomic_store(done_counter, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        s_last = is_last ? 1 : 0;
+#else
+        (void) done_counter;
+        s_last = 0;
+#endif
+    }
+    __syncthreads();
+    if (!s_last) return;
+
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+#endif
+
+    const int lane = tid & 31;
+    const int tk = tid >> 5;
+    if constexpr (MODE == 0) {
+        if (tk == 0) {
+            route_and_plan_256x8_t1_body<true>(
+                logits_scratch, ids, weights, res_layer, cache_base, slot_off, blob, plan, capx, plan_err, lane);
+        }
+    } else if constexpr (MODE == 1) {
+        route_and_plan_256x8_m4_body<true, FAST, false>(
+            logits_scratch, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, plan_err, lane, tk);
+    } else {
+        route_and_plan_256x8_m8_generic_body<true>(
+            logits_scratch, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, plan_err, lane, tk, tid, 256);
+    }
+#endif
+}
 #endif   // __HIPCC__
 
 #if defined(__HIPCC__) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700   // __match_any_sync or warp32 shfl
@@ -5975,7 +6287,7 @@ bool router_fused_plan_on() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_ROUTER_FUSED_PLAN");
         if (v != nullptr && v[0] != '\0') return std::atoi(v) != 0;
-        return router_fused_v3_on() || router_w64_v4_on() || router_w32_64cta_on();
+        return router_fused_v3_on() || router_w64_v4_on() || router_w32_64cta_on() || router_w32_v4_on();
     }();
     return on;
 }
@@ -5989,9 +6301,16 @@ void launch_bf16_router_fused_plan_256x8_mode(
     const int32_t* res_layer, const uint8_t* cache_base,
     const unsigned long long* slot_off, long long blob, int32_t* plan,
     long long capx, uint32_t* done_counter, cudaStream_t st, uint32_t* plan_err,
-    bool wave64, bool v2, bool v3, bool w64_v4, bool w32_64cta) {
+    bool wave64, bool v2, bool v3, bool w64_v4, bool w32_64cta, bool w32_v4) {
     if (w64_v4) {
         bf16_router_fused_plan_256x8_w64_v4_kernel<MODE, HAS_AUX, W64_LOCKSTEP, FAST><<<52u, 320u, 0, st>>>(
+            x, w_bf16, w_aux_bf16, y_aux, logits_scratch, ids, weights, n_tok,
+            res_layer, cache_base, slot_off, blob, plan, capx, done_counter, plan_err);
+        return;
+    }
+    if (w32_v4) {
+        const unsigned grid = HAS_AUX ? 65u : 64u;
+        bf16_router_fused_plan_256x8_w32_v4_kernel<MODE, HAS_AUX, FAST><<<grid, 256u, 0, st>>>(
             x, w_bf16, w_aux_bf16, y_aux, logits_scratch, ids, weights, n_tok,
             res_layer, cache_base, slot_off, blob, plan, capx, done_counter, plan_err);
         return;
@@ -6049,28 +6368,28 @@ void launch_bf16_router_fused_plan_256x8_tok(
     const int32_t* res_layer, const uint8_t* cache_base,
     const unsigned long long* slot_off, long long blob, int32_t* plan,
     long long capx, uint32_t* done_counter, cudaStream_t st, uint32_t* plan_err,
-    bool wave64, bool v2, bool v3, bool w64_v4, bool w32_64cta) {
-    const bool use_mode3 = (v3 || w64_v4 || w32_64cta);
+    bool wave64, bool v2, bool v3, bool w64_v4, bool w32_64cta, bool w32_v4) {
+    const bool use_mode3 = (v3 || w64_v4 || w32_64cta || w32_v4);
     if (n_tok == 1) {
         launch_bf16_router_fused_plan_256x8_mode<0, HAS_AUX, W64_LOCKSTEP, FAST>(
             x, w_bf16, w_aux_bf16, y_aux, logits_scratch, ids, weights, n_tok,
             res_layer, cache_base, slot_off, blob, plan, capx, done_counter, st, plan_err,
-            wave64, v2, v3, w64_v4, w32_64cta);
+            wave64, v2, v3, w64_v4, w32_64cta, w32_v4);
     } else if (n_tok <= 4) {
         launch_bf16_router_fused_plan_256x8_mode<1, HAS_AUX, W64_LOCKSTEP, FAST>(
             x, w_bf16, w_aux_bf16, y_aux, logits_scratch, ids, weights, n_tok,
             res_layer, cache_base, slot_off, blob, plan, capx, done_counter, st, plan_err,
-            wave64, v2, v3, w64_v4, w32_64cta);
+            wave64, v2, v3, w64_v4, w32_64cta, w32_v4);
     } else if (!use_mode3 || n_tok <= 6) {
         launch_bf16_router_fused_plan_256x8_mode<2, HAS_AUX, W64_LOCKSTEP, FAST>(
             x, w_bf16, w_aux_bf16, y_aux, logits_scratch, ids, weights, n_tok,
             res_layer, cache_base, slot_off, blob, plan, capx, done_counter, st, plan_err,
-            wave64, v2, v3, w64_v4, w32_64cta);
+            wave64, v2, v3, w64_v4, w32_64cta, w32_v4);
     } else {
         launch_bf16_router_fused_plan_256x8_mode<3, HAS_AUX, W64_LOCKSTEP, FAST>(
             x, w_bf16, w_aux_bf16, y_aux, logits_scratch, ids, weights, n_tok,
             res_layer, cache_base, slot_off, blob, plan, capx, done_counter, st, plan_err,
-            wave64, v2, v3, w64_v4, w32_64cta);
+            wave64, v2, v3, w64_v4, w32_64cta, w32_v4);
     }
 }
 }  // namespace
@@ -6121,6 +6440,7 @@ bool bf16_router_fused_plan_256x8(
     const bool v3 = router_fused_v3_on() && v3_align;
     const bool w64_v4 = wave64 && router_w64_v4_on() && v3_align;
     const bool w32_64cta = !wave64 && router_w32_64cta_on() && v3_align;
+    const bool w32_v4 = !wave64 && router_w32_v4_on() && v3_align;
     const bool w64_lockstep = wave64 && rap_w64_on;
     const cudaStream_t st = (cudaStream_t) stream;
     const uint16_t* bw = static_cast<const uint16_t*>(w_bf16);
@@ -6128,19 +6448,19 @@ bool bf16_router_fused_plan_256x8(
     if (vk_selftest_auto_on()) maybe_run_vk_selftest_once(stream);
     if (has_aux) {
         if (w64_lockstep) {
-            if (fast) launch_bf16_router_fused_plan_256x8_tok<true, true, true>(x, bw, baw, y_aux, logits_scratch, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, done_counter, st, plan_err, true, v2, v3, w64_v4, false);
-            else      launch_bf16_router_fused_plan_256x8_tok<true, true, false>(x, bw, baw, y_aux, logits_scratch, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, done_counter, st, plan_err, true, v2, v3, w64_v4, false);
+            if (fast) launch_bf16_router_fused_plan_256x8_tok<true, true, true>(x, bw, baw, y_aux, logits_scratch, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, done_counter, st, plan_err, true, v2, v3, w64_v4, false, false);
+            else      launch_bf16_router_fused_plan_256x8_tok<true, true, false>(x, bw, baw, y_aux, logits_scratch, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, done_counter, st, plan_err, true, v2, v3, w64_v4, false, false);
         } else {
-            if (fast) launch_bf16_router_fused_plan_256x8_tok<true, false, true>(x, bw, baw, y_aux, logits_scratch, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, done_counter, st, plan_err, wave64, v2, v3, w64_v4, w32_64cta);
-            else      launch_bf16_router_fused_plan_256x8_tok<true, false, false>(x, bw, baw, y_aux, logits_scratch, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, done_counter, st, plan_err, wave64, v2, v3, w64_v4, w32_64cta);
+            if (fast) launch_bf16_router_fused_plan_256x8_tok<true, false, true>(x, bw, baw, y_aux, logits_scratch, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, done_counter, st, plan_err, wave64, v2, v3, w64_v4, w32_64cta, w32_v4);
+            else      launch_bf16_router_fused_plan_256x8_tok<true, false, false>(x, bw, baw, y_aux, logits_scratch, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, done_counter, st, plan_err, wave64, v2, v3, w64_v4, w32_64cta, w32_v4);
         }
     } else {
         if (w64_lockstep) {
-            if (fast) launch_bf16_router_fused_plan_256x8_tok<false, true, true>(x, bw, nullptr, nullptr, logits_scratch, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, done_counter, st, plan_err, true, v2, v3, w64_v4, false);
-            else      launch_bf16_router_fused_plan_256x8_tok<false, true, false>(x, bw, nullptr, nullptr, logits_scratch, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, done_counter, st, plan_err, true, v2, v3, w64_v4, false);
+            if (fast) launch_bf16_router_fused_plan_256x8_tok<false, true, true>(x, bw, nullptr, nullptr, logits_scratch, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, done_counter, st, plan_err, true, v2, v3, w64_v4, false, false);
+            else      launch_bf16_router_fused_plan_256x8_tok<false, true, false>(x, bw, nullptr, nullptr, logits_scratch, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, done_counter, st, plan_err, true, v2, v3, w64_v4, false, false);
         } else {
-            if (fast) launch_bf16_router_fused_plan_256x8_tok<false, false, true>(x, bw, nullptr, nullptr, logits_scratch, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, done_counter, st, plan_err, wave64, v2, v3, w64_v4, w32_64cta);
-            else      launch_bf16_router_fused_plan_256x8_tok<false, false, false>(x, bw, nullptr, nullptr, logits_scratch, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, done_counter, st, plan_err, wave64, v2, v3, w64_v4, w32_64cta);
+            if (fast) launch_bf16_router_fused_plan_256x8_tok<false, false, true>(x, bw, nullptr, nullptr, logits_scratch, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, done_counter, st, plan_err, wave64, v2, v3, w64_v4, w32_64cta, w32_v4);
+            else      launch_bf16_router_fused_plan_256x8_tok<false, false, false>(x, bw, nullptr, nullptr, logits_scratch, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, done_counter, st, plan_err, wave64, v2, v3, w64_v4, w32_64cta, w32_v4);
         }
     }
     check("bf16_router_fused_plan_256x8");
@@ -6653,23 +6973,24 @@ bool verify_kernels_selftest(bool quiet) {
         const int32_t nk_full = T;
         const int32_t b01[2] = {0, 1};
         const int32_t b10[2] = {1, 0};
-        if (cudaMemcpyAsync(d_h.as<float>(), h_h.data(), h_h.size() * sizeof(float), cudaMemcpyHostToDevice, st) != cudaSuccess ||
-            cudaMemcpyAsync(d_qkv.as<float>(), h_qkv.data(), h_qkv.size() * sizeof(float), cudaMemcpyHostToDevice, st) != cudaSuccess ||
-            cudaMemcpyAsync(d_gate.as<float>(), h_gate.data(), h_gate.size() * sizeof(float), cudaMemcpyHostToDevice, st) != cudaSuccess ||
-            cudaMemcpyAsync(d_beta.as<float>(), h_beta.data(), h_beta.size() * sizeof(float), cudaMemcpyHostToDevice, st) != cudaSuccess ||
-            cudaMemcpyAsync(d_z.as<float>(), h_z.data(), h_z.size() * sizeof(float), cudaMemcpyHostToDevice, st) != cudaSuccess ||
-            cudaMemcpyAsync(d_gamma.as<float>(), h_gamma.data(), h_gamma.size() * sizeof(float), cudaMemcpyHostToDevice, st) != cudaSuccess ||
-            cudaMemcpyAsync(d_nkeep.as<int32_t>(), &nk_val, sizeof(int32_t), cudaMemcpyHostToDevice, st) != cudaSuccess ||
-            cudaMemcpyAsync(d_nkeep0.as<int32_t>(), &nk0_val, sizeof(int32_t), cudaMemcpyHostToDevice, st) != cudaSuccess ||
-            cudaMemcpyAsync(d_bank_01.as<int32_t>(), b01, sizeof(b01), cudaMemcpyHostToDevice, st) != cudaSuccess ||
-            cudaMemcpyAsync(d_bank_10.as<int32_t>(), b10, sizeof(b10), cudaMemcpyHostToDevice, st) != cudaSuccess) {
+        if (cudaMemcpy(d_h.as<float>(), h_h.data(), h_h.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(d_qkv.as<float>(), h_qkv.data(), h_qkv.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(d_gate.as<float>(), h_gate.data(), h_gate.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(d_beta.as<float>(), h_beta.data(), h_beta.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(d_z.as<float>(), h_z.data(), h_z.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(d_gamma.as<float>(), h_gamma.data(), h_gamma.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(d_nkeep.as<int32_t>(), &nk_val, sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(d_nkeep0.as<int32_t>(), &nk0_val, sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(d_bank_01.as<int32_t>(), b01, sizeof(b01), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(d_bank_10.as<int32_t>(), b10, sizeof(b10), cudaMemcpyHostToDevice) != cudaSuccess) {
             return log_fail("gdn H2D");
         }
 
         auto reset_states = [&]() -> bool {
-            return cudaMemcpyAsync(d_st_ref.as<float>(), h_st_init.data(), h_st_init.size() * sizeof(float), cudaMemcpyHostToDevice, st) == cudaSuccess &&
-                   cudaMemcpyAsync(d_st_b0.as<float>(), h_st_init.data(), h_st_init.size() * sizeof(float), cudaMemcpyHostToDevice, st) == cudaSuccess &&
-                   cudaMemcpyAsync(d_st_b1.as<float>(), h_st_init.data(), h_st_init.size() * sizeof(float), cudaMemcpyHostToDevice, st) == cudaSuccess;
+            return cudaStreamSynchronize(st) == cudaSuccess &&
+                   cudaMemcpy(d_st_ref.as<float>(), h_st_init.data(), h_st_init.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+                   cudaMemcpy(d_st_b0.as<float>(), h_st_init.data(), h_st_init.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+                   cudaMemcpy(d_st_b1.as<float>(), h_st_init.data(), h_st_init.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess;
         };
 
         std::vector<float> out_ref(h_z.size()), out_new(h_z.size()), st_ref_h(h_st_init.size()), st_b0_h(h_st_init.size()), st_b1_h(h_st_init.size());
@@ -6680,7 +7001,7 @@ bool verify_kernels_selftest(bool quiet) {
         if (!reset_states()) return log_fail("gdn reset A");
         DevBuf d_nkeep_full;
         if (!d_nkeep_full.alloc(sizeof(int32_t))) return log_fail("gdn nkeep_full alloc");
-        if (cudaMemcpyAsync(d_nkeep_full.as<int32_t>(), &nk_full, sizeof(int32_t), cudaMemcpyHostToDevice, st) != cudaSuccess ||
+        if (cudaMemcpy(d_nkeep_full.as<int32_t>(), &nk_full, sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMemsetAsync(d_y_ref.as<float>(), 0, h_z.size() * sizeof(float), st) != cudaSuccess ||
             cudaMemsetAsync(d_y_new.as<float>(), 0, h_z.size() * sizeof(float), st) != cudaSuccess) {
             return log_fail("gdn memset A");
@@ -6703,12 +7024,12 @@ bool verify_kernels_selftest(bool quiet) {
                 d_st_b1.as<void>(), d_bank_10.cas<int32_t>());
         }
         if (cudaGetLastError() != cudaSuccess ||
-            cudaMemcpyAsync(out_ref.data(), d_y_ref.cas<float>(), out_ref.size() * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-            cudaMemcpyAsync(out_new.data(), d_y_new.cas<float>(), out_new.size() * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-            cudaMemcpyAsync(st_ref_h.data(), d_st_ref.cas<float>(), state_elems * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-            cudaMemcpyAsync(st_b0_h.data(), d_st_b0.cas<float>(), state_elems * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-            cudaMemcpyAsync(st_b1_h.data(), d_st_b1.cas<float>(), state_elems * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-            cudaStreamSynchronize(st) != cudaSuccess) {
+            cudaStreamSynchronize(st) != cudaSuccess ||
+            cudaMemcpy(out_ref.data(), d_y_ref.cas<float>(), out_ref.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(out_new.data(), d_y_new.cas<float>(), out_new.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(st_ref_h.data(), d_st_ref.cas<float>(), state_elems * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(st_b0_h.data(), d_st_b0.cas<float>(), state_elems * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(st_b1_h.data(), d_st_b1.cas<float>(), state_elems * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
             return log_fail("gdn sync A");
         }
         if (std::memcmp(out_ref.data(), out_new.data(), out_ref.size() * sizeof(float)) != 0) return log_fail("gdn v3 y A");
@@ -6738,9 +7059,9 @@ bool verify_kernels_selftest(bool quiet) {
                 h_k, h_v, T, nullptr, t_out, d_z.cas<float>(), d_gamma.cas<float>(), 1e-6f, nullptr, d_done.as<int>());
         }
         if (cudaGetLastError() != cudaSuccess ||
-            cudaMemcpyAsync(out_ref.data(), d_y_ref.cas<float>(), out_ref.size() * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-            cudaMemcpyAsync(out_new.data(), d_y_new.cas<float>(), out_new.size() * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-            cudaStreamSynchronize(st) != cudaSuccess) {
+            cudaStreamSynchronize(st) != cudaSuccess ||
+            cudaMemcpy(out_ref.data(), d_y_ref.cas<float>(), out_ref.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(out_new.data(), d_y_new.cas<float>(), out_new.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
             return log_fail("gdn sync B");
         }
         if (std::memcmp(out_ref.data(), out_new.data(), out_ref.size() * sizeof(float)) != 0) return log_fail("gdn v3 fuse_norm B");
@@ -6759,10 +7080,11 @@ bool verify_kernels_selftest(bool quiet) {
                           d_h.cas<float>(), h_stride, d_gate.cas<float>(), d_beta.cas<float>(), gb_stride,
                           C, h_k, h_v, T, n_layers, d_nkeep.cas<int32_t>(), st, d_st_b1.as<void>(),
                           d_bank_01.cas<int32_t>(), (int) row0);
-        if (cudaMemcpyAsync(st_ref_h.data(), d_st_ref.cas<float>(), h_st_init.size() * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-            cudaMemcpyAsync(st_b0_h.data(), d_st_b0.cas<float>(), h_st_init.size() * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-            cudaMemcpyAsync(st_b1_h.data(), d_st_b1.cas<float>(), h_st_init.size() * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-            cudaStreamSynchronize(st) != cudaSuccess) {
+        if (cudaGetLastError() != cudaSuccess ||
+            cudaStreamSynchronize(st) != cudaSuccess ||
+            cudaMemcpy(st_ref_h.data(), d_st_ref.cas<float>(), h_st_init.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(st_b0_h.data(), d_st_b0.cas<float>(), h_st_init.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(st_b1_h.data(), d_st_b1.cas<float>(), h_st_init.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
             return log_fail("gdn sync C");
         }
         if (std::memcmp(st_ref_h.data(), st_b1_h.data(), h_st_init.size() * sizeof(float)) != 0) return log_fail("gdn commit_layers out-of-place");
@@ -6772,8 +7094,9 @@ bool verify_kernels_selftest(bool quiet) {
                           d_h.cas<float>(), h_stride, d_gate.cas<float>(), d_beta.cas<float>(), gb_stride,
                           C, h_k, h_v, T, n_layers, d_nkeep0.cas<int32_t>(), st, d_st_b1.as<void>(),
                           d_bank_10.cas<int32_t>(), 0);
-        if (cudaMemcpyAsync(st_b0_h.data(), d_st_b0.cas<float>(), h_st_init.size() * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-            cudaStreamSynchronize(st) != cudaSuccess) {
+        if (cudaGetLastError() != cudaSuccess ||
+            cudaStreamSynchronize(st) != cudaSuccess ||
+            cudaMemcpy(st_b0_h.data(), d_st_b0.cas<float>(), h_st_init.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
             return log_fail("gdn sync C0");
         }
         if (std::memcmp(st_b1_h.data(), st_b0_h.data(), h_st_init.size() * sizeof(float)) != 0) return log_fail("gdn commit_layers nkeep=0 copy");
@@ -6784,7 +7107,7 @@ bool verify_kernels_selftest(bool quiet) {
         for (float& v : h_cw1) v = next_f32(rng, 0.5f);
         DevBuf d_cw1;
         if (!d_cw1.alloc(h_cw1.size() * sizeof(float)) ||
-            cudaMemcpyAsync(d_cw1.as<float>(), h_cw1.data(), h_cw1.size() * sizeof(float), cudaMemcpyHostToDevice, st) != cudaSuccess ||
+            cudaMemcpy(d_cw1.as<float>(), h_cw1.data(), h_cw1.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMemsetAsync(d_y_ref.as<float>(), 0, C * sizeof(float), st) != cudaSuccess ||
             cudaMemsetAsync(d_y_new.as<float>(), 0, C * sizeof(float), st) != cudaSuccess) {
             return log_fail("gdn conv D init");
@@ -6793,12 +7116,13 @@ bool verify_kernels_selftest(bool quiet) {
                           C, 2 * h_k, 1e-6f, 1, st, 0, true);
         gdn_conv_l2_multi(d_st_b0.cas<float>() + conv_off, d_qkv.cas<float>(), d_cw1.cas<float>(), d_y_new.as<float>(),
                           C, 2 * h_k, 1e-6f, 1, st, 0, true, d_st_b1.as<float>() + conv_off, d_bank_10.cas<int32_t>());
-        if (cudaMemcpyAsync(out_ref.data(), d_y_ref.cas<float>(), C * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-            cudaMemcpyAsync(out_new.data(), d_y_new.cas<float>(), C * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-            cudaMemcpyAsync(st_ref_h.data(), d_st_ref.cas<float>(), layer_elems * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-            cudaMemcpyAsync(st_b0_h.data(), d_st_b0.cas<float>(), layer_elems * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-            cudaMemcpyAsync(st_b1_h.data(), d_st_b1.cas<float>(), layer_elems * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-            cudaStreamSynchronize(st) != cudaSuccess) {
+        if (cudaGetLastError() != cudaSuccess ||
+            cudaStreamSynchronize(st) != cudaSuccess ||
+            cudaMemcpy(out_ref.data(), d_y_ref.cas<float>(), C * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(out_new.data(), d_y_new.cas<float>(), C * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(st_ref_h.data(), d_st_ref.cas<float>(), layer_elems * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(st_b0_h.data(), d_st_b0.cas<float>(), layer_elems * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(st_b1_h.data(), d_st_b1.cas<float>(), layer_elems * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
             return log_fail("gdn sync D");
         }
         if (std::memcmp(out_ref.data(), out_new.data(), C * sizeof(float)) != 0 ||
@@ -6810,15 +7134,49 @@ bool verify_kernels_selftest(bool quiet) {
         gdn_conv_commit(d_st_ref.as<float>() + conv_off, d_qkv.cas<float>(), C, d_nkeep.cas<int32_t>(), st);
         gdn_conv_commit(d_st_b0.as<float>() + conv_off, d_qkv.cas<float>(), C, d_nkeep.cas<int32_t>(), st,
                         d_st_b1.as<float>() + conv_off, d_bank_01.cas<int32_t>());
-        if (cudaMemcpyAsync(st_ref_h.data(), d_st_ref.cas<float>(), layer_elems * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-            cudaMemcpyAsync(st_b0_h.data(), d_st_b0.cas<float>(), layer_elems * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-            cudaMemcpyAsync(st_b1_h.data(), d_st_b1.cas<float>(), layer_elems * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-            cudaStreamSynchronize(st) != cudaSuccess) {
+        if (cudaGetLastError() != cudaSuccess ||
+            cudaStreamSynchronize(st) != cudaSuccess ||
+            cudaMemcpy(st_ref_h.data(), d_st_ref.cas<float>(), layer_elems * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(st_b0_h.data(), d_st_b0.cas<float>(), layer_elems * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(st_b1_h.data(), d_st_b1.cas<float>(), layer_elems * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
             return log_fail("gdn sync D2");
         }
         if (std::memcmp(st_ref_h.data() + conv_off, st_b1_h.data() + conv_off, conv_elems * sizeof(float)) != 0 ||
             std::memcmp(h_st_init.data() + conv_off, st_b0_h.data() + conv_off, conv_elems * sizeof(float)) != 0) {
             return log_fail("gdn_conv_commit banked");
+        }
+
+        // Case E: gdn_out_norm_kernel<true, 1> vs <true, RG> 0-ULP parity (y + GdnQ81 xq).
+        {
+            constexpr size_t n_q81 = (size_t) (T - t_out) * h_v * (S / 32);
+            std::vector<float> h_oc(h_z.size());
+            for (float& v : h_oc) v = next_f32(rng, 1.5f);
+            DevBuf d_xq_ref, d_xq_new;
+            if (!d_xq_ref.alloc(n_q81 * sizeof(GdnQ81)) || !d_xq_new.alloc(n_q81 * sizeof(GdnQ81))) {
+                return log_fail("gdn out_norm alloc");
+            }
+            if (cudaMemcpy(d_y_ref.as<float>(), h_oc.data(), h_oc.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaMemcpy(d_y_new.as<float>(), h_oc.data(), h_oc.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaMemsetAsync(d_xq_ref.as<GdnQ81>(), 0, n_q81 * sizeof(GdnQ81), st) != cudaSuccess ||
+                cudaMemsetAsync(d_xq_new.as<GdnQ81>(), 0, n_q81 * sizeof(GdnQ81), st) != cudaSuccess) {
+                return log_fail("gdn out_norm H2D");
+            }
+            const dim3 ng_norm((unsigned) h_v, (unsigned) (T - t_out));
+            gdn_out_norm_kernel<true, RG><<<ng_norm, dim3(S, RG), 0, st>>>(
+                d_z.cas<float>(), d_gamma.cas<float>(), 1e-6f, d_y_ref.as<float>(), h_v, T, nullptr, t_out, d_xq_ref.as<GdnQ81>());
+            gdn_out_norm_kernel<true, 1><<<ng_norm, dim3(S, 1), 0, st>>>(
+                d_z.cas<float>(), d_gamma.cas<float>(), 1e-6f, d_y_new.as<float>(), h_v, T, nullptr, t_out, d_xq_new.as<GdnQ81>());
+            std::vector<uint8_t> xq_ref_h(n_q81 * sizeof(GdnQ81)), xq_new_h(n_q81 * sizeof(GdnQ81));
+            if (cudaGetLastError() != cudaSuccess ||
+                cudaStreamSynchronize(st) != cudaSuccess ||
+                cudaMemcpy(out_ref.data(), d_y_ref.cas<float>(), out_ref.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                cudaMemcpy(out_new.data(), d_y_new.cas<float>(), out_new.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                cudaMemcpy(xq_ref_h.data(), d_xq_ref.cas<uint8_t>(), xq_ref_h.size(), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                cudaMemcpy(xq_new_h.data(), d_xq_new.cas<uint8_t>(), xq_new_h.size(), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                return log_fail("gdn out_norm sync");
+            }
+            if (std::memcmp(out_ref.data(), out_new.data(), out_ref.size() * sizeof(float)) != 0) return log_fail("gdn_out_norm_128 y");
+            if (std::memcmp(xq_ref_h.data(), xq_new_h.data(), xq_ref_h.size()) != 0) return log_fail("gdn_out_norm_128 xq");
         }
     }
 
@@ -6853,15 +7211,15 @@ bool verify_kernels_selftest(bool quiet) {
             !d_b_ref.alloc((size_t) T * h_v * sizeof(float)) || !d_b_new.alloc((size_t) T * h_v * sizeof(float))) {
             return log_fail("conv_ab alloc");
         }
-        if (cudaMemcpyAsync(d_hist_ref.as<float>(), h_hist.data(), h_hist.size() * sizeof(float), cudaMemcpyHostToDevice, st) != cudaSuccess ||
-            cudaMemcpyAsync(d_hist_new.as<float>(), h_hist.data(), h_hist.size() * sizeof(float), cudaMemcpyHostToDevice, st) != cudaSuccess ||
-            cudaMemcpyAsync(d_qkv.as<float>(), h_qkv.data(), h_qkv.size() * sizeof(float), cudaMemcpyHostToDevice, st) != cudaSuccess ||
-            cudaMemcpyAsync(d_cw.as<float>(), h_cw.data(), h_cw.size() * sizeof(float), cudaMemcpyHostToDevice, st) != cudaSuccess ||
-            cudaMemcpyAsync(d_x.as<float>(), h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice, st) != cudaSuccess ||
-            cudaMemcpyAsync(d_wa.as<uint16_t>(), h_wa.data(), h_wa.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, st) != cudaSuccess ||
-            cudaMemcpyAsync(d_wb.as<uint16_t>(), h_wb.data(), h_wb.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, st) != cudaSuccess ||
-            cudaMemcpyAsync(d_dt.as<float>(), h_dt.data(), h_dt.size() * sizeof(float), cudaMemcpyHostToDevice, st) != cudaSuccess ||
-            cudaMemcpyAsync(d_sa.as<float>(), h_sa.data(), h_sa.size() * sizeof(float), cudaMemcpyHostToDevice, st) != cudaSuccess ||
+        if (cudaMemcpy(d_hist_ref.as<float>(), h_hist.data(), h_hist.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(d_hist_new.as<float>(), h_hist.data(), h_hist.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(d_qkv.as<float>(), h_qkv.data(), h_qkv.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(d_cw.as<float>(), h_cw.data(), h_cw.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(d_x.as<float>(), h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(d_wa.as<uint16_t>(), h_wa.data(), h_wa.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(d_wb.as<uint16_t>(), h_wb.data(), h_wb.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(d_dt.as<float>(), h_dt.data(), h_dt.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(d_sa.as<float>(), h_sa.data(), h_sa.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMemsetAsync(d_h_ref.as<float>(), 0, h_qkv.size() * sizeof(float), st) != cudaSuccess ||
             cudaMemsetAsync(d_h_new.as<float>(), 0, h_qkv.size() * sizeof(float), st) != cudaSuccess) {
             return log_fail("conv_ab H2D");
@@ -6880,20 +7238,20 @@ bool verify_kernels_selftest(bool quiet) {
                 d_dt.cas<float>(), d_sa.cas<float>(), d_g_new.as<float>(), d_b_new.as<float>(), n_embd, h_v, T);
         } else {
             const unsigned grid_1d = (unsigned) ((2 * h_v + 1) / 2 + conv_blocks * T);
-            gdn_conv_ab_1d_kernel<T, true, true><<<grid_1d, S, 0, st>>>(
+            gdn_conv_ab_1d_kernel<T, true, false><<<grid_1d, S, 0, st>>>(
                 conv_blocks, d_hist_new.as<float>(), d_qkv.cas<float>(), d_cw.cas<float>(), d_h_new.as<float>(),
                 C, 2 * h_k, 1e-6f, 0, false, d_x.cas<float>(), d_wa.cas<uint16_t>(), d_wb.cas<uint16_t>(),
                 d_dt.cas<float>(), d_sa.cas<float>(), d_g_new.as<float>(), d_b_new.as<float>(), n_embd, h_v, T, 1);
         }
         std::vector<float> h_ref_out(h_qkv.size()), h_new_out(h_qkv.size()), g_ref_out(T * h_v), g_new_out(T * h_v), b_ref_out(T * h_v), b_new_out(T * h_v);
         if (cudaGetLastError() != cudaSuccess ||
-            cudaMemcpyAsync(h_ref_out.data(), d_h_ref.cas<float>(), h_ref_out.size() * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-            cudaMemcpyAsync(h_new_out.data(), d_h_new.cas<float>(), h_new_out.size() * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-            cudaMemcpyAsync(g_ref_out.data(), d_g_ref.cas<float>(), g_ref_out.size() * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-            cudaMemcpyAsync(g_new_out.data(), d_g_new.cas<float>(), g_new_out.size() * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-            cudaMemcpyAsync(b_ref_out.data(), d_b_ref.cas<float>(), b_ref_out.size() * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-            cudaMemcpyAsync(b_new_out.data(), d_b_new.cas<float>(), b_new_out.size() * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-            cudaStreamSynchronize(st) != cudaSuccess) {
+            cudaStreamSynchronize(st) != cudaSuccess ||
+            cudaMemcpy(h_ref_out.data(), d_h_ref.cas<float>(), h_ref_out.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(h_new_out.data(), d_h_new.cas<float>(), h_new_out.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(g_ref_out.data(), d_g_ref.cas<float>(), g_ref_out.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(g_new_out.data(), d_g_new.cas<float>(), g_new_out.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(b_ref_out.data(), d_b_ref.cas<float>(), b_ref_out.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(b_new_out.data(), d_b_new.cas<float>(), b_new_out.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
             return log_fail("conv_ab sync");
         }
         if (std::memcmp(h_ref_out.data(), h_new_out.data(), h_ref_out.size() * sizeof(float)) != 0 ||
@@ -6910,9 +7268,9 @@ bool verify_kernels_selftest(bool quiet) {
                 d_x.cas<float>(), d_wa.cas<uint16_t>(), d_wb.cas<uint16_t>(), d_dt.cas<float>(), d_sa.cas<float>(),
                 d_g_new.as<float>(), d_b_new.as<float>(), n_embd, h_v, T);
             if (cudaGetLastError() != cudaSuccess ||
-                cudaMemcpyAsync(g_new_out.data(), d_g_new.cas<float>(), g_new_out.size() * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-                cudaMemcpyAsync(b_new_out.data(), d_b_new.cas<float>(), b_new_out.size() * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-                cudaStreamSynchronize(st) != cudaSuccess) {
+                cudaStreamSynchronize(st) != cudaSuccess ||
+                cudaMemcpy(g_new_out.data(), d_g_new.cas<float>(), g_new_out.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                cudaMemcpy(b_new_out.data(), d_b_new.cas<float>(), b_new_out.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
                 return log_fail("ab_64blk sync");
             }
             if (std::memcmp(g_ref_out.data(), g_new_out.data(), g_ref_out.size() * sizeof(float)) != 0 ||
@@ -6950,10 +7308,10 @@ bool verify_kernels_selftest(bool quiet) {
             !d_p_ref.alloc(plan_words * sizeof(int32_t)) || !d_p_new.alloc(plan_words * sizeof(int32_t))) {
             return log_fail("router alloc");
         }
-        if (cudaMemcpyAsync(d_x.as<float>(), h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice, st) != cudaSuccess ||
-            cudaMemcpyAsync(d_w.as<uint16_t>(), h_w.data(), h_w.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, st) != cudaSuccess ||
-            cudaMemcpyAsync(d_wa.as<uint16_t>(), h_wa.data(), h_wa.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, st) != cudaSuccess ||
-            cudaMemcpyAsync(d_res.as<int32_t>(), h_res.data(), h_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st) != cudaSuccess) {
+        if (cudaMemcpy(d_x.as<float>(), h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(d_w.as<uint16_t>(), h_w.data(), h_w.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(d_wa.as<uint16_t>(), h_wa.data(), h_wa.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(d_res.as<int32_t>(), h_res.data(), h_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
             return log_fail("router H2D");
         }
 
@@ -7053,17 +7411,17 @@ bool verify_kernels_selftest(bool quiet) {
             std::vector<float> y_ref(nt), y_new(nt), l_ref(nt * 256), l_new(nt * 256), wt_ref(nt * 8), wt_new(nt * 8);
             std::vector<int32_t> i_ref(nt * 8), i_new(nt * 8), p_ref(plan_words), p_new(plan_words);
             if (cudaGetLastError() != cudaSuccess ||
-                cudaMemcpyAsync(y_ref.data(), d_y_ref.cas<float>(), nt * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-                cudaMemcpyAsync(y_new.data(), d_y_new.cas<float>(), nt * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-                cudaMemcpyAsync(l_ref.data(), d_l_ref.cas<float>(), nt * 256 * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-                cudaMemcpyAsync(l_new.data(), d_l_new.cas<float>(), nt * 256 * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-                cudaMemcpyAsync(i_ref.data(), d_i_ref.cas<int32_t>(), nt * 8 * sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-                cudaMemcpyAsync(i_new.data(), d_i_new.cas<int32_t>(), nt * 8 * sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-                cudaMemcpyAsync(wt_ref.data(), d_wt_ref.cas<float>(), nt * 8 * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-                cudaMemcpyAsync(wt_new.data(), d_wt_new.cas<float>(), nt * 8 * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-                cudaMemcpyAsync(p_ref.data(), d_p_ref.cas<int32_t>(), plan_words * sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-                cudaMemcpyAsync(p_new.data(), d_p_new.cas<int32_t>(), plan_words * sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-                cudaStreamSynchronize(st) != cudaSuccess) {
+                cudaStreamSynchronize(st) != cudaSuccess ||
+                cudaMemcpy(y_ref.data(), d_y_ref.cas<float>(), nt * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                cudaMemcpy(y_new.data(), d_y_new.cas<float>(), nt * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                cudaMemcpy(l_ref.data(), d_l_ref.cas<float>(), nt * 256 * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                cudaMemcpy(l_new.data(), d_l_new.cas<float>(), nt * 256 * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                cudaMemcpy(i_ref.data(), d_i_ref.cas<int32_t>(), nt * 8 * sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                cudaMemcpy(i_new.data(), d_i_new.cas<int32_t>(), nt * 8 * sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                cudaMemcpy(wt_ref.data(), d_wt_ref.cas<float>(), nt * 8 * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                cudaMemcpy(wt_new.data(), d_wt_new.cas<float>(), nt * 8 * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                cudaMemcpy(p_ref.data(), d_p_ref.cas<int32_t>(), plan_words * sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                cudaMemcpy(p_new.data(), d_p_new.cas<int32_t>(), plan_words * sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
                 return log_fail("router sync");
             }
             if (std::memcmp(y_ref.data(), y_new.data(), y_ref.size() * sizeof(float)) != 0 ||
@@ -7072,6 +7430,49 @@ bool verify_kernels_selftest(bool quiet) {
                 std::memcmp(wt_ref.data(), wt_new.data(), wt_ref.size() * sizeof(float)) != 0 ||
                 std::memcmp(p_ref.data(), p_new.data(), p_ref.size() * sizeof(int32_t)) != 0) {
                 return log_fail(w64 ? "router_w64_v4" : "router_w32_64cta");
+            }
+            if (!w64) {
+                auto verify_w32_v4 = [&](bool check_aux) -> bool {
+                    if (cudaMemsetAsync(d_done.as<uint32_t>(), 0, sizeof(uint32_t), st) != cudaSuccess ||
+                        cudaMemsetAsync(d_y_new.as<float>(), 0, max_tok * sizeof(float), st) != cudaSuccess ||
+                        cudaMemsetAsync(d_l_new.as<float>(), 0, max_tok * 256 * sizeof(float), st) != cudaSuccess ||
+                        cudaMemsetAsync(d_i_new.as<int32_t>(), 0, max_tok * 8 * sizeof(int32_t), st) != cudaSuccess ||
+                        cudaMemsetAsync(d_wt_new.as<float>(), 0, max_tok * 8 * sizeof(float), st) != cudaSuccess ||
+                        cudaMemsetAsync(d_p_new.as<int32_t>(), 0, plan_words * sizeof(int32_t), st) != cudaSuccess) {
+                        return log_fail("router_w32_v4 memset");
+                    }
+                    const unsigned grid_v4 = check_aux ? 65u : 64u;
+                    if (check_aux) {
+                        if (mi == 0) bf16_router_fused_plan_256x8_w32_v4_kernel<0, true, true><<<grid_v4, 256u, 0, st>>>(d_x.cas<float>(), d_w.cas<uint16_t>(), d_wa.cas<uint16_t>(), d_y_new.as<float>(), d_l_new.as<float>(), d_i_new.as<int32_t>(), d_wt_new.as<float>(), nt, d_res.cas<int32_t>(), d_cache.cas<uint8_t>(), nullptr, 4096, d_p_new.as<int32_t>(), capx, d_done.as<uint32_t>(), nullptr);
+                        else if (mi == 1) bf16_router_fused_plan_256x8_w32_v4_kernel<1, true, true><<<grid_v4, 256u, 0, st>>>(d_x.cas<float>(), d_w.cas<uint16_t>(), d_wa.cas<uint16_t>(), d_y_new.as<float>(), d_l_new.as<float>(), d_i_new.as<int32_t>(), d_wt_new.as<float>(), nt, d_res.cas<int32_t>(), d_cache.cas<uint8_t>(), nullptr, 4096, d_p_new.as<int32_t>(), capx, d_done.as<uint32_t>(), nullptr);
+                        else if (mi == 2) bf16_router_fused_plan_256x8_w32_v4_kernel<2, true, true><<<grid_v4, 256u, 0, st>>>(d_x.cas<float>(), d_w.cas<uint16_t>(), d_wa.cas<uint16_t>(), d_y_new.as<float>(), d_l_new.as<float>(), d_i_new.as<int32_t>(), d_wt_new.as<float>(), nt, d_res.cas<int32_t>(), d_cache.cas<uint8_t>(), nullptr, 4096, d_p_new.as<int32_t>(), capx, d_done.as<uint32_t>(), nullptr);
+                        else bf16_router_fused_plan_256x8_w32_v4_kernel<3, true, true><<<grid_v4, 256u, 0, st>>>(d_x.cas<float>(), d_w.cas<uint16_t>(), d_wa.cas<uint16_t>(), d_y_new.as<float>(), d_l_new.as<float>(), d_i_new.as<int32_t>(), d_wt_new.as<float>(), nt, d_res.cas<int32_t>(), d_cache.cas<uint8_t>(), nullptr, 4096, d_p_new.as<int32_t>(), capx, d_done.as<uint32_t>(), nullptr);
+                    } else {
+                        bf16_router_fused_plan_256x8_w32_v4_kernel<0, false, true><<<grid_v4, 256u, 0, st>>>(
+                            d_x.cas<float>(), d_w.cas<uint16_t>(), nullptr, nullptr,
+                            d_l_new.as<float>(), d_i_new.as<int32_t>(), d_wt_new.as<float>(), nt, d_res.cas<int32_t>(),
+                            d_cache.cas<uint8_t>(), nullptr, 4096, d_p_new.as<int32_t>(), capx, d_done.as<uint32_t>(), nullptr);
+                    }
+                    if (cudaGetLastError() != cudaSuccess ||
+                        cudaStreamSynchronize(st) != cudaSuccess ||
+                        (check_aux && cudaMemcpy(y_new.data(), d_y_new.cas<float>(), nt * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) ||
+                        cudaMemcpy(l_new.data(), d_l_new.cas<float>(), nt * 256 * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                        cudaMemcpy(i_new.data(), d_i_new.cas<int32_t>(), nt * 8 * sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                        cudaMemcpy(wt_new.data(), d_wt_new.cas<float>(), nt * 8 * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                        cudaMemcpy(p_new.data(), d_p_new.cas<int32_t>(), plan_words * sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                        return log_fail("router_w32_v4 sync");
+                    }
+                    if ((check_aux && std::memcmp(y_ref.data(), y_new.data(), y_ref.size() * sizeof(float)) != 0) ||
+                        std::memcmp(l_ref.data(), l_new.data(), l_ref.size() * sizeof(float)) != 0 ||
+                        std::memcmp(i_ref.data(), i_new.data(), i_ref.size() * sizeof(int32_t)) != 0 ||
+                        std::memcmp(wt_ref.data(), wt_new.data(), wt_ref.size() * sizeof(float)) != 0 ||
+                        std::memcmp(p_ref.data(), p_new.data(), p_ref.size() * sizeof(int32_t)) != 0) {
+                        return log_fail(check_aux ? "router_w32_v4" : "router_w32_v4_noaux");
+                    }
+                    return true;
+                };
+                if (!verify_w32_v4(true)) return false;
+                if (mi == 0 && !verify_w32_v4(false)) return false;
             }
         }
     }
@@ -7088,7 +7489,7 @@ bool verify_kernels_selftest(bool quiet) {
             return log_fail("tap alloc");
         }
         std::memset(m_dst.h, 0, (size_t) n_elem * sizeof(float));
-        if (cudaMemcpyAsync(d_src.as<float>(), src_h.data(), (size_t) n_elem * sizeof(float), cudaMemcpyHostToDevice, st) != cudaSuccess) {
+        if (cudaMemcpy(d_src.as<float>(), src_h.data(), (size_t) n_elem * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
             return log_fail("tap H2D");
         }
         df2_tap_publish_wt(static_cast<float*>(m_dst.d), d_src.cas<float>(), 4, 2048, st);

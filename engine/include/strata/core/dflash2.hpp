@@ -277,6 +277,7 @@ private:
     static bool hsel_dbuf_env() { const char* e = std::getenv("STRATA_DF2_HSEL_DBUF"); return early_l36_env() && e != nullptr && e[0] != '\0' && std::atoi(e) != 0; }
     static bool cpu_rewalk_env() { const char* e = std::getenv("STRATA_DF2_CPU_REWALK"); return e != nullptr && e[0] != '\0' && std::atoi(e) != 0; }
     static bool alt_export_env() { const char* e = std::getenv("STRATA_OSP_ALT_ROOTS"); return e != nullptr && e[0] != '\0' && std::atoi(e) > 0; }
+    static bool full_lse_env() { const char* e = std::getenv("STRATA_DF2_FULL_LSE"); return e != nullptr && e[0] != '\0' && std::atoi(e) != 0; }
 
     // device buffers
     int32_t* d_meta_ = nullptr;     ///< [0..7] context positions, [8..15] block positions, [16] anchor token, [17] anchor position, [24..31] block tokens
@@ -319,13 +320,15 @@ private:
     bool q4_repack_v3_kv_ = false;
     float *h_ = nullptr, *xn_ = nullptr, *xc_ = nullptr, *dyn_ = nullptr, *q_ = nullptr, *qn_ = nullptr, *k_ = nullptr, *v_ = nullptr, *kblk_ = nullptr;
     float *ao_ = nullptr, *o_ = nullptr, *gate_ = nullptr, *up_ = nullptr, *mlp_ = nullptr, *part_ = nullptr, *fn_ = nullptr;
-    float *logits_ = nullptr, *topval_ = nullptr, *hsel_ = nullptr, *out_prob_ = nullptr, *out_alt_prob_ = nullptr;
+    static constexpr int kMaxCols = kRows;
+    float *logits_ = nullptr, *topval_ = nullptr, *hsel_ = nullptr, *out_prob_ = nullptr, *out_alt_prob_ = nullptr, *full_lse_ = nullptr;
     int32_t *toptok_ = nullptr, *out_tok_ = nullptr, *out_alt_tok_ = nullptr;
     float *topval_buf_[2] = {}, *hsel_buf_[2] = {};
     int32_t* toptok_buf_[2] = {};
     bool hsel_dbuf_ = hsel_dbuf_env();
     bool cpu_rewalk_ = cpu_rewalk_env();
     bool alt_export_on_ = alt_export_env();
+    bool full_lse_on_ = full_lse_env();
     bool pred_cb_q4_ = false;
     std::shared_ptr<std::vector<uint8_t>> pred_cb_host_;
     std::shared_ptr<std::vector<uint8_t>> succ_cb_host_;

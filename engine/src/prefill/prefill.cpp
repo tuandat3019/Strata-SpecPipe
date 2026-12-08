@@ -1609,6 +1609,33 @@ struct Prefill::Impl {
     const int32_t* host_res = nullptr;
     int64_t T = 0, T_max = 0;
     bool borrowed = false, borrow_spill = false;
+    const void* borrow_base = nullptr;
+
+    struct ScopedRepackBorrow {
+        const void* arena_base = nullptr;
+        const void* prev_limit = nullptr;
+        ScopedRepackBorrow(const core::ExpertCache* cache, const void* borrow) {
+#if !defined(STRATA_GPU_METAL) && !defined(SYCL_LANGUAGE_VERSION)
+            if (cache && cache->repack_mode() != 0 && borrow != nullptr) {
+                arena_base = cache->device_slot(0);
+                if (arena_base != nullptr) {
+                    prev_limit = strata::kernels::set_expert_cache_repack_limit(arena_base, borrow);
+                }
+            }
+#else
+            (void) cache; (void) borrow;
+#endif
+        }
+        ~ScopedRepackBorrow() {
+#if !defined(STRATA_GPU_METAL) && !defined(SYCL_LANGUAGE_VERSION)
+            if (arena_base != nullptr) {
+                (void) strata::kernels::set_expert_cache_repack_limit(arena_base, prev_limit);
+            }
+#endif
+        }
+        ScopedRepackBorrow(const ScopedRepackBorrow&) = delete;
+        ScopedRepackBorrow& operator=(const ScopedRepackBorrow&) = delete;
+    };
     cudaStream_t cs = nullptr, copy = nullptr;
     Gemm gemm;
     std::vector<void*> owned;
@@ -1977,6 +2004,7 @@ void Prefill::release() {
     if (impl_->i8_rec) cudaFree(impl_->i8_rec);
     if (impl_->repack_stage_buf) { cudaFree(impl_->repack_stage_buf); impl_->repack_stage_buf = nullptr; }
     impl_->repack_stage_bytes = 0;
+    impl_->borrow_base = nullptr;
     if (impl_->kv_copy) cudaStreamDestroy(impl_->kv_copy);
     if (impl_->ple_copy) (void) cudaStreamDestroy(impl_->ple_copy);
     if (impl_->ple_raw_free) (void) cudaEventDestroy(impl_->ple_raw_free);
@@ -2656,6 +2684,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     m.T_max = chunk;
     m.borrowed = borrow != nullptr;
     m.borrow_spill = m.borrowed && borrow_spill;
+    m.borrow_base = borrow;
     bool ok = true;
     // one-time: events, the stager, the host buffers (for the largest chunk), the identity page table
     for (int i = 0; i < ring_cap(); ++i) {
@@ -3108,6 +3137,7 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
               std::to_string(o.failed_bytes >> 20) + " MiB)";
         return false;
     }
+    m.borrow_base = borrow;
     return true;
 }
 
@@ -4378,6 +4408,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const int64_t forced = hand_in_ == nullptr ? std::exchange(force_chunk_, 0) : 0;
     const bool forced_single = force_single_, forced_planned = force_planned_;
     Impl& m = *impl_;
+    const Impl::ScopedRepackBorrow repack_borrow_guard(m.cache, m.borrow_base);
     const core::OnDevice on_device(m.device);
     // the stall report asks this stream (the one the waits below block on) whether its work is done (#5718 follow-up)
     const core::WatchedStream watched("the prompt's GPU work", (void*) m.cs, m.device);
@@ -8953,6 +8984,7 @@ bool Prefill::run_multi(const std::vector<Seg>& segs, std::string& err) {
 bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<LmSub>* given_super, std::string& err) {
     err.clear();
     Impl& m = *impl_;
+    const Impl::ScopedRepackBorrow repack_borrow_guard(m.cache, m.borrow_base);
     const core::OnDevice on_device(m.device);
     const core::ModelGeometry& g = *m.g;
     // the session of segment i on THIS stage: the segment's own (stage depth `depth`), else this stage's main session

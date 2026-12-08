@@ -3770,18 +3770,22 @@ bool dev_is_gfx1030_w32_dev(int dev) {
     return cached == 2;
 }
 
-bool rdna_dense_repack_w32_env_on() {
-    static const bool on = [] {
+int rdna_dense_repack_w32_mode() {
+    static const int mode = [] {
         const char* v = std::getenv("STRATA_RDNA_DENSE_REPACK_W32");
-        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+        return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 0;
     }();
-    return on;
+    return mode;
+}
+
+bool rdna_dense_repack_w32_env_on() {
+    return rdna_dense_repack_w32_mode() != 0;
 }
 
 bool rdna_dense_repack_w32_nt_on() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_RDNA_DENSE_REPACK_W32_NT");
-        if (v == nullptr || v[0] == '\0') return true;
+        if (v == nullptr || v[0] == '\0') return false;
         return std::atoi(v) != 0;
     }();
     return on;
@@ -3925,6 +3929,78 @@ __device__ __forceinline__ void rdna_stage_q8_flat_u16(
         }
         if constexpr (kLeft == 3 && kRem > 0) {
             if (tid < kRem) rdna_emit_q8_u16(t3, idx, f, s_qs, s_d8_u16);
+        }
+    }
+}
+
+__device__ __forceinline__ void rdna_emit_q8_f32(
+        uint32_t val, int& idx, int& f, int* __restrict__ s_qs, float* __restrict__ s_d8) {
+    if (f == 0) {
+        s_d8[idx] = __half2float(__ushort_as_half(static_cast<uint16_t>(val & 0xffffu)));
+    } else {
+        s_qs[idx * 8 + (f - 1)] = static_cast<int>(val);
+    }
+    idx += 28;
+    f += 4;
+    if (f >= 9) {
+        f -= 9;
+        ++idx;
+    }
+}
+
+template <int TOTAL_Q8>
+__device__ __forceinline__ void rdna_stage_q8_flat_f32(
+        const Q81* __restrict__ x, int* __restrict__ s_qs, float* __restrict__ s_d8) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const STRATA_RDNA_AS1 uint32_t* xp = reinterpret_cast<const STRATA_RDNA_AS1 uint32_t*>(
+        rdna_to_as1(rdna_rfl_ptr(reinterpret_cast<const uint8_t*>(x))));
+    constexpr int kTotalDw = TOTAL_Q8 * 9;
+    constexpr int kFull = kTotalDw >> 8;
+    constexpr int kRem = kTotalDw & 255;
+    constexpr int kChunks4 = kFull >> 2;
+    constexpr int kLeft = kFull & 3;
+
+    int idx = tid / 9;
+    int f = tid - idx * 9;
+
+    if constexpr (kChunks4 > 0) {
+#pragma unroll 1
+        for (int ch = 0; ch < kChunks4; ++ch) {
+            const uint32_t base_dw = static_cast<uint32_t>(ch * 1024 + tid);
+            const uint32_t v0 = xp[base_dw + 0u];
+            const uint32_t v1 = xp[base_dw + 256u];
+            const uint32_t v2 = xp[base_dw + 512u];
+            const uint32_t v3 = xp[base_dw + 768u];
+            rdna_emit_q8_f32(v0, idx, f, s_qs, s_d8);
+            rdna_emit_q8_f32(v1, idx, f, s_qs, s_d8);
+            rdna_emit_q8_f32(v2, idx, f, s_qs, s_d8);
+            rdna_emit_q8_f32(v3, idx, f, s_qs, s_d8);
+        }
+    }
+    if constexpr (kLeft > 0 || kRem > 0) {
+        constexpr uint32_t kTailStart = static_cast<uint32_t>(kChunks4 * 1024);
+        const uint32_t tail_dw = kTailStart + static_cast<uint32_t>(tid);
+        const uint32_t t0 = (kLeft > 0 || (kLeft == 0 && tid < kRem)) ? xp[tail_dw] : 0u;
+        const uint32_t t1 = (kLeft > 1 || (kLeft == 1 && tid < kRem)) ? xp[tail_dw + 256u] : 0u;
+        const uint32_t t2 = (kLeft > 2 || (kLeft == 2 && tid < kRem)) ? xp[tail_dw + 512u] : 0u;
+        const uint32_t t3 = (kLeft == 3 && tid < kRem)                ? xp[tail_dw + 768u] : 0u;
+        if constexpr (kLeft > 0) {
+            rdna_emit_q8_f32(t0, idx, f, s_qs, s_d8);
+        } else if constexpr (kRem > 0) {
+            if (tid < kRem) rdna_emit_q8_f32(t0, idx, f, s_qs, s_d8);
+        }
+        if constexpr (kLeft > 1) {
+            rdna_emit_q8_f32(t1, idx, f, s_qs, s_d8);
+        } else if constexpr (kLeft == 1 && kRem > 0) {
+            if (tid < kRem) rdna_emit_q8_f32(t1, idx, f, s_qs, s_d8);
+        }
+        if constexpr (kLeft > 2) {
+            rdna_emit_q8_f32(t2, idx, f, s_qs, s_d8);
+        } else if constexpr (kLeft == 2 && kRem > 0) {
+            if (tid < kRem) rdna_emit_q8_f32(t2, idx, f, s_qs, s_d8);
+        }
+        if constexpr (kLeft == 3 && kRem > 0) {
+            if (tid < kRem) rdna_emit_q8_f32(t3, idx, f, s_qs, s_d8);
         }
     }
 }
@@ -4329,14 +4405,14 @@ __global__ void __launch_bounds__(256, (NC <= 4) ? 4 : 3) rdna_q4k_dense_repack_
 
 __device__ __forceinline__ float q6k_dense_eval_sb(
         uint32_t vl, uint32_t vh_raw, int sc0, int sc1, int q8_idx, int qi, int vh_shift,
-        const int* __restrict__ s_qs, const uint16_t* __restrict__ s_d8_u16) {
+        const int* __restrict__ s_qs, const float* __restrict__ s_d8) {
     const uint32_t vh = vh_raw >> vh_shift;
     const int vi0 = sub32_bytes_fast((vl & 0x0f0f0f0fu) | ((vh << 4) & 0x30303030u));
     const int vi1 = sub32_bytes_fast(((vl >> 4) & 0x0f0f0f0fu) | (vh & 0x30303030u));
     const int u0 = s_qs[q8_idx * 8 + qi];
     const int u1 = s_qs[(q8_idx + 2) * 8 + qi];
-    const float d8_0 = __half2float(__ushort_as_half(s_d8_u16[q8_idx]));
-    const float d8_1 = __half2float(__ushort_as_half(s_d8_u16[q8_idx + 2]));
+    const float d8_0 = s_d8[q8_idx];
+    const float d8_1 = s_d8[q8_idx + 2];
     const int dp0 = __mul24(STRATA_DP4A(vi0, u0, 0), sc0);
     const int dp1 = __mul24(STRATA_DP4A(vi1, u1, 0), sc1);
     const float sumf = fmaf(d8_0, static_cast<float>(dp0), 0.0f);
@@ -4345,11 +4421,11 @@ __device__ __forceinline__ float q6k_dense_eval_sb(
 
 __device__ __forceinline__ float q6k_dense_eval_sb_unpacked(
         int vi0, int vi1, int sc0, int sc1, int q8_idx, int qi,
-        const int* __restrict__ s_qs, const uint16_t* __restrict__ s_d8_u16) {
+        const int* __restrict__ s_qs, const float* __restrict__ s_d8) {
     const int u0 = s_qs[q8_idx * 8 + qi];
     const int u1 = s_qs[(q8_idx + 2) * 8 + qi];
-    const float d8_0 = __half2float(__ushort_as_half(s_d8_u16[q8_idx]));
-    const float d8_1 = __half2float(__ushort_as_half(s_d8_u16[q8_idx + 2]));
+    const float d8_0 = s_d8[q8_idx];
+    const float d8_1 = s_d8[q8_idx + 2];
     const int dp0 = __mul24(STRATA_DP4A(vi0, u0, 0), sc0);
     const int dp1 = __mul24(STRATA_DP4A(vi1, u1, 0), sc1);
     const float sumf = fmaf(d8_0, static_cast<float>(dp0), 0.0f);
@@ -4374,7 +4450,7 @@ template <int NC, int K_VAL>
 __device__ __forceinline__ void q6k_dense_eval_pass(
         int p, rdna_u32x4_a16 qlv, rdna_u32x4_a16 qhv, rdna_u32x2_a8 dv, uint2 scv,
         int bq8_offset, int qi, int vh_shift,
-        const int* __restrict__ s_qs, const uint16_t* __restrict__ s_d8_u16,
+        const int* __restrict__ s_qs, const float* __restrict__ s_d8,
         float* __restrict__ acc) {
     constexpr int kXs = K_VAL / 32;
     const float2 df0 = rdna_u32_to_half2_f2(dv.x);
@@ -4391,10 +4467,10 @@ __device__ __forceinline__ void q6k_dense_eval_pass(
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
             const int idx_base = c * kXs + (2 * p) * 8 + bq8_offset;
-            float sa = fmaf(df0.x, q6k_dense_eval_sb(qlv.x, qhv.x, s00, s10, idx_base, qi, vh_shift, s_qs, s_d8_u16), 0.0f);
-            sa       = fmaf(df0.y, q6k_dense_eval_sb(qlv.y, qhv.y, s01, s11, idx_base + 32, qi, vh_shift, s_qs, s_d8_u16), sa);
-            float sb_acc = fmaf(df1.x, q6k_dense_eval_sb(qlv.z, qhv.z, s02, s12, idx_base + 8, qi, vh_shift, s_qs, s_d8_u16), 0.0f);
-            sb_acc       = fmaf(df1.y, q6k_dense_eval_sb(qlv.w, qhv.w, s03, s13, idx_base + 40, qi, vh_shift, s_qs, s_d8_u16), sb_acc);
+            float sa = fmaf(df0.x, q6k_dense_eval_sb(qlv.x, qhv.x, s00, s10, idx_base, qi, vh_shift, s_qs, s_d8), 0.0f);
+            sa       = fmaf(df0.y, q6k_dense_eval_sb(qlv.y, qhv.y, s01, s11, idx_base + 32, qi, vh_shift, s_qs, s_d8), sa);
+            float sb_acc = fmaf(df1.x, q6k_dense_eval_sb(qlv.z, qhv.z, s02, s12, idx_base + 8, qi, vh_shift, s_qs, s_d8), 0.0f);
+            sb_acc       = fmaf(df1.y, q6k_dense_eval_sb(qlv.w, qhv.w, s03, s13, idx_base + 40, qi, vh_shift, s_qs, s_d8), sb_acc);
             acc[c] = (p == 0) ? (sa + sb_acc) : ((acc[c] + sa) + sb_acc);
         }
     } else {
@@ -4411,9 +4487,9 @@ __device__ __forceinline__ void q6k_dense_eval_pass(
 #pragma unroll
             for (int c = 0; c < NC; ++c) {
                 sb_acc[c] = fmaf(df0.x, q6k_dense_eval_sb_unpacked(
-                    vi0, vi1, s00, s10, c * kXs + base0, qi, s_qs, s_d8_u16), 0.0f);
+                    vi0, vi1, s00, s10, c * kXs + base0, qi, s_qs, s_d8), 0.0f);
 #if defined(__HIP_DEVICE_COMPILE__)
-                if constexpr (NC >= 7) { asm volatile("" : "+v"(sb_acc[c])); }
+                asm volatile("" : "+v"(sb_acc[c]));
 #endif
             }
         }
@@ -4423,9 +4499,9 @@ __device__ __forceinline__ void q6k_dense_eval_pass(
 #pragma unroll
             for (int c = 0; c < NC; ++c) {
                 sb_acc[c] = fmaf(df0.y, q6k_dense_eval_sb_unpacked(
-                    vi0, vi1, s01, s11, c * kXs + base0 + 32, qi, s_qs, s_d8_u16), sb_acc[c]);
+                    vi0, vi1, s01, s11, c * kXs + base0 + 32, qi, s_qs, s_d8), sb_acc[c]);
 #if defined(__HIP_DEVICE_COMPILE__)
-                if constexpr (NC >= 7) { asm volatile("" : "+v"(sb_acc[c])); }
+                asm volatile("" : "+v"(sb_acc[c]));
 #endif
             }
         }
@@ -4435,9 +4511,9 @@ __device__ __forceinline__ void q6k_dense_eval_pass(
 #pragma unroll
             for (int c = 0; c < NC; ++c) {
                 sb_acc[c] = fmaf(df1.x, q6k_dense_eval_sb_unpacked(
-                    vi0, vi1, s02, s12, c * kXs + base0 + 64, qi, s_qs, s_d8_u16), sb_acc[c]);
+                    vi0, vi1, s02, s12, c * kXs + base0 + 64, qi, s_qs, s_d8), sb_acc[c]);
 #if defined(__HIP_DEVICE_COMPILE__)
-                if constexpr (NC >= 7) { asm volatile("" : "+v"(sb_acc[c])); }
+                asm volatile("" : "+v"(sb_acc[c]));
 #endif
             }
         }
@@ -4447,9 +4523,9 @@ __device__ __forceinline__ void q6k_dense_eval_pass(
 #pragma unroll
             for (int c = 0; c < NC; ++c) {
                 sb_acc[c] = fmaf(df1.y, q6k_dense_eval_sb_unpacked(
-                    vi0, vi1, s03, s13, c * kXs + base0 + 96, qi, s_qs, s_d8_u16), sb_acc[c]);
+                    vi0, vi1, s03, s13, c * kXs + base0 + 96, qi, s_qs, s_d8), sb_acc[c]);
 #if defined(__HIP_DEVICE_COMPILE__)
-                if constexpr (NC >= 7) { asm volatile("" : "+v"(sb_acc[c])); }
+                asm volatile("" : "+v"(sb_acc[c]));
 #endif
                 acc[c] = (p == 0) ? sb_acc[c] : (acc[c] + sb_acc[c]);
             }
@@ -4478,7 +4554,7 @@ __global__ void __launch_bounds__(256, (NC <= 4) ? 4 : 3) rdna_q6k_dense_repack_
     constexpr int kScVecs = (K_VAL == 2048) ? 64 : 128;
 
     __shared__ alignas(16) int s_qs[NC * kXs * 8];
-    __shared__ alignas(16) uint16_t s_d8_u16[NC * kXs];
+    __shared__ alignas(16) float s_d8[NC * kXs];
     __shared__ alignas(16) uint4 s_sc_u4[kScVecs];
 
     const int tid = static_cast<int>(threadIdx.x);
@@ -4500,11 +4576,11 @@ __global__ void __launch_bounds__(256, (NC <= 4) ? 4 : 3) rdna_q6k_dense_repack_
         const STRATA_RDNA_AS1 uint8_t* sc_blk = rdna_to_as1(
             rdna_rfl_ptr(sc_p + static_cast<std::size_t>(blk_idx) * (static_cast<std::size_t>(kScVecs) * 16u)));
         const uint32_t sc_voff = static_cast<uint32_t>(tid) * 16u;
-        const rdna_u32x4_a16 sc_v = rdna_as1_ld_u32x4<NT>(
+        const rdna_u32x4_a16 sc_v = rdna_as1_ld_u32x4<false>(
             reinterpret_cast<const STRATA_RDNA_AS1 rdna_u32x4_a16*>(sc_blk + sc_voff));
         s_sc_u4[tid] = make_uint4(sc_v.x, sc_v.y, sc_v.z, sc_v.w);
     }
-    rdna_stage_q8_flat_u16<NC * kXs>(x, s_qs, s_d8_u16);
+    rdna_stage_q8_flat_f32<NC * kXs>(x, s_qs, s_d8);
     __syncthreads();
     if (row >= n_out_cur) return;
 
@@ -4528,22 +4604,25 @@ __global__ void __launch_bounds__(256, (NC <= 4) ? 4 : 3) rdna_q6k_dense_repack_
     for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
 
     if constexpr (K_VAL == 2048) {
-        const rdna_u32x4_a16 ql0 = rdna_as1_ld_u32x4<NT>(
-            reinterpret_cast<const STRATA_RDNA_AS1 rdna_u32x4_a16*>(ql_row + lane_voff));
-        const rdna_u32x4_a16 ql1 = rdna_as1_ld_u32x4<NT>(
-            reinterpret_cast<const STRATA_RDNA_AS1 rdna_u32x4_a16*>(ql_row + lane_voff) + 32);
         const rdna_u32x4_a16 qh01 = rdna_as1_ld_u32x4<NT>(
             reinterpret_cast<const STRATA_RDNA_AS1 rdna_u32x4_a16*>(qh_row + lane_voff));
-        const rdna_u32x2_a8 dv0 = rdna_as1_ld_u32x2<false>(d_row + 0);
-        const rdna_u32x2_a8 dv1 = rdna_as1_ld_u32x2<false>(d_row + 1);
-
-        const rdna_u32x4_a16 qh_p0 = q6k_dense_resolve_qh(qh01, b8, false);
-        q6k_dense_eval_pass<NC, K_VAL>(
-            0, ql0, qh_p0, dv0, s_sc_u2[sc_base_lds], bq8_offset, qi, vh_shift, s_qs, s_d8_u16, acc);
-        const rdna_u32x4_a16 qh_p1 = q6k_dense_resolve_qh(qh01, b8, true);
-        q6k_dense_eval_pass<NC, K_VAL>(
-            1, ql1, qh_p1, dv1, s_sc_u2[sc_base_lds + 8], bq8_offset, qi, vh_shift, s_qs, s_d8_u16, acc);
-    } else if constexpr (NC >= 7) {
+        {
+            const rdna_u32x4_a16 ql0 = rdna_as1_ld_u32x4<NT>(
+                reinterpret_cast<const STRATA_RDNA_AS1 rdna_u32x4_a16*>(ql_row + lane_voff));
+            const rdna_u32x2_a8 dv0 = rdna_as1_ld_u32x2<false>(d_row + 0);
+            const rdna_u32x4_a16 qh_p0 = q6k_dense_resolve_qh(qh01, b8, false);
+            q6k_dense_eval_pass<NC, K_VAL>(
+                0, ql0, qh_p0, dv0, s_sc_u2[sc_base_lds], bq8_offset, qi, vh_shift, s_qs, s_d8, acc);
+        }
+        {
+            const rdna_u32x4_a16 ql1 = rdna_as1_ld_u32x4<NT>(
+                reinterpret_cast<const STRATA_RDNA_AS1 rdna_u32x4_a16*>(ql_row + lane_voff) + 32);
+            const rdna_u32x2_a8 dv1 = rdna_as1_ld_u32x2<false>(d_row + 1);
+            const rdna_u32x4_a16 qh_p1 = q6k_dense_resolve_qh(qh01, b8, true);
+            q6k_dense_eval_pass<NC, K_VAL>(
+                1, ql1, qh_p1, dv1, s_sc_u2[sc_base_lds + 8], bq8_offset, qi, vh_shift, s_qs, s_d8, acc);
+        }
+    } else {
         uint32_t ql_voff = lane_voff;
         uint32_t qh_voff = lane_voff;
         uint32_t d_off = 0u;
@@ -4558,7 +4637,7 @@ __global__ void __launch_bounds__(256, (NC <= 4) ? 4 : 3) rdna_q6k_dense_repack_
                     reinterpret_cast<const STRATA_RDNA_AS1 rdna_u32x4_a16*>(ql_row + ql_voff));
                 const rdna_u32x4_a16 qh_even = q6k_dense_resolve_qh(qh0, b8, false);
                 q6k_dense_eval_pass<NC, K_VAL>(
-                    2 * qhc, ql0, qh_even, dv0, s_sc_u2[sc_lds], bq8_offset, qi, vh_shift, s_qs, s_d8_u16, acc);
+                    2 * qhc, ql0, qh_even, dv0, s_sc_u2[sc_lds], bq8_offset, qi, vh_shift, s_qs, s_d8, acc);
             }
             {
                 const rdna_u32x4_a16 ql1 = rdna_as1_ld_u32x4<NT>(
@@ -4566,57 +4645,12 @@ __global__ void __launch_bounds__(256, (NC <= 4) ? 4 : 3) rdna_q6k_dense_repack_
                 const rdna_u32x2_a8 dv1 = rdna_as1_ld_u32x2<false>(d_row + d_off + 1u);
                 const rdna_u32x4_a16 qh_odd = q6k_dense_resolve_qh(qh0, b8, true);
                 q6k_dense_eval_pass<NC, K_VAL>(
-                    2 * qhc + 1, ql1, qh_odd, dv1, s_sc_u2[sc_lds + 8], bq8_offset, qi, vh_shift, s_qs, s_d8_u16, acc);
+                    2 * qhc + 1, ql1, qh_odd, dv1, s_sc_u2[sc_lds + 8], bq8_offset, qi, vh_shift, s_qs, s_d8, acc);
             }
             ql_voff += 1024u;
             qh_voff += 512u;
             d_off += 2u;
             sc_lds += 16;
-        }
-    } else {
-        uint32_t ql_voff = lane_voff;
-        uint32_t qh_voff = lane_voff;
-        uint32_t d_off = 0u;
-        int sc_lds = sc_base_lds;
-        rdna_u32x4_a16 ql0 = rdna_as1_ld_u32x4<NT>(
-            reinterpret_cast<const STRATA_RDNA_AS1 rdna_u32x4_a16*>(ql_row + ql_voff));
-        rdna_u32x4_a16 qh0 = rdna_as1_ld_u32x4<NT>(
-            reinterpret_cast<const STRATA_RDNA_AS1 rdna_u32x4_a16*>(qh_row + qh_voff));
-        rdna_u32x2_a8 dv0 = rdna_as1_ld_u32x2<false>(d_row + 0);
-#pragma unroll 1
-        for (int qhc = 0; qhc < 2; ++qhc) {
-            const rdna_u32x4_a16 ql1 = rdna_as1_ld_u32x4<NT>(
-                reinterpret_cast<const STRATA_RDNA_AS1 rdna_u32x4_a16*>(ql_row + ql_voff) + 32);
-            const rdna_u32x2_a8 dv1 = rdna_as1_ld_u32x2<false>(d_row + d_off + 1u);
-            {
-                const rdna_u32x4_a16 qh_even = q6k_dense_resolve_qh(qh0, b8, false);
-                q6k_dense_eval_pass<NC, K_VAL>(
-                    2 * qhc, ql0, qh_even, dv0, s_sc_u2[sc_lds], bq8_offset, qi, vh_shift, s_qs, s_d8_u16, acc);
-            }
-            rdna_u32x4_a16 ql2{};
-            rdna_u32x4_a16 qh1{};
-            rdna_u32x2_a8 dv2{};
-            if (qhc == 0) {
-                ql2 = rdna_as1_ld_u32x4<NT>(
-                    reinterpret_cast<const STRATA_RDNA_AS1 rdna_u32x4_a16*>(ql_row + ql_voff) + 64);
-                qh1 = rdna_as1_ld_u32x4<NT>(
-                    reinterpret_cast<const STRATA_RDNA_AS1 rdna_u32x4_a16*>(qh_row + qh_voff) + 32);
-                dv2 = rdna_as1_ld_u32x2<false>(d_row + 2u);
-            }
-            {
-                const rdna_u32x4_a16 qh_odd = q6k_dense_resolve_qh(qh0, b8, true);
-                q6k_dense_eval_pass<NC, K_VAL>(
-                    2 * qhc + 1, ql1, qh_odd, dv1, s_sc_u2[sc_lds + 8], bq8_offset, qi, vh_shift, s_qs, s_d8_u16, acc);
-            }
-            if (qhc == 0) {
-                ql0 = ql2;
-                qh0 = qh1;
-                dv0 = dv2;
-                ql_voff += 1024u;
-                qh_voff += 512u;
-                d_off += 2u;
-                sc_lds += 16;
-            }
         }
     }
 
@@ -4761,7 +4795,7 @@ bool alloc_dense_repack_w32(int dev, const void* w_raw, int qtype, int n_out, in
         }
     }
 
-    if (cudaGetLastError() != cudaSuccess) {
+    if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(s) != cudaSuccess) {
         (void) cudaFree(buf);
         out = DenseRepackEntry{};
         if (dev_ok && prev_dev != dev) (void) cudaSetDevice(prev_dev);
@@ -5458,6 +5492,7 @@ bool rdna_dense_repack_w32_selftest(int dev, void* stream) {
 
 void rdna_dense_repack_w32_register(int dev, const void* w_raw, int qtype, int n_out, int k_in, void* stream) {
     if (!rdna_dense_repack_w32_env_on() || !w_raw || n_out <= 0) return;
+    if (rdna_dense_repack_w32_mode() == 2 && qtype != kDenseTypeQ6K) return;
     if (dev < 0 || dev >= 64 || !dev_is_gfx1030_w32_dev(dev)) return;
     if (g_dense_repack_w32_disabled[dev].load(std::memory_order_acquire)) return;
     if (qtype != kDenseTypeQ4K && qtype != kDenseTypeQ6K) return;
@@ -5564,7 +5599,7 @@ bool rdna_dense_repack_w32_try_pair2(const void* w0, const void* w1, int qtype, 
 
     const auto* x = static_cast<const Q81*>(x_q8_1);
     cudaStream_t s = static_cast<cudaStream_t>(stream);
-    const bool use_nt = rdna_dense_repack_w32_nt_on();
+    const bool use_nt = rdna_dense_repack_w32_nt_on() && (n0 >= 4096 || n1 >= 4096);
     const DenseRepackEntry* bp = w1 ? &b : nullptr;
     const int xs = k_in / 32;
     int c0 = 0;

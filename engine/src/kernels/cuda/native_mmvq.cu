@@ -3455,8 +3455,13 @@ __global__ void head_argmax_unpack_kernel(const unsigned long long* __restrict__
         id = (k == 0ULL) ? 0 : static_cast<int32_t>(~(static_cast<uint32_t>(k & 0xffffffffULL)));
     }
     __threadfence_system();
-    if (tid < ncols) {
-        volatile int32_t* out_v = out_ids;
+    volatile int32_t* out_v = out_ids;
+    if (tid < ncols - 1) {
+        out_v[tid] = id;
+    }
+    __syncthreads();
+    __threadfence_system();
+    if (ncols > 0 && tid == ncols - 1) {
         out_v[tid] = id;
     }
     __threadfence_system();
@@ -4944,7 +4949,7 @@ __device__ __forceinline__ Q6W64ChunkRegsV3 q6_w64_load_chunk_v3(
     Q6W64ChunkRegsV3 r;
     r.ql    = w64_as1_u4_nt(chunk_s + (lane << 4));
     r.qh    = w64_as1_u2_nt(chunk_s + 1024 + (lane << 3));
-    r.sc    = w64_as1_u2_nt(chunk_s + 1536 + (((half << 3) | (iqs >> 2)) << 3));
+    r.sc    = w64_as1_u2(chunk_s + 1536 + (((half << 3) | (iqs >> 2)) << 3));
     r.d_all = w64_as1_u4(chunk_s + 1664);
     return r;
 }
@@ -6416,10 +6421,10 @@ __global__ void q6k_repack_w64_head_argmax_v2_kernel(
 }
 
 template <int NCOLS>
-constexpr int w64_head_v3_wg_threads() { return 128; }
+constexpr int w64_head_v3_wg_threads() { return (NCOLS <= 3) ? 128 : 256; }
 
 template <int NCOLS>
-constexpr int w64_head_v3_min_waves() { return (NCOLS == 1) ? 3 : ((NCOLS == 4) ? 1 : 2); }
+constexpr int w64_head_v3_min_waves() { return (NCOLS <= 2) ? 4 : ((NCOLS == 3) ? 3 : 2); }
 
 template <int NCOLS>
 __launch_bounds__(w64_head_v3_wg_threads<NCOLS>(), w64_head_v3_min_waves<NCOLS>())
@@ -6434,7 +6439,7 @@ __global__ void q6k_repack_w64_head_argmax_v3_kernel(
     constexpr int kWgThreads = w64_head_v3_wg_threads<NCOLS>();
     constexpr int kWaves = kWgThreads >> 6;
     constexpr int kTileQ8 = 64;
-    constexpr int kRowBytes = 1728;
+    constexpr int kRowBytes = 1680;
 
     __shared__ union {
         alignas(16) int qs[NCOLS][kTileQ8][8];
@@ -6598,7 +6603,8 @@ __global__ void q6k_repack_w64_head_argmax_v3_kernel(
 
     const unsigned g = static_cast<unsigned>(gridDim.x);
     const unsigned bid = static_cast<unsigned>(blockIdx.x);
-    const unsigned total_rblocks = static_cast<unsigned>((n_out + 3) / 4);
+    constexpr unsigned kRowsPerRblock = static_cast<unsigned>(kWaves * 2);
+    const unsigned total_rblocks = static_cast<unsigned>((n_out + static_cast<int>(kRowsPerRblock) - 1) / static_cast<int>(kRowsPerRblock));
     const unsigned base_cnt = total_rblocks / g;
     const unsigned rem = total_rblocks % g;
     const unsigned blk_begin = bid * base_cnt + (bid < rem ? bid : rem);
@@ -6606,26 +6612,15 @@ __global__ void q6k_repack_w64_head_argmax_v3_kernel(
 
     if (blk_begin < blk_end) {
         const unsigned total_steps = (blk_end - blk_begin) * 2u;
-        auto step_row = [&](unsigned s) -> int {
-            return static_cast<int>((blk_begin + (s >> 1)) * 4u) + wave_u * 2 + static_cast<int>(s & 1u);
-        };
-        int cur_row = step_row(0u);
-        bool cur_valid = (cur_row < n_out);
-        const int safe_cur = cur_valid ? cur_row : 0;
-        Q6W64ChunkRegsV3 w_cur = q6_w64_load_chunk_v3(
-            w64_rfl_as1(w_repack + static_cast<std::size_t>(safe_cur) * kRowBytes), lane, half, iqs);
-        for (unsigned s = 0u; s + 1u < total_steps; ++s) {
-            const int next_row = step_row(s + 1u);
-            const bool next_valid = (next_row < n_out);
-            const int safe_next = next_valid ? next_row : 0;
-            const Q6W64ChunkRegsV3 w_next = q6_w64_load_chunk_v3(
-                w64_rfl_as1(w_repack + static_cast<std::size_t>(safe_next) * kRowBytes), lane, half, iqs);
+        for (unsigned s = 0u; s < total_steps; ++s) {
+            const int cur_row = static_cast<int>((blk_begin + (s >> 1)) * kRowsPerRblock) +
+                                wave_u * 2 + static_cast<int>(s & 1u);
+            const bool cur_valid = (cur_row < n_out);
+            const int safe_cur = cur_valid ? cur_row : 0;
+            const Q6W64ChunkRegsV3 w_cur = q6_w64_load_chunk_v3(
+                w64_rfl_as1(w_repack + static_cast<std::size_t>(safe_cur) * kRowBytes), lane, half, iqs);
             eval_row(w_cur, cur_row, cur_valid);
-            cur_row = next_row;
-            cur_valid = next_valid;
-            w_cur = w_next;
         }
-        eval_row(w_cur, cur_row, cur_valid);
     }
 
     __syncthreads();
@@ -6654,6 +6649,10 @@ __global__ void q6k_repack_w64_head_argmax_v3_kernel(
         const int c = tid / kWaves;
         const int wv = tid % kWaves;
         unsigned long long bk = (c < NCOLS) ? smem.red.cand[c][wv] : 0ULL;
+        if constexpr (kWaves == 4) {
+            const unsigned long long o2 = w64_shfl_xor_u64(bk, 2);
+            if (o2 > bk) bk = o2;
+        }
         const unsigned long long o1 = w64_shfl_xor_u64(bk, 1);
         if (o1 > bk) bk = o1;
         if (wv == 0 && c < NCOLS) {
@@ -7857,7 +7856,8 @@ template <int NCOLS>
 void q6k_repack_head_v3_launch_c(const Q6KRepackW64& rp, const Q81Block* x, uint32_t* out_nonfinite,
                                  unsigned long long* scratch_u64, int n_out, cudaStream_t s) {
     constexpr int kWg = w64_head_v3_wg_threads<NCOLS>();
-    const unsigned full_blocks = static_cast<unsigned>((n_out + 3) / 4);
+    constexpr int kWaves = kWg >> 6;
+    const unsigned full_blocks = static_cast<unsigned>((n_out + (kWaves * 2 - 1)) / (kWaves * 2));
     const unsigned blocks = w64_head_v3_grid_blocks<NCOLS>(rp.dev, full_blocks);
     q6k_repack_w64_head_argmax_v3_kernel<NCOLS><<<blocks, kWg, 0, s>>>(
         rp.data, x, out_nonfinite, scratch_u64, n_out);
@@ -8102,7 +8102,7 @@ void wave64_q6k_head_argmax(const void* weights, const void* x_q8_1, uint32_t* o
     if (q6k_repack_lookup(weights, rp) && rp.n_in == 2048 && rp.n_out == n_out &&
         cudaGetDevice(&dev) == cudaSuccess && rp.dev == dev) {
         const auto* x = static_cast<const Q81Block*>(x_q8_1);
-        if (w64_head_v3_on() && rp.row_bytes == 1728) {
+        if (w64_head_v3_on() && rp.row_bytes == 1680) {
             q6k_repack_head_v3_launch(rp, x, out_nonfinite, scratch_u64, n_out, ncols, s);
             return;
         }
@@ -9033,7 +9033,7 @@ bool q6k_repack_w64_selftest(const void* orig_w, const Q6KRepackW64& entry) {
     const bool use_nt = (n_out >= 32768);
 
     const bool use_v2_mmvq = (entry.row_bytes == q6k_repack_w64_row_bytes_v2(n_in));
-    const bool use_v3_head = is_head && w64_head_v3_on() && (entry.row_bytes == 1728);
+    const bool use_v3_head = is_head && w64_head_v3_on() && (entry.row_bytes == 1680);
     const bool use_v2_head = !use_v3_head && is_head && w64_head_v2_on() && (entry.row_bytes == 1680);
 
     std::vector<float> h_ref(static_cast<std::size_t>(kMaxNc) * n_out);
@@ -9140,16 +9140,7 @@ bool q6k_repack_w64_selftest(const void* orig_w, const Q6KRepackW64& entry) {
             std::vector<uint32_t> base_nf(static_cast<std::size_t>(nc) * 16u);
             if (use_v3_head) {
                 head_argmax_reset_kernel<<<1, 32, 0, s>>>(d_scratch, d_nf, nc);
-                switch (nc) {
-                    case 1: q6k_repack_w64_head_argmax_kernel<1><<<repack_blocks, 256, 0, s>>>(entry.data, x_dev, d_nf, d_scratch, n_out); break;
-                    case 2: q6k_repack_w64_head_argmax_kernel<2><<<repack_blocks, 256, 0, s>>>(entry.data, x_dev, d_nf, d_scratch, n_out); break;
-                    case 3: q6k_repack_w64_head_argmax_kernel<3><<<repack_blocks, 256, 0, s>>>(entry.data, x_dev, d_nf, d_scratch, n_out); break;
-                    case 4: q6k_repack_w64_head_argmax_kernel<4><<<repack_blocks, 256, 0, s>>>(entry.data, x_dev, d_nf, d_scratch, n_out); break;
-                    case 5: q6k_repack_w64_head_argmax_kernel<5><<<repack_blocks, 256, 0, s>>>(entry.data, x_dev, d_nf, d_scratch, n_out); break;
-                    case 6: q6k_repack_w64_head_argmax_kernel<6><<<repack_blocks, 256, 0, s>>>(entry.data, x_dev, d_nf, d_scratch, n_out); break;
-                    case 7: q6k_repack_w64_head_argmax_kernel<7><<<repack_blocks, 256, 0, s>>>(entry.data, x_dev, d_nf, d_scratch, n_out); break;
-                    default: q6k_repack_w64_head_argmax_kernel<8><<<repack_blocks, 256, 0, s>>>(entry.data, x_dev, d_nf, d_scratch, n_out); break;
-                }
+                q6k_repack_head_v2_launch(entry, x_dev, d_nf, d_scratch, n_out, nc, s);
                 head_argmax_unpack_kernel<<<1, 32, 0, s>>>(d_scratch, d_ids, nc);
                 if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(s) != cudaSuccess ||
                     cudaMemcpy(base_ids.data(), d_ids, static_cast<std::size_t>(nc) * sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess ||
@@ -9212,9 +9203,11 @@ bool q6k_repack_w64_selftest(const void* orig_w, const Q6KRepackW64& entry) {
                 const bool base_ok = !use_v3_head ||
                     (h_ids[c] == base_ids[c] && got_nf == ((base_nf[static_cast<std::size_t>(c) * 16u] & 1u) != 0u));
                 if (h_ids[c] != ref_id || got_nf != ref_nf || !base_ok) {
+                    const int b_id = use_v3_head ? base_ids[c] : ref_id;
+                    const int b_nf = use_v3_head ? (((base_nf[static_cast<std::size_t>(c) * 16u] & 1u) != 0u) ? 1 : 0) : (ref_nf ? 1 : 0);
                     std::fprintf(stderr,
-                                 "strata: q6k_repack_w64 head_argmax (nc=%d, c=%d) FAIL: got_id=%d ref_id=%d got_nf=%d ref_nf=%d\n",
-                                 nc, c, h_ids[c], ref_id, got_nf ? 1 : 0, ref_nf ? 1 : 0);
+                                 "strata: q6k_repack_w64 head_argmax (nc=%d, c=%d) FAIL: got_id=%d ref_id=%d base_id=%d got_nf=%d ref_nf=%d base_nf=%d\n",
+                                 nc, c, h_ids[c], ref_id, b_id, got_nf ? 1 : 0, ref_nf ? 1 : 0, b_nf);
                     ok = false;
                     break;
                 }
@@ -9236,7 +9229,7 @@ bool q6k_repack_w64_selftest(const void* orig_w, const Q6KRepackW64& entry) {
             (void) cudaGetLastError();
         };
         const std::size_t syn_w_bytes = static_cast<std::size_t>(kSynRows) * kSynNb * sizeof(Q6KBlock);
-        const std::size_t syn_rp_bytes = static_cast<std::size_t>(kSynRows) * 1728u;
+        const std::size_t syn_rp_bytes = static_cast<std::size_t>(kSynRows) * 1680u;
         const std::size_t syn_x_bytes = static_cast<std::size_t>(kMaxNc) * 64u * sizeof(Q81Block);
         if (cudaMalloc(reinterpret_cast<void**>(&d_syn_w), syn_w_bytes) != cudaSuccess ||
             cudaMalloc(reinterpret_cast<void**>(&d_syn_rp), syn_rp_bytes) != cudaSuccess ||
@@ -9280,7 +9273,7 @@ bool q6k_repack_w64_selftest(const void* orig_w, const Q6KRepackW64& entry) {
                     ok = false;
                     return;
                 }
-                repack_q6k_w64_kernel<2048, false><<<rp_blks, 256, 0, s>>>(
+                repack_q6k_w64_kernel<2048, true><<<rp_blks, 256, 0, s>>>(
                     reinterpret_cast<const uint8_t*>(d_syn_w), d_syn_rp, kSynRows);
 
                 const unsigned kTestGrids[2] = {14u, 5u};
@@ -9308,14 +9301,14 @@ bool q6k_repack_w64_selftest(const void* orig_w, const Q6KRepackW64& entry) {
                     for (unsigned g_syn : kTestGrids) {
                         head_argmax_reset_kernel<<<1, 32, 0, s>>>(d_scratch, d_nf, nc);
                         switch (nc) {
-                            case 1: q6k_repack_w64_head_argmax_v3_kernel<1><<<g_syn, 128, 0, s>>>(d_syn_rp, d_syn_x, d_nf, d_scratch, kSynRows); break;
-                            case 2: q6k_repack_w64_head_argmax_v3_kernel<2><<<g_syn, 128, 0, s>>>(d_syn_rp, d_syn_x, d_nf, d_scratch, kSynRows); break;
-                            case 3: q6k_repack_w64_head_argmax_v3_kernel<3><<<g_syn, 128, 0, s>>>(d_syn_rp, d_syn_x, d_nf, d_scratch, kSynRows); break;
-                            case 4: q6k_repack_w64_head_argmax_v3_kernel<4><<<g_syn, 128, 0, s>>>(d_syn_rp, d_syn_x, d_nf, d_scratch, kSynRows); break;
-                            case 5: q6k_repack_w64_head_argmax_v3_kernel<5><<<g_syn, 128, 0, s>>>(d_syn_rp, d_syn_x, d_nf, d_scratch, kSynRows); break;
-                            case 6: q6k_repack_w64_head_argmax_v3_kernel<6><<<g_syn, 128, 0, s>>>(d_syn_rp, d_syn_x, d_nf, d_scratch, kSynRows); break;
-                            case 7: q6k_repack_w64_head_argmax_v3_kernel<7><<<g_syn, 128, 0, s>>>(d_syn_rp, d_syn_x, d_nf, d_scratch, kSynRows); break;
-                            default: q6k_repack_w64_head_argmax_v3_kernel<8><<<g_syn, 128, 0, s>>>(d_syn_rp, d_syn_x, d_nf, d_scratch, kSynRows); break;
+                            case 1: q6k_repack_w64_head_argmax_v3_kernel<1><<<g_syn, w64_head_v3_wg_threads<1>(), 0, s>>>(d_syn_rp, d_syn_x, d_nf, d_scratch, kSynRows); break;
+                            case 2: q6k_repack_w64_head_argmax_v3_kernel<2><<<g_syn, w64_head_v3_wg_threads<2>(), 0, s>>>(d_syn_rp, d_syn_x, d_nf, d_scratch, kSynRows); break;
+                            case 3: q6k_repack_w64_head_argmax_v3_kernel<3><<<g_syn, w64_head_v3_wg_threads<3>(), 0, s>>>(d_syn_rp, d_syn_x, d_nf, d_scratch, kSynRows); break;
+                            case 4: q6k_repack_w64_head_argmax_v3_kernel<4><<<g_syn, w64_head_v3_wg_threads<4>(), 0, s>>>(d_syn_rp, d_syn_x, d_nf, d_scratch, kSynRows); break;
+                            case 5: q6k_repack_w64_head_argmax_v3_kernel<5><<<g_syn, w64_head_v3_wg_threads<5>(), 0, s>>>(d_syn_rp, d_syn_x, d_nf, d_scratch, kSynRows); break;
+                            case 6: q6k_repack_w64_head_argmax_v3_kernel<6><<<g_syn, w64_head_v3_wg_threads<6>(), 0, s>>>(d_syn_rp, d_syn_x, d_nf, d_scratch, kSynRows); break;
+                            case 7: q6k_repack_w64_head_argmax_v3_kernel<7><<<g_syn, w64_head_v3_wg_threads<7>(), 0, s>>>(d_syn_rp, d_syn_x, d_nf, d_scratch, kSynRows); break;
+                            default: q6k_repack_w64_head_argmax_v3_kernel<8><<<g_syn, w64_head_v3_wg_threads<8>(), 0, s>>>(d_syn_rp, d_syn_x, d_nf, d_scratch, kSynRows); break;
                         }
                         head_argmax_unpack_kernel<<<1, 32, 0, s>>>(d_scratch, d_ids, nc);
                         std::vector<int32_t> v_ids(nc);
@@ -9558,7 +9551,7 @@ void register_q6k_repack_w64(const void* w, int n_in, int n_out) {
     if (q6k_repack_selftest_state(dev, bucket).load(std::memory_order_acquire) < 0) return;
 
     const bool is_head = (n_in == 2048 && n_out >= 32768);
-    const bool use_tight = is_head ? (w64_head_v2_on() && !w64_head_v3_on()) : w64_mmvq_v2_on();
+    const bool use_tight = is_head ? (w64_head_v2_on() || w64_head_v3_on()) : w64_mmvq_v2_on();
     const bool tiled4 = (n_in == 512);
     const std::size_t n_groups = tiled4 ? static_cast<std::size_t>((n_out + 1) / 2) : static_cast<std::size_t>(n_out);
     const int row_bytes = use_tight ? q6k_repack_w64_row_bytes_v2(n_in) : q6k_repack_w64_row_bytes(n_in);

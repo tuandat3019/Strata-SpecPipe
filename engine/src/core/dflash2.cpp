@@ -88,11 +88,20 @@ void df2_down_splitk3_conv_rms_quant_v4(const void* w_down_repack, const void* i
                                         float eps, void* out_xq, float* out_xd, bool xd_pair, float* splitk_part, float* part_ss, void* stream);
 void df2_head_repack_q4k_v3(const void* w_q4k, void* head_qdm, int n_in, int n_out, void* stream);
 bool df2_head_repack_v3_fused_topk(const void* head_qdm, const void* x_q8_1, const int32_t* idx_map,
-                                   int n_in, int n_out, int ncols, uint32_t* scratch, float* val, int32_t* tok, void* stream);
+                                   int n_in, int n_out, int ncols, uint32_t* scratch, float* val, int32_t* tok, void* stream,
+                                   float* full_lse = nullptr);
+bool df2_head_repack_fused_topk_ex(const void* head_q, const void* head_dm, const void* x_q8_1, const int32_t* idx_map,
+                                   int n_in, int n_out, int ncols, uint32_t* scratch, float* val, int32_t* tok, void* stream,
+                                   float* full_lse = nullptr);
+bool df2_head_fused_topk_ex(int ggml_type, const void* weights, const void* x_q8_1, const int32_t* idx_map, int n_in, int n_out,
+                            int ncols, uint32_t* scratch, float* val, int32_t* tok, void* stream, float* full_lse = nullptr);
+void df2_topk_ex(const float* logits, int n, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, void* stream,
+                 bool scratch_zeroed, float* full_lse = nullptr);
 void df2_select_ex(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
                    const int32_t* anchor_tok, int32_t* out_tok, float* out_prob,
                    int32_t* m_sent, float* m_rw_hsel, float* m_rw_topval, int32_t* m_rw_toptok,
-                   void* stream, bool cb_q4, int32_t* out_alt_tok = nullptr, float* out_alt_prob = nullptr);
+                   void* stream, bool cb_q4, int32_t* out_alt_tok = nullptr, float* out_alt_prob = nullptr,
+                   const float* full_lse = nullptr);
 void df2_write_sentinel(int32_t* m_sent, int32_t val, void* stream);
 }  // namespace strata::kernels
 
@@ -111,6 +120,7 @@ bool mapped(size_t bytes, void** h, void** d) {
 constexpr int GGML_Q4_0 = 2;
 constexpr int GGML_Q8_0 = 8;
 constexpr int GGML_Q4_K = 12;
+constexpr int GGML_Q5_K = 13;
 constexpr int GGML_Q6_K = 14;
 
 #if defined(STRATA_DF2_HEAD_Q4_CAPABLE)
@@ -604,6 +614,7 @@ Dflash2Drafter::~Dflash2Drafter() {
     fr(gate_); fr(up_); fr(mlp_); fr(part_); fr(fn_); fr(logits_);
     for (int s = 0; s < 2; ++s) { fr(topval_buf_[s]); fr(hsel_buf_[s]); fr(toptok_buf_[s]); }
     fr(topscratch_);
+    fr(full_lse_);
     if (!head_repack_shared_ && !blob_shared_) { fr(head_q_); fr(head_dm_); fr(head_qdm_); }
     if (!dhead_shared_ && !blob_shared_) { fr(dvocab_); fr(dhead_); }
     if (h_meta_) cudaFreeHost(h_meta_);
@@ -1067,6 +1078,7 @@ bool Dflash2Drafter::alloc(std::string& err) {
     half_kv_ = df2_attn_v5_f16kv_env() || df2_attn_v4_f16kv_env() || (df2_attn_v2_env() && !df2_attn_v4_env());
     const size_t part_chunks = (half_kv_ && (df2_attn_v5_f16kv_env() || !df2_attn_v4_f16kv_env())) ? (size_t) kernels::kDf2PartChunks : (size_t) kernels::kDf2MaxChunks;
     const size_t top_blocks = (df2_head_fused_topk_env() || df2_head_repack_env() || df2_head_repack_v2_env() || df2_head_repack_v3_env()) ? std::max<size_t>(kernels::kDf2TopBlocks, 240) : (size_t) kernels::kDf2TopBlocks;
+    const size_t topscratch_words = (size_t) kDrafts * top_blocks * (kernels::kDf2TopK * 2u + (full_lse_on_ ? 2u : 0u));
     const size_t B = kRows;
     const size_t context_width = taps_.size() * (size_t) N_;
     const size_t block_width = std::max({(size_t) N_, (size_t) NH_ * (size_t) HD_, (size_t) I_});
@@ -1083,7 +1095,10 @@ bool Dflash2Drafter::alloc(std::string& err) {
               dev(&kblk_, B * NKV_ * HD_) && dev(&ao_, B * NH_ * HD_) && dev(&o_, B * N_) && dev(&gate_, B * I_) && dev(&up_, B * I_) && dev(&mlp_, B * N_) &&
               dev(&part_, part_chunks * (NH_ / 4) * 32 * 130) && dev(&fn_, B * N_) &&
               dev(&topval_buf_[0], kDrafts * 16) && dev(&toptok_buf_[0], kDrafts * 16) && dev(&hsel_buf_[0], kDrafts * rank_) &&
-              dev(&topscratch_, (size_t) kDrafts * top_blocks * kernels::kDf2TopK * 2);
+              dev(&topscratch_, topscratch_words);
+    if (ok && full_lse_on_) {
+        ok = dev(&full_lse_, kMaxCols);
+    }
     if (ok && hsel_dbuf_) {
         ok = dev(&topval_buf_[1], kDrafts * 16) && dev(&toptok_buf_[1], kDrafts * 16) && dev(&hsel_buf_[1], kDrafts * rank_);
     }
@@ -1165,7 +1180,8 @@ bool Dflash2Drafter::alloc(std::string& err) {
     if (xdp2_) cudaMemsetAsync(xdp2_, 0, xdp2_floats * 4, cs_);
     cudaMemsetAsync(xqc_, 0, B * context_width + 4096, cs_);
     cudaMemsetAsync(xdc_, 0, xdc_floats * 4, cs_);
-    cudaMemsetAsync(topscratch_, 0, (size_t) kDrafts * top_blocks * kernels::kDf2TopK * 2 * sizeof(uint32_t), cs_);
+    cudaMemsetAsync(topscratch_, 0, topscratch_words * sizeof(uint32_t), cs_);
+    if (full_lse_) cudaMemsetAsync(full_lse_, 0, (size_t) kMaxCols * sizeof(float), cs_);
     const size_t ring_bytes = (size_t) kRing * NKV_ * HD_ * (half_kv_ ? 2 : 4);
     for (int l = 0; l < L_; ++l) {
         cudaMemsetAsync(kring_[l], 0, ring_bytes, cs_);
@@ -1316,7 +1332,7 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
     const char* head_q4k_str = std::getenv("STRATA_DF2_HEAD_Q4K");
     const bool head_q4k_env = head_q4k_str != nullptr && head_q4k_str[0] == '1';
     const bool want_q4 = head_q4() && head->type() != GGML_Q4_0;
-    const bool want_q4k = !head_q4() && head_q4k_env && head->type() == GGML_Q6_K && (N_ % 256 == 0);
+    const bool want_q4k = !head_q4() && head_q4k_env && (head->type() == GGML_Q5_K || head->type() == GGML_Q6_K) && (N_ % 256 == 0);
     const bool want_requant = want_q4 || want_q4k;
 #if !defined(STRATA_DF2_HEAD_Q4_CAPABLE)
     if (want_requant) {
@@ -1844,11 +1860,12 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope, 
             gemm({"candidate_selector.hidden_projection.weight"}, {hsel_buf_[slot]}, ndraft_, cs2_, sel_xq, sel_xd, xdp);
             cudaEventRecord(ev_hs_[1], cs2_);
         }
+        float* lse_ptr = (full_lse_on_ && full_lse_ != nullptr) ? full_lse_ : nullptr;
         if (use_repack_head) {
             if (!skip_part("head")) {
                 const bool ok_h = head_qdm_ != nullptr
-                    ? df2_head_repack_v3_fused_topk(head_qdm_, xq_, dvocab_, N_, (int) n_dvocab_, ndraft_, topscratch_, topval_buf_[slot], toptok_buf_[slot], cs)
-                    : df2_head_repack_fused_topk(head_q_, head_dm_, xq_, dvocab_, N_, (int) n_dvocab_, ndraft_, topscratch_, topval_buf_[slot], toptok_buf_[slot], cs);
+                    ? df2_head_repack_v3_fused_topk(head_qdm_, xq_, dvocab_, N_, (int) n_dvocab_, ndraft_, topscratch_, topval_buf_[slot], toptok_buf_[slot], cs, lse_ptr)
+                    : df2_head_repack_fused_topk_ex(head_q_, head_dm_, xq_, dvocab_, N_, (int) n_dvocab_, ndraft_, topscratch_, topval_buf_[slot], toptok_buf_[slot], cs, lse_ptr);
                 if (!ok_h) {
                     err = "dflash2: head_repack_fused_topk failed";
                     return false;
@@ -1857,7 +1874,7 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope, 
             stamp(head_qdm_ != nullptr ? "df2_head_repack_v3_fused_topk" : "df2_head_repack_fused_topk");
         } else if (use_fused_head) {
             if (!skip_part("head")) {
-                df2_head_fused_topk(head_type_, head_w_, xq_, dvocab_, N_, (int) n_dvocab_, ndraft_, topscratch_, topval_buf_[slot], toptok_buf_[slot], cs);
+                df2_head_fused_topk_ex(head_type_, head_w_, xq_, dvocab_, N_, (int) n_dvocab_, ndraft_, topscratch_, topval_buf_[slot], toptok_buf_[slot], cs, lse_ptr);
             }
             stamp("df2_head_fused_topk");
         } else {
@@ -1882,7 +1899,7 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope, 
                 }
             }
             stamp("native_mmvq");
-            df2_topk(logits_, (int) n_dvocab_, dvocab_, ndraft_, topscratch_, topval_buf_[slot], toptok_buf_[slot], cs, true);
+            df2_topk_ex(logits_, (int) n_dvocab_, dvocab_, ndraft_, topscratch_, topval_buf_[slot], toptok_buf_[slot], cs, true, lse_ptr);
             stamp("df2_topk");
         }
         if (hs_fork) cudaStreamWaitEvent(cs, ev_hs_[1], 0);
@@ -1899,7 +1916,8 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope, 
                       cpu_rewalk_ ? m_rw_toptok_[slot] : nullptr,
                       cs, find("candidate_selector.predecessor_codebook").dtype == "q4_0",
                       alt_export_on_ ? out_alt_tok_ : nullptr,
-                      alt_export_on_ ? out_alt_prob_ : nullptr);
+                      alt_export_on_ ? out_alt_prob_ : nullptr,
+                      lse_ptr);
         if (sent_folded != nullptr && fold_sent) *sent_folded = true;
     } catch (const std::exception& e) {
         err = e.what();
@@ -2017,6 +2035,7 @@ bool Dflash2Drafter::clone_alloc(const Dflash2Drafter& parent, std::string& err)
     q4_repack_v3_kv_ = parent.q4_repack_v3_kv_;
     cpu_rewalk_ = parent.cpu_rewalk_;
     alt_export_on_ = parent.alt_export_on_;
+    full_lse_on_ = parent.full_lse_on_;
     pred_cb_q4_ = parent.pred_cb_q4_;
     pred_cb_host_ = parent.pred_cb_host_;
     succ_cb_host_ = parent.succ_cb_host_;
@@ -3591,7 +3610,9 @@ bool Dflash2Drafter::run_v411_selftests(std::string& err) {
         if (xdp2_) cudaMemsetAsync(xdp2_, 0, ((size_t) B * N_ / 32 + 64) * (q4_repack_v3_blk_ ? 8u : 4u), cs_);
         cudaMemsetAsync(xq_, 0, kernels::native_q8_1_bytes(N_, kRows) + 4096, cs_);
         const size_t top_blocks = (df2_head_fused_topk_env() || df2_head_repack_env() || df2_head_repack_v2_env() || df2_head_repack_v3_env()) ? std::max<size_t>(kernels::kDf2TopBlocks, 240) : (size_t) kernels::kDf2TopBlocks;
-        cudaMemsetAsync(topscratch_, 0, (size_t) kDrafts * top_blocks * kernels::kDf2TopK * 2 * sizeof(uint32_t), cs_);
+        const size_t topscratch_words = (size_t) kDrafts * top_blocks * (kernels::kDf2TopK * 2u + (full_lse_on_ ? 2u : 0u));
+        cudaMemsetAsync(topscratch_, 0, topscratch_words * sizeof(uint32_t), cs_);
+        if (full_lse_) cudaMemsetAsync(full_lse_, 0, (size_t) kMaxCols * sizeof(float), cs_);
         const size_t ring_bytes = (size_t) kRing * NKV_ * HD_ * (half_kv_ ? 2 : 4);
         cudaMemsetAsync(kring_[0], 0, ring_bytes, cs_);
         cudaMemsetAsync(vring_[0], 0, ring_bytes, cs_);

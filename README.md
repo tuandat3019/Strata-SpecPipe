@@ -14,6 +14,7 @@
   <a href="https://github.com/tuandat3019/Strata-SpecPipe/pulls"><img src="https://img.shields.io/badge/PRs-welcome-2ea44f.svg" alt="PRs Welcome"></a>
   <a href="https://github.com/tuandat3019/Strata-SpecPipe/issues"><img src="https://img.shields.io/github/issues/tuandat3019/Strata-SpecPipe" alt="Issues"></a>
   <a href="https://github.com/Niko1221/Strata/pull/8124"><img src="https://img.shields.io/badge/Upstream_PR-%238124-0366d6.svg" alt="Upstream PR #8124"></a>
+  <a href="https://github.com/Niko1221/Strata/issues/8898"><img src="https://img.shields.io/badge/Upstream_Tracking-%238898-6f42c1.svg" alt="Upstream Tracking Issue #8898"></a>
 </p>
 
 > **Early Preview — Actively Optimizing Every Day**: Strata-SpecPipe is under continuous day-and-night kernel and scheduler optimization. Today's **`v0.1.0-alpha`** numbers are **not the ceiling** — expect regular updates as additional fusion, drafter, and multi-GPU pipeline optimizations land.
@@ -94,6 +95,21 @@ Created and maintained by **[@tuandat3019](https://github.com/tuandat3019)** —
 - **Default Non-OSP Isolation (`Q4`, `--pipeline-windows 0`, neutral flags off)**: `98.20 tok/s` (`STRATA_SPLIT_OVERLAP=0`) and `101.77 tok/s` (`=1`), both `384/384 MATCH` ([`nonosp_isolation_neutral.json`](benchmarks/v0.1.0-alpha/nonosp_isolation_neutral.json)).
 
 </details>
+
+#### Wave 5.0 Coherent Hand-off, `--mtp` OSP A/B & Upstream PR Coordination ([Issue #8898](https://github.com/Niko1221/Strata/issues/8898))
+
+- **Coherent Hand-off Flags & Monotonic Generation Counters (`STRATA_OSP_COHERENT_FLAGS=1`, `STRATA_COHERENT_SPIN_BACKOFF=1`)**: Fixes uncached mapped-flag stale reads under Windows WDDM overlapped windows (`COHERENT_FLAGS=0` failed `@106` `25!=466` at `157.141 tok/s` on `tech+long` -> `3/3 MATCH` at **`162.740 tok/s`**, `+5.599 tok/s`, `0` retries).
+- **Direct PR `#8124` `--mtp` A/B (`--layer-split 22`, `--mtp --mtp-q4 head --spec 2 --spec-min-p 0.50`, `runs=3`, non-`#8124` research pipeline flags forced `0`, `0%` display encoder)**:
+  - Upstream `STRATA_MTP_STAGE0=0` (`--pipeline-windows 0` and `2`): `ERR mtp prefill: out of memory` on `CUDA0` (`MI50` 16 GiB).
+  - Stage-0 MTP, host-synced (`--pipeline-windows 2`, `STRATA_MTP_STAGE0=1`, `STRATA_SPLIT_OVERLAP=0`): **`127.993 tok/s`** (`tech 133.545`, `code 122.442`, `win_ms 12.32/12.01`, `3/3 MATCH`, `0/0` blobs, `0` timeouts).
+  - Full PR `#8124` OSP + Coherent Hand-off (`STRATA_SPLIT_OVERLAP=1` + coherent flags + `AsyncL1` + high-prio + prefix-branch): **`142.515 tok/s`** (**`+11.35%`**, `tech 146.577` [**`+9.76%`**], **`code 138.453`** [**`+13.08%`** / `+16.011 tok/s`], `win_ms 11.09/10.48`, `3/3 MATCH`, `0/0` blobs, `0` timeouts).
+- **Wave 5.0 Quiet DFlash2 Certification (`130 W` SPPT Cap, `--layer-split 22`, `runs=3`, `0` retries, `0%` display encoder)**:
+  - **4-Prompt Quiet Mean (`tech`/`code`/`long`/`viet`)**: **`160.439 tok/s`** (`med 160.917`, `best_mean 161.326`: `tech 172.530`, `code 167.672`, `long 153.234`, `viet 148.320`, `3/3 MATCH`, `0/0` blobs, `0` timeouts).
+  - **Stability Sweeps**: `cert10` (`tech`, 10 trials) **`10/10 PASS` at `172.195 tok/s`** (`171.368–174.115`); `cert5` (`code`, 5 trials) **`5/5 PASS` at `166.915 tok/s`** (`166.524–167.269`), `0` timeouts.
+- **Prefill Borrowed-Arena Repack Guard (`ScopedRepackBorrow` / `set_expert_cache_repack_limit`)**: Temporarily clamps registered `ExpertCache` SoA repack bounds to the active `borrow_base` limit during `Prefill::run_impl` / `Prefill::lm_run` and restores the full arena bound on scope exit, preventing temporary prompt scratch buffers inside borrowed cache memory from colliding with repacked expert dispatch on hybrid `Q4_K_M` runs.
+- **Upstream PR Series** ([Tracking Issue #8898](https://github.com/Niko1221/Strata/issues/8898)):
+  - **Ready**: [#8124](https://github.com/Niko1221/Strata/pull/8124) (`--pipeline-windows 2` OSP + coherent hand-off), [#8886](https://github.com/Niko1221/Strata/pull/8886) (experimental Windows `gfx906` / heterogeneous HIP 5.7 COv4 build & runtime, replacing `#1730`).
+  - **Draft (opt-in flags, off by default)**: [#8854](https://github.com/Niko1221/Strata/pull/8854) (DFlash2 fast kernels), [#8889](https://github.com/Niko1221/Strata/pull/8889) (RDNA Wave32 dense MMVQ & fused LM head argmax), [#8893](https://github.com/Niko1221/Strata/pull/8893) (RDNA Wave32 repacked MoE & `ScopedRepackBorrow`), [#8894](https://github.com/Niko1221/Strata/pull/8894) (RDNA Wave32 GDN/router/QSA/GR kernels), [#8897](https://github.com/Niko1221/Strata/pull/8897) (Wave64 `gfx906` repacked MoE, dense, GDN, attention & router kernels).
 
 ---
 

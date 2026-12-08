@@ -39,6 +39,10 @@ void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* s
                         unsigned long long* sb = nullptr, int si = 0);
 void rdna_gr_init();
 void rdna_gr_mark_bad(int dev);
+#if defined(__HIPCC__)
+bool fused_gr_v7_prepare_and_selftest(int dev, const void* w_down, const void* w_inject, const void* w_up,
+                                      int n_in, int d_in, int hc, int lr, void* stream);
+#endif
 }  // namespace strata::kernels
 
 namespace strata::kernels {
@@ -173,12 +177,33 @@ int hc_v6_fuse_norm_env() {
     return v;
 }
 
+constexpr bool kHcV7ShapeOk = kHcV6ShapeOk;
+
+// STRATA_HC_V7 (default 0): Wave 5.0 hybrid 5/4-row vmcnt-decoupled down + 256-thr single-pass up + decoupled q8_1.
+int hc_v7_env() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_HC_V7");
+        return (e != nullptr) ? std::atoi(e) : 0;
+    }();
+    return v;
+}
+
+// STRATA_HC_V7_FUSE_NORM (default 0): fuse norm into hc_norm_down_v7_kernel for T=1..4.
+int hc_v7_fuse_norm_env() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_HC_V7_FUSE_NORM");
+        return (e != nullptr) ? std::atoi(e) : 0;
+    }();
+    return v;
+}
+
 // Per-device selftest verdicts & persistent barrier buffers (allocated outside graph capture only):
 //   0 = untested, 1 = verified bit-exact, -1 = failed / unsupported (fall back gracefully).
 std::atomic<int> g_exact_v2_ok[64]{};
 std::atomic<int> g_exact_persist_ok[64]{};
 std::atomic<int> g_exact_w64_3k_occ[64]{};
 std::atomic<int> g_hc_v6_ok[64]{};
+std::atomic<int> g_hc_v7_ok[64]{};
 std::atomic<unsigned int*> g_v6_q8_cnt[64]{};
 std::atomic<unsigned int*> g_exact_persist_bar[64]{};
 std::atomic<unsigned int*> g_exact_persist_habort[64]{};
@@ -275,6 +300,14 @@ bool hc_v6_wanted_dev(int dev) {
 
 bool hc_v6_on(int dev) {
     return hc_v6_wanted_dev(dev) && g_hc_v6_ok[dev].load(std::memory_order_acquire) == 1;
+}
+
+bool hc_v7_wanted_dev(int dev) {
+    return kHcV7ShapeOk && dev >= 0 && dev < 64 && hc_v7_env() != 0;
+}
+
+bool hc_v7_on(int dev) {
+    return hc_v7_wanted_dev(dev) && g_hc_v7_ok[dev].load(std::memory_order_acquire) == 1;
 }
 
 bool exact_w64_3k_occ_ok(int dev);
@@ -2446,6 +2479,8 @@ void launch_exact_v2(const GrContig& c, int n_tok, int dev, cudaStream_t st,
                      unsigned long long* stamp_buf, int stamp_i0);
 bool launch_v6(const GrContig& c, int n_tok, int dev, cudaStream_t st,
                unsigned long long* stamp_buf, int stamp_i0, bool fuse_norm);
+bool launch_v7(const GrContig& c, int n_tok, int dev, cudaStream_t st,
+               unsigned long long* stamp_buf, int stamp_i0, bool fuse_norm);
 void launch_exact_persist(const GrContig& c, int n_tok, int dev, cudaStream_t st,
                           unsigned long long* stamp_buf, int stamp_i0);
 bool exact_persist_prepare(int dev, std::string& why);
@@ -2483,7 +2518,12 @@ void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long 
                         (void) cudaGetLastError();
                     }
                 }
-                if (hc_v6_wanted_dev(dev) && g_hc_v6_ok[dev].load(std::memory_order_acquire) == 0) {
+                if (hc_v7_wanted_dev(dev) && g_hc_v7_ok[dev].load(std::memory_order_acquire) == 0) {
+                    (void) fused_gr_v7_prepare_and_selftest(dev, c.w_down, c.w_inject, c.w_up, N, D, HC, LR,
+                                                            (void*) st);
+                }
+                if (hc_v6_wanted_dev(dev) && !hc_v7_wanted_dev(dev) &&
+                    g_hc_v6_ok[dev].load(std::memory_order_acquire) == 0) {
                     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
                     if (cudaStreamIsCapturing(st, &cap) == cudaSuccess) {
                         if (cap == cudaStreamCaptureStatusNone) {
@@ -2495,12 +2535,19 @@ void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long 
                     }
                 }
                 const bool want_p = exact_persist_on(dev);
+                const bool want_v7 = hc_v7_on(dev);
                 const bool want_v6 = hc_v6_on(dev);
                 const bool want_v2 = exact_v2_on(dev);
                 if (want_p) {
                     strata::dispatch::kernel(strata::dispatch::kHc, variant, 0, D, n_tok, n_tok);
                     launch_exact_persist(c, n_tok, dev, st, stamp_buf, stamp_i0);
                     return;
+                }
+                if (want_v7) {
+                    strata::dispatch::kernel(strata::dispatch::kHc, variant, 0, D, n_tok, n_tok);
+                    if (launch_v7(c, n_tok, dev, st, stamp_buf, stamp_i0, hc_v7_fuse_norm_env() != 0)) {
+                        return;
+                    }
                 }
                 if (want_v6) {
                     strata::dispatch::kernel(strata::dispatch::kHc, variant, 0, D, n_tok, n_tok);
@@ -4642,6 +4689,939 @@ gr_up_v6_kernel(GrContig c, const uint16_t* __restrict__ w_up_repack) {
     } else {
         (void) c;
         (void) w_up_repack;
+    }
+}
+
+// ---- Hyper-Connections V7 (STRATA_HC_V7=1, STRATA_HC_V7_FUSE_NORM=1) ----
+// Wave 5.0: LDS-only barrier (no vmcnt drain), hybrid 5/4-row repack across 60 blocks,
+// conflict-free plain down_lds, rolled in-place uint4 w[BQ] loop, single-pass 256-thread up,
+// decoupled gr_q8_1_v7_kernel, and single-read sc=0..3 fused norm+down for T=1..4.
+
+__device__ __forceinline__ void v7_lds_barrier() {
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+#else
+    __syncthreads();
+#endif
+}
+
+template <int CNT>
+__device__ __forceinline__ void v7_wait_vmcnt() {
+    static_assert(CNT >= 0 && CNT <= 8, "v7_wait_vmcnt out of range");
+#if defined(__HIP_DEVICE_COMPILE__)
+    if constexpr (CNT == 0) asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+    else if constexpr (CNT == 1) asm volatile("s_waitcnt vmcnt(1)" ::: "memory");
+    else if constexpr (CNT == 2) asm volatile("s_waitcnt vmcnt(2)" ::: "memory");
+    else if constexpr (CNT == 3) asm volatile("s_waitcnt vmcnt(3)" ::: "memory");
+    else if constexpr (CNT == 4) asm volatile("s_waitcnt vmcnt(4)" ::: "memory");
+    else if constexpr (CNT == 5) asm volatile("s_waitcnt vmcnt(5)" ::: "memory");
+    else if constexpr (CNT == 6) asm volatile("s_waitcnt vmcnt(6)" ::: "memory");
+    else if constexpr (CNT == 7) asm volatile("s_waitcnt vmcnt(7)" ::: "memory");
+    else asm volatile("s_waitcnt vmcnt(8)" ::: "memory");
+#endif
+}
+
+__host__ __device__ __forceinline__ int v7_block_rows(int b) {
+    return ((b & 1) == 0 && b < 40) ? 5 : 4;
+}
+
+__host__ __device__ __forceinline__ int v7_block_row0(int b) {
+    return (b < 40) ? (b * 4 + ((b + 1) >> 1)) : (180 + (b - 40) * 4);
+}
+
+template <bool WAVE64>
+__global__ void __launch_bounds__(WAVE64 ? 64 : 32)
+gr_repack_down_v7_kernel(
+    const uint16_t* __restrict__ w_down,
+    const uint16_t* __restrict__ w_inject,
+    uint16_t* __restrict__ dst,
+    int nrows) {
+    if constexpr (kHcV7ShapeOk) {
+#if defined(__HIP_DEVICE_COMPILE__)
+#if defined(__gfx906__) || defined(__GFX9__)
+        if constexpr (!WAVE64) {
+            (void) w_down;
+            (void) w_inject;
+            (void) dst;
+            (void) nrows;
+            return;
+        }
+#else
+        if constexpr (WAVE64) {
+            (void) w_down;
+            (void) w_inject;
+            (void) dst;
+            (void) nrows;
+            return;
+        }
+#endif
+#endif
+        if constexpr (WAVE64) {
+            const int unit = (int) blockIdx.x;  // 0..139 (120 2-row pairs + 20 5th rows)
+            const int tid = (int) threadIdx.x;  // 0..63
+            const int hw = tid >> 5;
+            const int lane = tid & 31;
+            int row = -1;
+            if (unit < 120) {
+                const int b = unit >> 1;
+                row = v7_block_row0(b) + (unit & 1) * 2 + hw;
+            } else {
+                const int b = (unit - 120) * 2;
+                if (hw == 0) row = v7_block_row0(b) + 4;
+            }
+            uint4* out = reinterpret_cast<uint4*>(dst) + ((size_t) unit * 32 * 64 + (size_t) tid);
+            if (row < 0 || row >= nrows) {
+                for (int q = 0; q < 32; ++q) {
+                    out[(size_t) q * 64] = make_uint4(0u, 0u, 0u, 0u);
+                }
+                return;
+            }
+            const uint4* src = reinterpret_cast<const uint4*>(
+                (row < LR) ? (w_down + (size_t) row * D) : (w_inject + (size_t) (row - LR) * D));
+            for (int q = 0; q < 32; ++q) {
+                out[(size_t) q * 64] = src[q * 32 + lane];
+            }
+        } else {
+            const int row = (int) blockIdx.x;
+            const int lane = (int) threadIdx.x;  // 0..31
+            if (row >= nrows) return;
+            const uint4* src = reinterpret_cast<const uint4*>(
+                (row < LR) ? (w_down + (size_t) row * D) : (w_inject + (size_t) (row - LR) * D));
+            uint4* out = reinterpret_cast<uint4*>(dst) + ((size_t) row * 32 * 32 + (size_t) lane);
+            for (int q = 0; q < 32; ++q) {
+                out[(size_t) q * 32] = src[q * 32 + lane];
+            }
+        }
+    } else {
+        (void) w_down;
+        (void) w_inject;
+        (void) dst;
+        (void) nrows;
+    }
+}
+
+__global__ void __launch_bounds__(256)
+gr_repack_up_v7_kernel(
+    const uint16_t* __restrict__ w_up,
+    uint16_t* __restrict__ dst) {
+    if constexpr (kHcV7ShapeOk) {
+        const int blk = (int) blockIdx.x;   // 0..255
+        const int tid = (int) threadIdx.x;  // 0..255
+        const int sc = tid >> 6;            // 0..3
+        const int dd = (tid >> 3) & 7;      // 0..7
+        const int j = tid & 7;              // 0..7
+        const int d0 = blk * 8;
+        const int row_orig = sc * N + (d0 + dd);
+        const uint4* src = reinterpret_cast<const uint4*>(w_up + (size_t) row_orig * LR);
+        uint4* out = reinterpret_cast<uint4*>(dst) + ((size_t) blk * 1024 + (size_t) tid);
+        static constexpr int kQOrder[4] = {0, 2, 1, 3};
+#pragma unroll
+        for (int ci = 0; ci < 4; ++ci) {
+            const int q = kQOrder[ci];
+            out[(size_t) ci * 256] = src[q * 8 + j];
+        }
+    } else {
+        (void) w_up;
+        (void) dst;
+    }
+}
+
+std::mutex g_v7_repack_mu;
+std::map<V6DownRepackKey, uint16_t*> g_v7_down_repack;
+std::map<V6UpRepackKey, uint16_t*> g_v7_up_repack;
+
+const uint16_t* v7_ensure_down_repack(
+    int dev, const uint16_t* w_down, const uint16_t* w_inject, bool wave64, cudaStream_t st) {
+    if (!kHcV7ShapeOk || dev < 0 || dev >= 64 || w_down == nullptr) return nullptr;
+    const V6DownRepackKey key{dev, w_down, w_inject, wave64};
+    std::lock_guard<std::mutex> lk(g_v7_repack_mu);
+    auto it = g_v7_down_repack.find(key);
+    if (it != g_v7_down_repack.end()) return it->second;
+    const int nrows = (w_inject != nullptr) ? (LR + HC) : LR;
+    const size_t bytes = wave64
+        ? ((size_t) 140 * 32 * 64 * sizeof(uint4))
+        : ((size_t) nrows * D * sizeof(uint16_t));
+    uint16_t* dst = nullptr;
+    const bool ok = v6_run_capture_safe_repack(dev, st, bytes, &dst, [&](uint16_t* p, cudaStream_t rs) {
+        if (wave64) {
+            gr_repack_down_v7_kernel<true><<<140, 64, 0, rs>>>(w_down, w_inject, p, nrows);
+        } else {
+            gr_repack_down_v7_kernel<false><<<nrows, 32, 0, rs>>>(w_down, w_inject, p, nrows);
+        }
+    });
+    if (!ok || dst == nullptr) return nullptr;
+    g_v7_down_repack.emplace(key, dst);
+    return dst;
+}
+
+const uint16_t* v7_ensure_up_repack(int dev, const uint16_t* w_up, cudaStream_t st) {
+    if (!kHcV7ShapeOk || dev < 0 || dev >= 64 || w_up == nullptr) return nullptr;
+    const V6UpRepackKey key{dev, w_up};
+    std::lock_guard<std::mutex> lk(g_v7_repack_mu);
+    auto it = g_v7_up_repack.find(key);
+    if (it != g_v7_up_repack.end()) return it->second;
+    const size_t bytes = (size_t) HC * N * LR * sizeof(uint16_t);
+    uint16_t* dst = nullptr;
+    const bool ok = v6_run_capture_safe_repack(dev, st, bytes, &dst, [&](uint16_t* p, cudaStream_t rs) {
+        gr_repack_up_v7_kernel<<<256, 256, 0, rs>>>(w_up, p);
+    });
+    if (!ok || dst == nullptr) return nullptr;
+    g_v7_up_repack.emplace(key, dst);
+    return dst;
+}
+
+void v7_erase_repack(int dev, const uint16_t* w_down, const uint16_t* w_inject, const uint16_t* w_up) {
+    V6DevRestore guard(dev);
+    std::lock_guard<std::mutex> lk(g_v7_repack_mu);
+    if (w_down != nullptr) {
+        for (int wi = 0; wi < 2; ++wi) {
+            const uint16_t* inj = (wi == 0) ? nullptr : w_inject;
+            if (wi == 1 && w_inject == nullptr) continue;
+            for (int w64 = 0; w64 < 2; ++w64) {
+                const V6DownRepackKey key{dev, w_down, inj, w64 != 0};
+                auto it = g_v7_down_repack.find(key);
+                if (it != g_v7_down_repack.end()) {
+                    if (it->second != nullptr) {
+                        (void) cudaFree(it->second);
+                        (void) cudaGetLastError();
+                    }
+                    g_v7_down_repack.erase(it);
+                }
+            }
+        }
+    }
+    if (w_up != nullptr) {
+        const V6UpRepackKey ukey{dev, w_up};
+        auto it = g_v7_up_repack.find(ukey);
+        if (it != g_v7_up_repack.end()) {
+            if (it->second != nullptr) {
+                (void) cudaFree(it->second);
+                (void) cudaGetLastError();
+            }
+            g_v7_up_repack.erase(it);
+        }
+    }
+}
+
+template <int T, bool WAVE64>
+__global__ void __launch_bounds__(192, 2)
+hc_down_v7_kernel(GrContig c, const uint16_t* __restrict__ w_repack) {
+    static_assert(!kHcV7ShapeOk || (T >= 1 && T <= kFusedGrMaxT), "v7 down supports T = 1..8");
+    if constexpr (kHcV7ShapeOk) {
+#if defined(__HIP_DEVICE_COMPILE__)
+#if defined(__gfx906__) || defined(__GFX9__)
+        if constexpr (!WAVE64) {
+            (void) c;
+            (void) w_repack;
+            return;
+        }
+#else
+        if constexpr (WAVE64) {
+            (void) c;
+            (void) w_repack;
+            return;
+        }
+#endif
+#endif
+        constexpr int K_TILE = (T <= 3) ? 1024 : 512;
+        constexpr int H4 = K_TILE / 4;
+        constexpr int H_TILES = D / K_TILE;
+        constexpr int BQ = K_TILE / (32 * 8);
+        constexpr int P = s26ts::pow2_ceil(T);
+        constexpr int TOTAL = T * H4;
+        constexpr int NX = (TOTAL + 191) / 192;
+        constexpr int NX_MAIN = (NX <= 2) ? NX : 2;
+        constexpr int NX_TAIL = NX - NX_MAIN;
+        constexpr int NX_PRE = (NX_TAIL > 2) ? (NX_TAIL - 2) : 0;
+        constexpr int NX_TAIL2 = NX_TAIL - NX_PRE;
+        constexpr int W_STRIDE = WAVE64 ? 64 : 32;
+        static_assert(!kHcV7ShapeOk || (BQ == 4 || BQ == 2), "BQ must be 4 or 2");
+        static_assert(!kHcV7ShapeOk || (NX_PRE <= 2 && NX_TAIL2 <= 2 && NX_MAIN >= 1 && NX_MAIN <= 2),
+                      "x staging bounded to <= 2 float4s per stage");
+
+        __shared__ __align__(16) float4 down_lds[2][T][H4];
+        const int b = (int) blockIdx.x;
+        const int tid = (int) threadIdx.x;
+#if defined(__HIP_DEVICE_COMPILE__)
+        __builtin_assume(tid >= 0 && tid < 192);
+#endif
+
+        const int nrows_total = (c.w_inject != nullptr) ? (LR + HC) : LR;
+        const int wave = WAVE64 ? (tid >> 6) : (tid >> 5);
+        const int lane64 = WAVE64 ? (tid & 63) : (tid & 31);
+        const int lane32 = tid & 31;
+        const int hw = WAVE64 ? (lane64 >> 5) : 0;
+        const int b_rows = v7_block_rows(b);
+        const int b_row0 = v7_block_row0(b);
+        const int unit = WAVE64 ? ((wave < 2) ? (b * 2 + wave) : (120 + (b >> 1))) : (b_row0 + wave);
+        const int row = WAVE64 ? (b_row0 + wave * 2 + hw) : (b_row0 + wave);
+        const bool active_wave = WAVE64
+            ? ((wave < 2 || b_rows == 5) && (b_row0 < nrows_total))
+            : ((wave < b_rows) && (row < nrows_total));
+        const bool active_lane = WAVE64
+            ? (active_wave && (wave < 2 || hw == 0) && (row < nrows_total))
+            : active_wave;
+
+        const uint4* wbase = reinterpret_cast<const uint4*>(w_repack) +
+            (active_lane ? ((size_t) unit * 32 * W_STRIDE + (size_t) lane64) : 0u);
+        const float4* __restrict__ src4 = reinterpret_cast<const float4*>(c.xn);
+
+        auto load_slot = [&](int m, int tile_h) -> float4 {
+            const int i = tid + m * 192;
+            const int iv = (i < TOTAL) ? i : 0;
+            const int k = iv / H4;
+            const int s4 = iv - k * H4;
+            return __ldg(src4 + (size_t) k * (D / 4) + (size_t) tile_h * H4 + s4);
+        };
+        auto store_slot = [&](int dst_buf, int m, const float4& val) {
+            const int i = tid + m * 192;
+            if (i < TOTAL) {
+                const int k = i / H4;
+                const int s4 = i - k * H4;
+                down_lds[dst_buf][k][s4] = val;
+            }
+        };
+
+        float acc[T];
+#pragma unroll
+        for (int k = 0; k < T; ++k) acc[k] = 0.0f;
+
+        auto eval_q = [&](int cur_buf, const Bf16x8& wq, int q_in_tile) {
+            const int j = lane32 + 32 * q_in_tile;
+#pragma unroll
+            for (int k = 0; k < T; ++k) {
+                const float4* lk = down_lds[cur_buf][k];
+                acc[k] += dot8u(wq, lk[2 * j], lk[2 * j + 1]);
+#if defined(__HIP_DEVICE_COMPILE__)
+                asm volatile("" : "+v"(acc[k]));
+                v6_sched_barrier();
+#endif
+            }
+        };
+
+        // Prologue: stage tile 0 into down_lds[0], then prefetch tile 0 weights into w[0..BQ-1].
+        for (int i = tid; i < TOTAL; i += 192) {
+            const int k = i / H4;
+            const int s4 = i - k * H4;
+            down_lds[0][k][s4] = __ldg(src4 + (size_t) k * (D / 4) + s4);
+        }
+        v6_sched_barrier();
+        uint4 w[BQ]{};
+        if (active_lane) {
+#pragma unroll
+            for (int q = 0; q < BQ; ++q) {
+                w[q] = v6_slc_u4(wbase + (size_t) q * W_STRIDE);
+            }
+        }
+        v7_lds_barrier();
+
+        // Rolled tile loop with in-place uint4 w[BQ] slot reuse.
+#pragma unroll 1
+        for (int h = 0; h < H_TILES - 1; ++h) {
+            const int cur_buf = h & 1;
+            const int nxt_buf = cur_buf ^ 1;
+            const int h_nxt = h + 1;
+            const uint4* wnext = wbase + (size_t) h_nxt * BQ * W_STRIDE;
+
+            if constexpr (BQ == 4) {
+                if constexpr (NX_TAIL > 0) {
+                    if constexpr (NX_PRE > 0) {
+                        float4 xp[NX_PRE];
+#pragma unroll
+                        for (int m = 0; m < NX_PRE; ++m) xp[m] = load_slot(NX_MAIN + NX_TAIL2 + m, h_nxt);
+                        v6_sched_barrier();
+                        v7_wait_vmcnt<0>();
+#pragma unroll
+                        for (int m = 0; m < NX_PRE; ++m) store_slot(nxt_buf, NX_MAIN + NX_TAIL2 + m, xp[m]);
+                    }
+
+                    float4 xt[NX_TAIL2];
+#pragma unroll
+                    for (int m = 0; m < NX_TAIL2; ++m) xt[m] = load_slot(NX_MAIN + m, h_nxt);
+                    v6_sched_barrier();
+                    if (active_wave) {
+                        v7_wait_vmcnt<(NX_PRE > 0 ? NX_TAIL2 : (3 + NX_TAIL2))>();
+                        if (active_lane) eval_q(cur_buf, unpack8(w[0]), 0);
+                    }
+                    v7_wait_vmcnt<0>();
+#pragma unroll
+                    for (int m = 0; m < NX_TAIL2; ++m) store_slot(nxt_buf, NX_MAIN + m, xt[m]);
+
+                    float4 xm[NX_MAIN];
+#pragma unroll
+                    for (int m = 0; m < NX_MAIN; ++m) xm[m] = load_slot(m, h_nxt);
+                    v6_sched_barrier();
+                    if (active_wave) {
+                        if (active_lane) {
+                            eval_q(cur_buf, unpack8(w[1]), 1);
+                            w[0] = v6_slc_u4(wnext + 0 * W_STRIDE);
+                            w[1] = v6_slc_u4(wnext + 1 * W_STRIDE);
+                            eval_q(cur_buf, unpack8(w[2]), 2);
+                            w[2] = v6_slc_u4(wnext + 2 * W_STRIDE);
+                            eval_q(cur_buf, unpack8(w[3]), 3);
+                            w[3] = v6_slc_u4(wnext + 3 * W_STRIDE);
+                        }
+                        v6_sched_barrier();
+                        v7_wait_vmcnt<4>();
+                    } else {
+                        v7_wait_vmcnt<0>();
+                    }
+#pragma unroll
+                    for (int m = 0; m < NX_MAIN; ++m) store_slot(nxt_buf, m, xm[m]);
+                    v7_lds_barrier();
+                } else {
+                    if (active_wave) {
+                        v7_wait_vmcnt<3>();
+                        if (active_lane) eval_q(cur_buf, unpack8(w[0]), 0);
+                    }
+                    float4 xm[NX_MAIN];
+#pragma unroll
+                    for (int m = 0; m < NX_MAIN; ++m) xm[m] = load_slot(m, h_nxt);
+                    v6_sched_barrier();
+                    if (active_wave) {
+                        if (active_lane) w[0] = v6_slc_u4(wnext + 0 * W_STRIDE);
+                        v6_sched_barrier();
+                        v7_wait_vmcnt<NX_MAIN + 3>();
+                        if (active_lane) {
+                            eval_q(cur_buf, unpack8(w[1]), 1);
+                            w[1] = v6_slc_u4(wnext + 1 * W_STRIDE);
+                        }
+                        v6_sched_barrier();
+                        v7_wait_vmcnt<NX_MAIN + 3>();
+                        if (active_lane) {
+                            eval_q(cur_buf, unpack8(w[2]), 2);
+                            w[2] = v6_slc_u4(wnext + 2 * W_STRIDE);
+                        }
+                        v6_sched_barrier();
+                        v7_wait_vmcnt<NX_MAIN + 3>();
+                        if (active_lane) {
+                            eval_q(cur_buf, unpack8(w[3]), 3);
+                            w[3] = v6_slc_u4(wnext + 3 * W_STRIDE);
+                        }
+                        v6_sched_barrier();
+                        v7_wait_vmcnt<4>();
+                    } else {
+                        v7_wait_vmcnt<0>();
+                    }
+#pragma unroll
+                    for (int m = 0; m < NX_MAIN; ++m) store_slot(nxt_buf, m, xm[m]);
+                    v7_lds_barrier();
+                }
+            } else {
+                if constexpr (NX_TAIL > 0) {
+                    if constexpr (NX_PRE > 0) {
+                        float4 xp[NX_PRE];
+#pragma unroll
+                        for (int m = 0; m < NX_PRE; ++m) xp[m] = load_slot(NX_MAIN + NX_TAIL2 + m, h_nxt);
+                        v6_sched_barrier();
+                        v7_wait_vmcnt<0>();
+#pragma unroll
+                        for (int m = 0; m < NX_PRE; ++m) store_slot(nxt_buf, NX_MAIN + NX_TAIL2 + m, xp[m]);
+                    }
+
+                    float4 xt[NX_TAIL2];
+#pragma unroll
+                    for (int m = 0; m < NX_TAIL2; ++m) xt[m] = load_slot(NX_MAIN + m, h_nxt);
+                    v6_sched_barrier();
+                    if (active_wave) {
+                        v7_wait_vmcnt<(NX_PRE > 0 ? NX_TAIL2 : (1 + NX_TAIL2))>();
+                        if (active_lane) eval_q(cur_buf, unpack8(w[0]), 0);
+                    }
+                    v7_wait_vmcnt<0>();
+#pragma unroll
+                    for (int m = 0; m < NX_TAIL2; ++m) store_slot(nxt_buf, NX_MAIN + m, xt[m]);
+
+                    float4 xm[NX_MAIN];
+#pragma unroll
+                    for (int m = 0; m < NX_MAIN; ++m) xm[m] = load_slot(m, h_nxt);
+                    v6_sched_barrier();
+                    if (active_wave) {
+                        if (active_lane) {
+                            eval_q(cur_buf, unpack8(w[1]), 1);
+                            w[0] = v6_slc_u4(wnext + 0 * W_STRIDE);
+                            w[1] = v6_slc_u4(wnext + 1 * W_STRIDE);
+                        }
+                        v6_sched_barrier();
+                        v7_wait_vmcnt<2>();
+                    } else {
+                        v7_wait_vmcnt<0>();
+                    }
+#pragma unroll
+                    for (int m = 0; m < NX_MAIN; ++m) store_slot(nxt_buf, m, xm[m]);
+                    v7_lds_barrier();
+                } else {
+                    if (active_wave) {
+                        v7_wait_vmcnt<1>();
+                        if (active_lane) eval_q(cur_buf, unpack8(w[0]), 0);
+                    }
+                    float4 xm[NX_MAIN];
+#pragma unroll
+                    for (int m = 0; m < NX_MAIN; ++m) xm[m] = load_slot(m, h_nxt);
+                    v6_sched_barrier();
+                    if (active_wave) {
+                        v7_wait_vmcnt<NX_MAIN>();
+                        if (active_lane) {
+                            eval_q(cur_buf, unpack8(w[1]), 1);
+                            w[0] = v6_slc_u4(wnext + 0 * W_STRIDE);
+                            w[1] = v6_slc_u4(wnext + 1 * W_STRIDE);
+                        }
+                        v6_sched_barrier();
+                        v7_wait_vmcnt<2>();
+                    } else {
+                        v7_wait_vmcnt<0>();
+                    }
+#pragma unroll
+                    for (int m = 0; m < NX_MAIN; ++m) store_slot(nxt_buf, m, xm[m]);
+                    v7_lds_barrier();
+                }
+            }
+        }
+
+        // Epilogue: final tile (H_TILES is even, so final cur_buf == 1).
+        if (active_wave) {
+            constexpr int LAST_BUF = (H_TILES - 1) & 1;
+            if constexpr (BQ == 4) {
+                v7_wait_vmcnt<3>();
+                if (active_lane) eval_q(LAST_BUF, unpack8(w[0]), 0);
+                v7_wait_vmcnt<2>();
+                if (active_lane) eval_q(LAST_BUF, unpack8(w[1]), 1);
+                v7_wait_vmcnt<1>();
+                if (active_lane) eval_q(LAST_BUF, unpack8(w[2]), 2);
+                v7_wait_vmcnt<0>();
+                if (active_lane) eval_q(LAST_BUF, unpack8(w[3]), 3);
+            } else {
+                v7_wait_vmcnt<1>();
+                if (active_lane) eval_q(LAST_BUF, unpack8(w[0]), 0);
+                v7_wait_vmcnt<0>();
+                if (active_lane) eval_q(LAST_BUF, unpack8(w[1]), 1);
+            }
+        }
+
+        if (active_lane) {
+            float acc_p[P];
+#pragma unroll
+            for (int k = 0; k < P; ++k) acc_p[k] = (k < T) ? acc[k] : 0.0f;
+            const float sum_k = s26ts::tsum<P>(acc_p, lane32);
+            const int my_k = s26ts::tsum_token<P>(lane32);
+            if ((lane32 & ((32 / P) - 1)) == 0 && my_k < T) {
+                if (row < LR) {
+                    const float x = sum_k / (float) HC;
+                    c.lo[(size_t) my_k * LR + row] = x / (1.0f + __expf(-x));
+                } else {
+                    c.inject_out[(size_t) my_k * HC + (row - LR)] = sum_k;
+                }
+            }
+        }
+    } else {
+        (void) c;
+        (void) w_repack;
+    }
+}
+
+template <int T, bool WAVE64, bool WRITE_ROUT>
+__global__ void __launch_bounds__(192, 2)
+hc_norm_down_v7_kernel(GrContig c, const uint16_t* __restrict__ w_repack) {
+    static_assert(!kHcV7ShapeOk || (T >= 1 && T <= 3), "v7 fused norm+down supports T = 1..3");
+    if constexpr (kHcV7ShapeOk) {
+#if defined(__HIP_DEVICE_COMPILE__)
+#if defined(__gfx906__) || defined(__GFX9__)
+        if constexpr (!WAVE64) {
+            (void) c;
+            (void) w_repack;
+            return;
+        }
+#else
+        if constexpr (WAVE64) {
+            (void) c;
+            (void) w_repack;
+            return;
+        }
+#endif
+#endif
+        constexpr int P = s26ts::pow2_ceil(T);
+        constexpr int W_STRIDE = WAVE64 ? 64 : 32;
+
+        __shared__ __align__(16) float4 xn_lds[T][N / 4];
+        __shared__ float s_gw[T][HC];
+        __shared__ float s_rs[T];
+        __shared__ float s_part[T][8];
+
+        const int b = (int) blockIdx.x;
+        const int tid = (int) threadIdx.x;
+#if defined(__HIP_DEVICE_COMPILE__)
+        __builtin_assume(tid >= 0 && tid < 192);
+#endif
+
+        const int nrows_total = (c.w_inject != nullptr) ? (LR + HC) : LR;
+        const int wave = WAVE64 ? (tid >> 6) : (tid >> 5);
+        const int lane64 = WAVE64 ? (tid & 63) : (tid & 31);
+        const int lane32 = tid & 31;
+        const int hw = WAVE64 ? (lane64 >> 5) : 0;
+        const int b_rows = v7_block_rows(b);
+        const int b_row0 = v7_block_row0(b);
+        const int unit = WAVE64 ? ((wave < 2) ? (b * 2 + wave) : (120 + (b >> 1))) : (b_row0 + wave);
+        const int row = WAVE64 ? (b_row0 + wave * 2 + hw) : (b_row0 + wave);
+        const bool active_wave = WAVE64
+            ? ((wave < 2 || b_rows == 5) && (b_row0 < nrows_total))
+            : ((wave < b_rows) && (row < nrows_total));
+        const bool active_lane = WAVE64
+            ? (active_wave && (wave < 2 || hw == 0) && (row < nrows_total))
+            : active_wave;
+
+        const uint4* wbase = reinterpret_cast<const uint4*>(w_repack) +
+            (active_lane ? ((size_t) unit * 32 * W_STRIDE + (size_t) lane64) : 0u);
+
+        float acc[T];
+#pragma unroll
+        for (int k = 0; k < T; ++k) acc[k] = 0.0f;
+
+        if (c.apply) {
+            if (tid < T * HC) {
+                const int tk = tid / HC;
+                const int sc0 = tid - tk * HC;
+                s_gw[tk][sc0] = 2.0f * sigmoidf_(__ldg(c.inj_prev + (size_t) tk * HC + sc0) / (float) HC);
+            }
+            v7_lds_barrier();
+        }
+
+        auto eval_q = [&](int lds_base, const Bf16x8& wq, int q_in_tile) {
+            const int j = lane32 + 32 * q_in_tile;
+#pragma unroll
+            for (int k = 0; k < T; ++k) {
+                const float rs = v6_uniform_f32(s_rs[k]);
+                const float4* lk = xn_lds[k] + lds_base;
+                float4 x0 = lk[2 * j];
+                float4 x1 = lk[2 * j + 1];
+                x0.x *= rs; x0.y *= rs; x0.z *= rs; x0.w *= rs;
+                x1.x *= rs; x1.y *= rs; x1.z *= rs; x1.w *= rs;
+                acc[k] += dot8u(wq, x0, x1);
+#if defined(__HIP_DEVICE_COMPILE__)
+                asm volatile("" : "+v"(acc[k]));
+                v6_sched_barrier();
+#endif
+            }
+        };
+
+#pragma unroll 1
+        for (int sc = 0; sc < HC; ++sc) {
+            if (sc > 0) v7_lds_barrier();
+
+            if (tid < 128) {
+                const int w_lo = tid >> 5;
+                const int lane = tid & 31;
+                const int i0_lo = sc * N + tid * 4;
+                const int i1_lo = i0_lo + 1024;
+                const int i0_hi = sc * N + (tid + 128) * 4;
+                const int i1_hi = i0_hi + 1024;
+
+                {
+                    const float4 g0_lo = __ldg(reinterpret_cast<const float4*>(c.w_norm + i0_lo));
+                    const float4 g1_lo = __ldg(reinterpret_cast<const float4*>(c.w_norm + i1_lo));
+#pragma unroll 1
+                    for (int tok = 0; tok < T; ++tok) {
+                        const float* R_tok = c.R + (size_t) tok * D;
+                        const float* bo_tok = c.apply ? (c.bo_prev + (size_t) tok * N) : nullptr;
+                        const float gw = c.apply ? v6_uniform_f32(s_gw[tok][sc]) : 0.0f;
+
+                        float4 r0 = __ldg(reinterpret_cast<const float4*>(R_tok + i0_lo));
+                        float4 r1 = __ldg(reinterpret_cast<const float4*>(R_tok + i1_lo));
+                        if (c.apply) {
+                            const float4 b0 = __ldg(reinterpret_cast<const float4*>(bo_tok + tid * 4));
+                            r0.x = fmaf(b0.x, gw, r0.x); r0.y = fmaf(b0.y, gw, r0.y);
+                            r0.z = fmaf(b0.z, gw, r0.z); r0.w = fmaf(b0.w, gw, r0.w);
+                            const float4 b1 = __ldg(reinterpret_cast<const float4*>(bo_tok + tid * 4 + 1024));
+                            r1.x = fmaf(b1.x, gw, r1.x); r1.y = fmaf(b1.y, gw, r1.y);
+                            r1.z = fmaf(b1.z, gw, r1.z); r1.w = fmaf(b1.w, gw, r1.w);
+                            if constexpr (WRITE_ROUT) {
+                                if (b == tok) {
+                                    float* R_out_tok = c.R_out + (size_t) tok * D;
+                                    *reinterpret_cast<float4*>(R_out_tok + i0_lo) = r0;
+                                    *reinterpret_cast<float4*>(R_out_tok + i1_lo) = r1;
+                                }
+                            }
+                        }
+                        const float sq0 = r0.x * r0.x + r0.y * r0.y + r0.z * r0.z + r0.w * r0.w;
+                        const float sq1 = r1.x * r1.x + r1.y * r1.y + r1.z * r1.z + r1.w * r1.w;
+                        float ss = 0.0f;
+                        ss += sq0;
+                        ss += sq1;
+                        xn_lds[tok][tid] =
+                            make_float4(r0.x * g0_lo.x, r0.y * g0_lo.y, r0.z * g0_lo.z, r0.w * g0_lo.w);
+                        xn_lds[tok][tid + 256] =
+                            make_float4(r1.x * g1_lo.x, r1.y * g1_lo.y, r1.z * g1_lo.z, r1.w * g1_lo.w);
+                        const float v_lo = warp_sum(ss);
+                        if (lane == 0) s_part[tok][w_lo] = v_lo;
+                    }
+                }
+
+                {
+                    const float4 g0_hi = __ldg(reinterpret_cast<const float4*>(c.w_norm + i0_hi));
+                    const float4 g1_hi = __ldg(reinterpret_cast<const float4*>(c.w_norm + i1_hi));
+#pragma unroll 1
+                    for (int tok = 0; tok < T; ++tok) {
+                        const float* R_tok = c.R + (size_t) tok * D;
+                        const float* bo_tok = c.apply ? (c.bo_prev + (size_t) tok * N) : nullptr;
+                        const float gw = c.apply ? v6_uniform_f32(s_gw[tok][sc]) : 0.0f;
+
+                        float4 r0 = __ldg(reinterpret_cast<const float4*>(R_tok + i0_hi));
+                        float4 r1 = __ldg(reinterpret_cast<const float4*>(R_tok + i1_hi));
+                        if (c.apply) {
+                            const float4 b0 = __ldg(reinterpret_cast<const float4*>(bo_tok + (tid + 128) * 4));
+                            r0.x = fmaf(b0.x, gw, r0.x); r0.y = fmaf(b0.y, gw, r0.y);
+                            r0.z = fmaf(b0.z, gw, r0.z); r0.w = fmaf(b0.w, gw, r0.w);
+                            const float4 b1 = __ldg(reinterpret_cast<const float4*>(bo_tok + (tid + 128) * 4 + 1024));
+                            r1.x = fmaf(b1.x, gw, r1.x); r1.y = fmaf(b1.y, gw, r1.y);
+                            r1.z = fmaf(b1.z, gw, r1.z); r1.w = fmaf(b1.w, gw, r1.w);
+                            if constexpr (WRITE_ROUT) {
+                                if (b == tok) {
+                                    float* R_out_tok = c.R_out + (size_t) tok * D;
+                                    *reinterpret_cast<float4*>(R_out_tok + i0_hi) = r0;
+                                    *reinterpret_cast<float4*>(R_out_tok + i1_hi) = r1;
+                                }
+                            }
+                        }
+                        const float sq0 = r0.x * r0.x + r0.y * r0.y + r0.z * r0.z + r0.w * r0.w;
+                        const float sq1 = r1.x * r1.x + r1.y * r1.y + r1.z * r1.z + r1.w * r1.w;
+                        float ss = 0.0f;
+                        ss += sq0;
+                        ss += sq1;
+                        xn_lds[tok][tid + 128] =
+                            make_float4(r0.x * g0_hi.x, r0.y * g0_hi.y, r0.z * g0_hi.z, r0.w * g0_hi.w);
+                        xn_lds[tok][tid + 384] =
+                            make_float4(r1.x * g1_hi.x, r1.y * g1_hi.y, r1.z * g1_hi.z, r1.w * g1_hi.w);
+                        const float v_hi = warp_sum(ss);
+                        if (lane == 0) s_part[tok][w_lo + 4] = v_hi;
+                    }
+                }
+            }
+            v7_lds_barrier();
+
+            if (tid < T) {
+                float s = 0.0f;
+#pragma unroll
+                for (int w_idx = 0; w_idx < 8; ++w_idx) s += s_part[tid][w_idx];
+                const float rs_t = rsqrtf(s / (float) N + c.eps);
+                s_rs[tid] = rs_t;
+                if (b == tid) c.rs[(size_t) tid * HC + sc] = rs_t;
+            }
+            v7_lds_barrier();
+
+            uint4 w[4]{};
+            if (active_lane) {
+                const uint4* w_h0 = wbase + (size_t) (sc * 2) * 4 * W_STRIDE;
+#pragma unroll
+                for (int q = 0; q < 4; ++q) w[q] = v6_slc_u4(w_h0 + (size_t) q * W_STRIDE);
+            }
+            v6_sched_barrier();
+
+            if (b < T && tid < 128) {
+                const float rs_b = v6_uniform_f32(s_rs[b]);
+                float* xn_tok = c.xn + (size_t) b * D + (size_t) sc * N;
+                auto store_xn4 = [&](int lds_off, int dst_off) {
+                    const float4 v = xn_lds[b][lds_off];
+                    *reinterpret_cast<float4*>(xn_tok + dst_off) =
+                        make_float4(v.x * rs_b, v.y * rs_b, v.z * rs_b, v.w * rs_b);
+                };
+                store_xn4(tid, tid * 4);
+                store_xn4(tid + 128, (tid + 128) * 4);
+                v6_sched_barrier();
+                store_xn4(tid + 256, tid * 4 + 1024);
+                store_xn4(tid + 384, (tid + 128) * 4 + 1024);
+            }
+
+            // Tile h0 = 2 * sc (xn_lds[0..255]) -> overlap prefetch of h1 = 2 * sc + 1 weights.
+            {
+                const uint4* w_h1 = wbase + (size_t) (sc * 2 + 1) * 4 * W_STRIDE;
+                if (active_wave) {
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        v7_wait_vmcnt<3>();
+                        if (active_lane) {
+                            eval_q(0, unpack8(w[q]), q);
+                            w[q] = v6_slc_u4(w_h1 + (size_t) q * W_STRIDE);
+                        }
+                        v6_sched_barrier();
+                    }
+                }
+            }
+
+            // Tile h1 = 2 * sc + 1 (xn_lds[256..511]): drain without cross-sc prefetch so w[4] dies before norm.
+            if (active_wave) {
+                v7_wait_vmcnt<3>();
+                if (active_lane) eval_q(256, unpack8(w[0]), 0);
+                v7_wait_vmcnt<2>();
+                if (active_lane) eval_q(256, unpack8(w[1]), 1);
+                v7_wait_vmcnt<1>();
+                if (active_lane) eval_q(256, unpack8(w[2]), 2);
+                v7_wait_vmcnt<0>();
+                if (active_lane) eval_q(256, unpack8(w[3]), 3);
+            }
+        }
+
+        if (active_lane) {
+            float acc_p[P];
+#pragma unroll
+            for (int k = 0; k < P; ++k) acc_p[k] = (k < T) ? acc[k] : 0.0f;
+            const float sum_k = s26ts::tsum<P>(acc_p, lane32);
+            const int my_k = s26ts::tsum_token<P>(lane32);
+            if ((lane32 & ((32 / P) - 1)) == 0 && my_k < T) {
+                if (row < LR) {
+                    const float x = sum_k / (float) HC;
+                    c.lo[(size_t) my_k * LR + row] = x / (1.0f + __expf(-x));
+                } else {
+                    c.inject_out[(size_t) my_k * HC + (row - LR)] = sum_k;
+                }
+            }
+        }
+    } else {
+        (void) c;
+        (void) w_repack;
+    }
+}
+
+template <int T, bool WRITE_ROUT>
+__global__ void __launch_bounds__(256, 4)
+hc_up_v7_kernel(GrContig c, const uint16_t* __restrict__ w_up_repack) {
+    static_assert(!kHcV7ShapeOk || (T >= 1 && T <= kFusedGrMaxT), "v7 up supports T = 1..8");
+    if constexpr (kHcV7ShapeOk) {
+        constexpr int LO_F4 = T * (LR / 4);          // 64..512 float4s
+        constexpr int N_LO = (LO_F4 + 255) / 256;    // 1..2 float4s per thread
+        constexpr int XN_F = T * HC * 8;             // 32..256 floats
+        constexpr int N_XN = (XN_F + 255) / 256;     // 1 float per thread
+
+        __shared__ __align__(16) float lo[T][LR];
+        __shared__ float s_xn[T][HC][8];
+
+        const int blk = (int) blockIdx.x;   // 0..255
+        const int tid = (int) threadIdx.x;  // 0..255
+#if defined(__HIP_DEVICE_COMPILE__)
+        __builtin_assume(tid >= 0 && tid < 256);
+#endif
+        const int d0 = blk * 8;
+        const int sc = tid >> 6;            // 0..3
+        const int dd = (tid >> 3) & 7;      // 0..7
+        const int j = tid & 7;              // 0..7
+
+        const float4* __restrict__ lo_src4 = reinterpret_cast<const float4*>(c.lo);
+        float4 lo_tmp[N_LO];
+#pragma unroll
+        for (int m = 0; m < N_LO; ++m) {
+            const int idx = tid + m * 256;
+            if (idx < LO_F4) {
+                const int k = idx / (LR / 4);
+                const int off4 = idx - k * (LR / 4);
+                lo_tmp[m] = __ldg(lo_src4 + (size_t) k * (LR / 4) + off4);
+            }
+        }
+        float xn_tmp[N_XN];
+#pragma unroll
+        for (int m = 0; m < N_XN; ++m) {
+            const int idx = tid + m * 256;
+            if (idx < XN_F) {
+                const int x_dd = idx & 7;
+                const int x_sc = (idx >> 3) & 3;
+                const int k = idx >> 5;
+                xn_tmp[m] = __ldg(c.xn + (size_t) k * D + (size_t) x_sc * N + (size_t) (d0 + x_dd));
+            }
+        }
+        v6_sched_barrier();
+
+        const uint4* wbase = reinterpret_cast<const uint4*>(w_up_repack) + ((size_t) blk * 1024 + (size_t) tid);
+        const uint4 w0 = v6_slc_u4(wbase + 0 * 256);
+        const uint4 w2 = v6_slc_u4(wbase + 1 * 256);
+        const uint4 w1 = v6_slc_u4(wbase + 2 * 256);
+        const uint4 w3 = v6_slc_u4(wbase + 3 * 256);
+        v6_sched_barrier();
+
+        v7_wait_vmcnt<4>();
+#pragma unroll
+        for (int m = 0; m < N_LO; ++m) {
+            const int idx = tid + m * 256;
+            if (idx < LO_F4) {
+                const int k = idx / (LR / 4);
+                const int off4 = idx - k * (LR / 4);
+                *reinterpret_cast<float4*>(&lo[k][off4 * 4]) = lo_tmp[m];
+            }
+        }
+#pragma unroll
+        for (int m = 0; m < N_XN; ++m) {
+            const int idx = tid + m * 256;
+            if (idx < XN_F) {
+                const int x_dd = idx & 7;
+                const int x_sc = (idx >> 3) & 3;
+                const int k = idx >> 5;
+                s_xn[k][x_sc][x_dd] = xn_tmp[m];
+            }
+        }
+        v7_lds_barrier();
+
+        v7_wait_vmcnt<0>();
+        float mine = 0.0f;
+#pragma unroll 1
+        for (int k = 0; k < T; ++k) {
+            const float* lok = lo[k];
+            float s02 = dot8(w0, lok + j * 8);
+            v6_sched_barrier();
+            s02 += dot8(w2, lok + (j + 16) * 8);
+#if defined(__HIP_DEVICE_COMPILE__)
+            asm volatile("" : "+v"(s02));
+#endif
+            v6_sched_barrier();
+            float s13 = dot8(w1, lok + (j + 8) * 8);
+            v6_sched_barrier();
+            s13 += dot8(w3, lok + (j + 24) * 8);
+#if defined(__HIP_DEVICE_COMPILE__)
+            asm volatile("" : "+v"(s13));
+#endif
+            const float s = xor8(s02 + s13);
+            if (j == k) mine = s;
+        }
+        if (j < T) {
+            s_xn[j][sc][dd] = s_xn[j][sc][dd] * sigmoidf_(mine);
+        }
+        v7_lds_barrier();
+
+        if (tid < T * 8) {
+            const int k = tid >> 3;
+            const int col_dd = tid & 7;
+            float s = 0.0f;
+#pragma unroll
+            for (int scc = 0; scc < HC; ++scc) s += s_xn[k][scc][col_dd];
+            c.mixed[(size_t) k * N + (size_t) (d0 + col_dd)] = s / (float) HC;
+        }
+
+        if constexpr (WRITE_ROUT) {
+            if (c.apply != 0 && j < T) {
+                const float gw = 2.0f * sigmoidf_(c.inj_prev[(size_t) j * HC + sc] / (float) HC);
+                const size_t off = (size_t) j * D + (size_t) sc * N + (size_t) (d0 + dd);
+                const float bo = c.bo_prev[(size_t) j * N + (size_t) (d0 + dd)];
+                c.R_out[off] = fmaf(bo, gw, c.R[off]);
+            }
+        }
+    } else {
+        (void) c;
+        (void) w_up_repack;
+    }
+}
+
+__global__ void __launch_bounds__(32)
+gr_q8_1_v7_kernel(GrContig c) {
+    if constexpr (kHcV7ShapeOk) {
+        constexpr int GROUPS = N / 32;
+        const int blk = (int) blockIdx.x;
+        const int k = blk / GROUPS;
+        const int grp = blk - k * GROUPS;
+        const int lane = (int) threadIdx.x;
+        const float xi = c.mixed[(size_t) k * N + (size_t) grp * 32 + lane];
+        const float amax = warp_max(fabsf(xi));
+        const float sum = warp_sum(xi);
+        const float d = q8_1_finite(q81_div(amax, 127.0f));
+        const int8_t qv = q8_1_quant(xi, d, amax);
+        GrQ81* y = reinterpret_cast<GrQ81*>(c.q8_mixed + (size_t) k * GrContig::q8_stride) + grp;
+        y->qs[lane] = qv;
+        if (lane == 0) y->ds = q8_1_ds(d, sum);
+    } else {
+        (void) c;
     }
 }
 
@@ -7044,8 +8024,83 @@ bool launch_v6(const GrContig& c, int n_tok, int dev, cudaStream_t st,
     return true;
 }
 
+bool launch_v7(const GrContig& c, int n_tok, int dev, cudaStream_t st,
+               unsigned long long* stamp_buf, int stamp_i0, bool fuse_norm) {
+    if (!kHcV7ShapeOk || n_tok < 1 || n_tok > kFusedGrMaxT || dev < 0 || dev >= 64) {
+        return false;
+    }
+    const bool w64 = is_wave64_dev_id(dev);
+    const uint16_t* w_down_repack = v7_ensure_down_repack(dev, c.w_down, c.w_inject, w64, st);
+    const uint16_t* w_up_repack = v7_ensure_up_repack(dev, c.w_up, st);
+    if (w_down_repack == nullptr || w_up_repack == nullptr) {
+        return false;
+    }
+    const bool write_q8 = (c.q8_mixed != nullptr);
+
+    auto dispatch_t = [&](auto tag) {
+        constexpr int TT = decltype(tag)::value;
+        if constexpr (TT <= 3) {
+            if (fuse_norm) {
+                const bool write_rout_norm = (c.apply != 0) && (c.R_out != c.R);
+                const bool write_rout_up = (c.apply != 0) && (c.R_out == c.R);
+                if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
+                if (w64) {
+                    if (write_rout_norm) {
+                        hc_norm_down_v7_kernel<TT, true, true><<<60, 192, 0, st>>>(c, w_down_repack);
+                    } else {
+                        hc_norm_down_v7_kernel<TT, true, false><<<60, 192, 0, st>>>(c, w_down_repack);
+                    }
+                } else {
+                    if (write_rout_norm) {
+                        hc_norm_down_v7_kernel<TT, false, true><<<60, 192, 0, st>>>(c, w_down_repack);
+                    } else {
+                        hc_norm_down_v7_kernel<TT, false, false><<<60, 192, 0, st>>>(c, w_down_repack);
+                    }
+                }
+                if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
+                if (write_rout_up) {
+                    hc_up_v7_kernel<TT, true><<<256, 256, 0, st>>>(c, w_up_repack);
+                } else {
+                    hc_up_v7_kernel<TT, false><<<256, 256, 0, st>>>(c, w_up_repack);
+                }
+                if (write_q8) {
+                    gr_q8_1_v7_kernel<<<TT * (N / 32), 32, 0, st>>>(c);
+                }
+                return;
+            }
+        }
+        gr_norm_split_fast_contig<true><<<dim3((unsigned) n_tok, HC), THREADS, 0, st>>>(c);
+        if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
+        if (w64) {
+            hc_down_v7_kernel<TT, true><<<60, 192, 0, st>>>(c, w_down_repack);
+        } else {
+            hc_down_v7_kernel<TT, false><<<60, 192, 0, st>>>(c, w_down_repack);
+        }
+        if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
+        hc_up_v7_kernel<TT, false><<<256, 256, 0, st>>>(c, w_up_repack);
+        if (write_q8) {
+            gr_q8_1_v7_kernel<<<TT * (N / 32), 32, 0, st>>>(c);
+        }
+    };
+
+    switch (n_tok) {
+        case 1: dispatch_t(std::integral_constant<int, 1>{}); break;
+        case 2: dispatch_t(std::integral_constant<int, 2>{}); break;
+        case 3: dispatch_t(std::integral_constant<int, 3>{}); break;
+        case 4: dispatch_t(std::integral_constant<int, 4>{}); break;
+        case 5: dispatch_t(std::integral_constant<int, 5>{}); break;
+        case 6: dispatch_t(std::integral_constant<int, 6>{}); break;
+        case 7: dispatch_t(std::integral_constant<int, 7>{}); break;
+        default: dispatch_t(std::integral_constant<int, 8>{}); break;
+    }
+    return true;
+}
+
 void launch_exact_v2(const GrContig& c, int n_tok, int dev, cudaStream_t st,
                      unsigned long long* stamp_buf, int stamp_i0) {
+    if (hc_v7_on(dev) && launch_v7(c, n_tok, dev, st, stamp_buf, stamp_i0, hc_v7_fuse_norm_env() != 0)) {
+        return;
+    }
     if (hc_v6_on(dev) && launch_v6(c, n_tok, dev, st, stamp_buf, stamp_i0, hc_v6_fuse_norm_env() != 0)) {
         return;
     }
@@ -9389,7 +10444,7 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
     // S26 STRATA_QFUSE: every token needs its q8_1 destination; gr_up_q32_kernel / gr_up_q8_q32_kernel / rdna_gr_up_q32
     // own whole 32-col groups and need no atomic counter buffer (q8_cnt is only used when STRATA_QFUSE_HC_LOCAL=0 or STRATA_HC_REQ8)
 #if defined(__HIPCC__)
-    const bool q32_no_cnt = qfuse_hc_local() && a[0].s_down == nullptr;
+    const bool q32_no_cnt = (qfuse_hc_local() || (kHcV7ShapeOk && hc_v7_env() != 0)) && a[0].s_down == nullptr;
 #else
     const bool q32_no_cnt = false;
 #endif
@@ -9410,7 +10465,7 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
         return q8;
     }
 #if defined(__HIPCC__)
-    const bool bypass_for_hc_v6 = (kHcV6ShapeOk && hc_v6_env() != 0 && a[0].s_down == nullptr);
+    const bool bypass_for_hc_v6 = (kHcV6ShapeOk && (hc_v6_env() != 0 || hc_v7_env() != 0) && a[0].s_down == nullptr);
 #else
     const bool bypass_for_hc_v6 = false;
 #endif
@@ -9746,9 +10801,9 @@ void fused_gr_exact_selftest_impl(
                         int T, int apply, int use_inj, int use_q8, const char* tag, std::string& w) -> bool {
         h1.resize(n);
         h2.resize(n);
-        if (cudaMemcpyAsync(h1.data(), d1, n * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-            cudaMemcpyAsync(h2.data(), d2, n * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-            cudaStreamSynchronize(st) != cudaSuccess) {
+        if (cudaStreamSynchronize(st) != cudaSuccess ||
+            cudaMemcpy(h1.data(), d1, n * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(h2.data(), d2, n * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
             (void) cudaGetLastError();
             w = std::string(what) + " D2H failed";
             return false;
@@ -9773,9 +10828,9 @@ void fused_gr_exact_selftest_impl(
                        int T, int apply, int use_inj, const char* tag, std::string& w) -> bool {
         b1.resize(nbytes);
         b2.resize(nbytes);
-        if (cudaMemcpyAsync(b1.data(), d1, nbytes, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-            cudaMemcpyAsync(b2.data(), d2, nbytes, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-            cudaStreamSynchronize(st) != cudaSuccess) {
+        if (cudaStreamSynchronize(st) != cudaSuccess ||
+            cudaMemcpy(b1.data(), d1, nbytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(b2.data(), d2, nbytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
             (void) cudaGetLastError();
             w = "q8_mixed D2H failed";
             return false;
@@ -10071,22 +11126,22 @@ bool fused_gr_selftest(bool ok_variant[4], std::string why[4], int* v70 = nullpt
     }
     cudaStream_t st = nullptr;
     bool ok = off <= bytes && cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess &&
-              cudaMemcpyAsync(d_down, h_down.data(), h_down.size() * 2, cudaMemcpyHostToDevice, st) == cudaSuccess &&
-              cudaMemcpyAsync(d_up, h_up.data(), h_up.size() * 2, cudaMemcpyHostToDevice, st) == cudaSuccess &&
-              cudaMemcpyAsync(d_inj, h_inj.data(), h_inj.size() * 2, cudaMemcpyHostToDevice, st) == cudaSuccess &&
-              cudaMemcpyAsync(d_norm, h_norm.data(), h_norm.size() * 4, cudaMemcpyHostToDevice, st) == cudaSuccess &&
-              cudaMemcpyAsync(d_R, h_R.data(), h_R.size() * 4, cudaMemcpyHostToDevice, st) == cudaSuccess &&
-              cudaMemcpyAsync(d_bo, h_bo.data(), h_bo.size() * 4, cudaMemcpyHostToDevice, st) == cudaSuccess &&
-              cudaMemcpyAsync(d_ip, h_ip.data(), h_ip.size() * 4, cudaMemcpyHostToDevice, st) == cudaSuccess;
+              cudaMemcpy(d_down, h_down.data(), h_down.size() * 2, cudaMemcpyHostToDevice) == cudaSuccess &&
+              cudaMemcpy(d_up, h_up.data(), h_up.size() * 2, cudaMemcpyHostToDevice) == cudaSuccess &&
+              cudaMemcpy(d_inj, h_inj.data(), h_inj.size() * 2, cudaMemcpyHostToDevice) == cudaSuccess &&
+              cudaMemcpy(d_norm, h_norm.data(), h_norm.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+              cudaMemcpy(d_R, h_R.data(), h_R.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+              cudaMemcpy(d_bo, h_bo.data(), h_bo.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+              cudaMemcpy(d_ip, h_ip.data(), h_ip.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess;
     if (!ok) why[0] = "setting up the check failed";
     std::vector<float> h1, h2;
     // true when equal; false with the first difference in `w` (or a read-back failure in `ok`)
     auto same = [&](const float* d1, const float* d2, size_t n, const char* what, int T, int apply, std::string& w) {
         h1.resize(n);
         h2.resize(n);
-        if (cudaMemcpyAsync(h1.data(), d1, n * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-            cudaMemcpyAsync(h2.data(), d2, n * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-            cudaStreamSynchronize(st) != cudaSuccess) {
+        if (cudaStreamSynchronize(st) != cudaSuccess ||
+            cudaMemcpy(h1.data(), d1, n * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(h2.data(), d2, n * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
             why[0] = "reading back the check failed";
             ok = false;
             return false;
@@ -10243,13 +11298,13 @@ int rdna_gr_check(int dev, std::string* why) {
     }
     cudaStream_t st = nullptr;
     const bool setup = off <= bytes && cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess &&
-                       cudaMemcpyAsync(d_down, h_down.data(), h_down.size() * 2, cudaMemcpyHostToDevice, st) == cudaSuccess &&
-                       cudaMemcpyAsync(d_up, h_up.data(), h_up.size() * 2, cudaMemcpyHostToDevice, st) == cudaSuccess &&
-                       cudaMemcpyAsync(d_inj, h_inj.data(), h_inj.size() * 2, cudaMemcpyHostToDevice, st) == cudaSuccess &&
-                       cudaMemcpyAsync(d_norm, h_norm.data(), h_norm.size() * 4, cudaMemcpyHostToDevice, st) == cudaSuccess &&
-                       cudaMemcpyAsync(d_R, h_R.data(), h_R.size() * 4, cudaMemcpyHostToDevice, st) == cudaSuccess &&
-                       cudaMemcpyAsync(d_bo, h_bo.data(), h_bo.size() * 4, cudaMemcpyHostToDevice, st) == cudaSuccess &&
-                       cudaMemcpyAsync(d_ip, h_ip.data(), h_ip.size() * 4, cudaMemcpyHostToDevice, st) == cudaSuccess;
+                       cudaMemcpy(d_down, h_down.data(), h_down.size() * 2, cudaMemcpyHostToDevice) == cudaSuccess &&
+                       cudaMemcpy(d_up, h_up.data(), h_up.size() * 2, cudaMemcpyHostToDevice) == cudaSuccess &&
+                       cudaMemcpy(d_inj, h_inj.data(), h_inj.size() * 2, cudaMemcpyHostToDevice) == cudaSuccess &&
+                       cudaMemcpy(d_norm, h_norm.data(), h_norm.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+                       cudaMemcpy(d_R, h_R.data(), h_R.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+                       cudaMemcpy(d_bo, h_bo.data(), h_bo.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+                       cudaMemcpy(d_ip, h_ip.data(), h_ip.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess;
     int verdict = setup ? 2 : 1;
     if (!setup) *why = "setting up the check failed";
     std::vector<float> h1, h2;
@@ -10259,9 +11314,9 @@ int rdna_gr_check(int dev, std::string* why) {
         if (!setup) return false;
         h1.resize(n);
         h2.resize(n);
-        if (cudaMemcpyAsync(h1.data(), d1, n * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-            cudaMemcpyAsync(h2.data(), d2, n * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-            cudaStreamSynchronize(st) != cudaSuccess) {
+        if (cudaStreamSynchronize(st) != cudaSuccess ||
+            cudaMemcpy(h1.data(), d1, n * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(h2.data(), d2, n * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
             *why = "reading back the check failed";
             return false;
         }
@@ -10404,7 +11459,10 @@ void fused_gr_check() {
     }
 #endif
 #if defined(__HIPCC__)
-    if (hc_v6_wanted_dev(dev) && g_hc_v6_ok[dev].load(std::memory_order_relaxed) == 0) {
+    if (hc_v7_wanted_dev(dev) && g_hc_v7_ok[dev].load(std::memory_order_relaxed) == 0) {
+        (void) fused_gr_v7_prepare_and_selftest(dev, nullptr, nullptr, nullptr, N, D, HC, LR, nullptr);
+    }
+    if (hc_v6_wanted_dev(dev) && !hc_v7_wanted_dev(dev) && g_hc_v6_ok[dev].load(std::memory_order_relaxed) == 0) {
         (void) fused_gr_v6_prepare_and_selftest(dev, nullptr, nullptr, nullptr, N, D, HC, LR, nullptr);
     }
 #endif
@@ -11021,51 +12079,14 @@ bool fused_gr_read_persist(const FusedGrArgs* a, int n_tok, void* stream) {
 }
 
 #if defined(__HIPCC__)
-bool fused_gr_v6_prepare_and_selftest(int dev, const void* w_down, const void* w_inject, const void* w_up,
-                                      int n_in, int d_in, int hc, int lr, void* stream) {
-    if (!kHcV6ShapeOk || n_in != N || d_in != D || hc != HC || lr != LR || dev < 0 || dev >= 64) {
-        return false;
-    }
+template <typename LaunchFn, typename EraseFn>
+bool v67_run_selftest_dev(int dev, std::atomic<int>& ok_flag, const char* log_tag, bool is_v7,
+                          LaunchFn&& launch_fn, EraseFn&& erase_fn) {
     V6DevRestore dev_guard(dev);
-    cudaStream_t st_in = static_cast<cudaStream_t>(stream);
-    const bool w64 = is_wave64_dev_id(dev);
-
-    if (w_down != nullptr) {
-        if (v6_ensure_down_repack(dev, static_cast<const uint16_t*>(w_down),
-                                  static_cast<const uint16_t*>(w_inject), w64, st_in) == nullptr) {
-            return false;
-        }
-    }
-    if (w_up != nullptr) {
-        if (v6_ensure_up_repack(dev, static_cast<const uint16_t*>(w_up), st_in) == nullptr) {
-            return false;
-        }
-    }
-    if (v6_ensure_q8_cnt(dev, st_in) == nullptr) {
-        return false;
-    }
-
-    int verdict = g_hc_v6_ok[dev].load(std::memory_order_acquire);
-    if (verdict != 0) {
-        return verdict == 1;
-    }
-
-    std::lock_guard<std::mutex> init_lk(g_exact_init_mu);
-    verdict = g_hc_v6_ok[dev].load(std::memory_order_acquire);
-    if (verdict != 0) {
-        return verdict == 1;
-    }
-
-    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-    if (st_in != nullptr && cudaStreamIsCapturing(st_in, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
-        return false;
-    }
-    (void) cudaGetLastError();
-
     cudaStream_t st = nullptr;
     if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess || st == nullptr) {
         (void) cudaGetLastError();
-        g_hc_v6_ok[dev].store(-1, std::memory_order_release);
+        ok_flag.store(-1, std::memory_order_release);
         return false;
     }
 
@@ -11111,7 +12132,7 @@ bool fused_gr_v6_prepare_and_selftest(int dev, const void* w_down, const void* w
     if (cudaMalloc((void**) &d_ws, total_bytes) != cudaSuccess || d_ws == nullptr) {
         (void) cudaGetLastError();
         (void) cudaStreamDestroy(st);
-        g_hc_v6_ok[dev].store(-1, std::memory_order_release);
+        ok_flag.store(-1, std::memory_order_release);
         return false;
     }
 
@@ -11162,14 +12183,13 @@ bool fused_gr_v6_prepare_and_selftest(int dev, const void* w_down, const void* w
     fill_f32(h_bo, -0.75f, 0.75f);
     fill_f32(h_ip, -4.0f, 4.0f);
 
-    bool ok = cudaMemcpyAsync(d_wd, h_wd.data(), n_down * sizeof(uint16_t), cudaMemcpyHostToDevice, st) == cudaSuccess &&
-              cudaMemcpyAsync(d_wu, h_wu.data(), n_up * sizeof(uint16_t), cudaMemcpyHostToDevice, st) == cudaSuccess &&
-              cudaMemcpyAsync(d_wi, h_wi.data(), n_inj * sizeof(uint16_t), cudaMemcpyHostToDevice, st) == cudaSuccess &&
-              cudaMemcpyAsync(d_wn, h_wn.data(), D * sizeof(float), cudaMemcpyHostToDevice, st) == cudaSuccess &&
-              cudaMemcpyAsync(d_R_init, h_R.data(), n_R * sizeof(float), cudaMemcpyHostToDevice, st) == cudaSuccess &&
-              cudaMemcpyAsync(d_bo, h_bo.data(), n_bo * sizeof(float), cudaMemcpyHostToDevice, st) == cudaSuccess &&
-              cudaMemcpyAsync(d_ip, h_ip.data(), n_ip * sizeof(float), cudaMemcpyHostToDevice, st) == cudaSuccess &&
-              cudaStreamSynchronize(st) == cudaSuccess;
+    bool ok = cudaMemcpy(d_wd, h_wd.data(), n_down * sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess &&
+              cudaMemcpy(d_wu, h_wu.data(), n_up * sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess &&
+              cudaMemcpy(d_wi, h_wi.data(), n_inj * sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess &&
+              cudaMemcpy(d_wn, h_wn.data(), D * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+              cudaMemcpy(d_R_init, h_R.data(), n_R * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+              cudaMemcpy(d_bo, h_bo.data(), n_bo * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+              cudaMemcpy(d_ip, h_ip.data(), n_ip * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess;
 
     std::string fail_why;
     if (!ok) {
@@ -11181,9 +12201,9 @@ bool fused_gr_v6_prepare_and_selftest(int dev, const void* w_down, const void* w
         if (bytes == 0) return true;
         h_ref_buf.resize(bytes);
         h_tst_buf.resize(bytes);
-        if (cudaMemcpyAsync(h_ref_buf.data(), d_a, bytes, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-            cudaMemcpyAsync(h_tst_buf.data(), d_b, bytes, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-            cudaStreamSynchronize(st) != cudaSuccess) {
+        if (cudaStreamSynchronize(st) != cudaSuccess ||
+            cudaMemcpy(h_ref_buf.data(), d_a, bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(h_tst_buf.data(), d_b, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
             fail_why = std::string(tag) + " memcpy failed";
             return false;
         }
@@ -11197,7 +12217,7 @@ bool fused_gr_v6_prepare_and_selftest(int dev, const void* w_down, const void* w
     };
 
     auto build_contig = [&](int T, bool apply, bool use_inj, bool use_q8,
-                            float* R_in, float* R_out, float* xn, float* lo, float* rs,
+                            const float* R_in, float* R_out, float* xn, float* lo, float* rs,
                             float* io, float* mx, uint8_t* q8, unsigned int* q8cnt) -> GrContig {
         GrContig c{};
         c.R = R_in;
@@ -11223,7 +12243,7 @@ bool fused_gr_v6_prepare_and_selftest(int dev, const void* w_down, const void* w
     for (int T = 1; ok && T <= TM; ++T) {
         const bool apply = (T != 2);
         const bool use_inj = (T != 3);
-        const bool use_q8 = (T != 1);
+        const bool ref_use_q8 = is_v7 ? true : (T != 1);
         const size_t r_bytes = (size_t) T * D * sizeof(float);
         const size_t l_bytes = (size_t) T * LR * sizeof(float);
         const size_t rs_bytes = (size_t) T * HC * sizeof(float);
@@ -11240,7 +12260,7 @@ bool fused_gr_v6_prepare_and_selftest(int dev, const void* w_down, const void* w
             fail_why = "ref setup failed";
             break;
         }
-        const GrContig c_ref = build_contig(T, apply, use_inj, use_q8, ref_R, ref_R, ref_xn,
+        const GrContig c_ref = build_contig(T, apply, use_inj, ref_use_q8, ref_R, ref_R, ref_xn,
                                             ref_lo, ref_rs, ref_io, ref_mx, ref_q8, d_cnt);
         launch_exact_v2_impl(c_ref, T, dev, st, nullptr, 0);
         if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(st) != cudaSuccess) {
@@ -11252,6 +12272,8 @@ bool fused_gr_v6_prepare_and_selftest(int dev, const void* w_down, const void* w
         for (int fn = 0; ok && fn < 2; ++fn) {
             const bool fuse_norm = (fn != 0);
             for (int rep = 0; ok && rep < 2; ++rep) {
+                const bool use_q8 = is_v7 ? (rep != 0) : (T != 1);
+                const bool sep_rout = is_v7 && fuse_norm && (rep == 1) && (T <= 3) && apply;
                 ok = cudaMemcpyAsync(tst_R, d_R_init, r_bytes, cudaMemcpyDeviceToDevice, st) == cudaSuccess &&
                      cudaMemsetAsync(tst_xn, 0xAA, r_bytes, st) == cudaSuccess &&
                      cudaMemsetAsync(tst_lo, 0xAA, l_bytes, st) == cudaSuccess &&
@@ -11264,11 +12286,12 @@ bool fused_gr_v6_prepare_and_selftest(int dev, const void* w_down, const void* w
                     fail_why = "tst setup failed";
                     break;
                 }
-                const GrContig c_tst = build_contig(T, apply, use_inj, use_q8, tst_R, tst_R, tst_xn,
+                const GrContig c_tst = build_contig(T, apply, use_inj, use_q8,
+                                                    sep_rout ? d_R_init : tst_R, tst_R, tst_xn,
                                                     tst_lo, tst_rs, tst_io, tst_mx, tst_q8, d_cnt);
-                if (!launch_v6(c_tst, T, dev, st, nullptr, 0, fuse_norm) ||
+                if (!launch_fn(c_tst, T, dev, st, nullptr, 0, fuse_norm) ||
                     cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(st) != cudaSuccess) {
-                    fail_why = "launch_v6 failed at T=" + std::to_string(T);
+                    fail_why = std::string(log_tag) + " launch failed at T=" + std::to_string(T);
                     ok = false;
                     break;
                 }
@@ -11296,7 +12319,7 @@ bool fused_gr_v6_prepare_and_selftest(int dev, const void* w_down, const void* w
                 ok = (cudaGetLastError() == cudaSuccess) && (cudaStreamSynchronize(st) == cudaSuccess);
             }
             if (ok && cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
-                const bool cap_ok = launch_v6(c_g, T, dev, st, nullptr, 0, true);
+                const bool cap_ok = launch_fn(c_g, T, dev, st, nullptr, 0, true);
                 if (cudaStreamEndCapture(st, &g) != cudaSuccess || !cap_ok || g == nullptr) {
                     ok = false;
                     fail_why = "graph capture failed";
@@ -11328,21 +12351,126 @@ bool fused_gr_v6_prepare_and_selftest(int dev, const void* w_down, const void* w
         }
     }
 
-    v6_erase_repack(dev, d_wd, d_wi, d_wu);
+    (void) cudaStreamSynchronize(st);
+    erase_fn(dev, d_wd, d_wi, d_wu);
     (void) cudaStreamDestroy(st);
     (void) cudaFree(d_ws);
+    (void) cudaDeviceSynchronize();
     (void) cudaGetLastError();
 
     if (ok) {
-        g_hc_v6_ok[dev].store(1, std::memory_order_release);
-        std::fprintf(stderr, "[fused-gr-v6] dev=%d 0-diff PASS\n", dev);
+        ok_flag.store(1, std::memory_order_release);
+        std::fprintf(stderr, "%s dev=%d 0-diff PASS\n", log_tag, dev);
         return true;
     }
-    g_hc_v6_ok[dev].store(-1, std::memory_order_release);
-    std::fprintf(stderr, "[fused-gr-v6] dev=%d FAIL (%s); falling back\n", dev, fail_why.c_str());
+    ok_flag.store(-1, std::memory_order_release);
+    std::fprintf(stderr, "%s dev=%d FAIL (%s); falling back\n", log_tag, dev, fail_why.c_str());
     return false;
 }
+
+bool fused_gr_v7_prepare_and_selftest(int dev, const void* w_down, const void* w_inject, const void* w_up,
+                                      int n_in, int d_in, int hc, int lr, void* stream) {
+    if (!kHcV7ShapeOk || n_in != N || d_in != D || hc != HC || lr != LR || dev < 0 || dev >= 64) {
+        return false;
+    }
+    V6DevRestore dev_guard(dev);
+    cudaStream_t st_in = static_cast<cudaStream_t>(stream);
+    const bool w64 = is_wave64_dev_id(dev);
+
+    if (w_down != nullptr) {
+        if (v7_ensure_down_repack(dev, static_cast<const uint16_t*>(w_down),
+                                  static_cast<const uint16_t*>(w_inject), w64, st_in) == nullptr) {
+            return false;
+        }
+    }
+    if (w_up != nullptr) {
+        if (v7_ensure_up_repack(dev, static_cast<const uint16_t*>(w_up), st_in) == nullptr) {
+            return false;
+        }
+    }
+
+    int verdict = g_hc_v7_ok[dev].load(std::memory_order_acquire);
+    if (verdict != 0) {
+        return verdict == 1;
+    }
+
+    std::lock_guard<std::mutex> init_lk(g_exact_init_mu);
+    verdict = g_hc_v7_ok[dev].load(std::memory_order_acquire);
+    if (verdict != 0) {
+        return verdict == 1;
+    }
+
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    bool in_cap = false;
+    if (st_in != nullptr && cudaStreamIsCapturing(st_in, &cap) == cudaSuccess) {
+        in_cap = (cap != cudaStreamCaptureStatusNone);
+    } else {
+        (void) cudaGetLastError();
+    }
+
+    if (!in_cap) {
+        return v67_run_selftest_dev(dev, g_hc_v7_ok[dev], "[fused-gr-v7]", true, launch_v7, v7_erase_repack);
+    }
+    bool ok_res = false;
+    std::thread th([&]() {
+        ok_res = v67_run_selftest_dev(dev, g_hc_v7_ok[dev], "[fused-gr-v7]", true, launch_v7, v7_erase_repack);
+    });
+    th.join();
+    return ok_res;
+}
+
+bool fused_gr_v6_prepare_and_selftest(int dev, const void* w_down, const void* w_inject, const void* w_up,
+                                      int n_in, int d_in, int hc, int lr, void* stream) {
+    if (!kHcV6ShapeOk || n_in != N || d_in != D || hc != HC || lr != LR || dev < 0 || dev >= 64) {
+        return false;
+    }
+    if (hc_v7_wanted_dev(dev)) {
+        if (fused_gr_v7_prepare_and_selftest(dev, w_down, w_inject, w_up, n_in, d_in, hc, lr, stream)) {
+            return true;
+        }
+    }
+    V6DevRestore dev_guard(dev);
+    cudaStream_t st_in = static_cast<cudaStream_t>(stream);
+    const bool w64 = is_wave64_dev_id(dev);
+
+    if (w_down != nullptr) {
+        if (v6_ensure_down_repack(dev, static_cast<const uint16_t*>(w_down),
+                                  static_cast<const uint16_t*>(w_inject), w64, st_in) == nullptr) {
+            return false;
+        }
+    }
+    if (w_up != nullptr) {
+        if (v6_ensure_up_repack(dev, static_cast<const uint16_t*>(w_up), st_in) == nullptr) {
+            return false;
+        }
+    }
+    if (v6_ensure_q8_cnt(dev, st_in) == nullptr) {
+        return false;
+    }
+
+    int verdict = g_hc_v6_ok[dev].load(std::memory_order_acquire);
+    if (verdict != 0) {
+        return verdict == 1;
+    }
+
+    std::lock_guard<std::mutex> init_lk(g_exact_init_mu);
+    verdict = g_hc_v6_ok[dev].load(std::memory_order_acquire);
+    if (verdict != 0) {
+        return verdict == 1;
+    }
+
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (st_in != nullptr && cudaStreamIsCapturing(st_in, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
+        return false;
+    }
+    (void) cudaGetLastError();
+
+    return v67_run_selftest_dev(dev, g_hc_v6_ok[dev], "[fused-gr-v6]", false, launch_v6, v6_erase_repack);
+}
 #else
+bool fused_gr_v7_prepare_and_selftest(int, const void*, const void*, const void*, int, int, int, int, void*) {
+    return false;
+}
 bool fused_gr_v6_prepare_and_selftest(int, const void*, const void*, const void*, int, int, int, int, void*) {
     return false;
 }
@@ -11350,6 +12478,9 @@ bool fused_gr_v6_prepare_and_selftest(int, const void*, const void*, const void*
 #else
 void fused_gr_persist_init() {}
 bool fused_gr_read_persist(const FusedGrArgs*, int, void*) { return false; }
+bool fused_gr_v7_prepare_and_selftest(int, const void*, const void*, const void*, int, int, int, int, void*) {
+    return false;
+}
 bool fused_gr_v6_prepare_and_selftest(int, const void*, const void*, const void*, int, int, int, int, void*) {
     return false;
 }

@@ -91,6 +91,7 @@
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/ngram.hpp"
+#include "strata/kernels/ple.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
 #include "strata/kernels/sampler.hpp"
@@ -113,7 +114,7 @@
 #include "strata/core/verify.hpp"
 #if !defined(STRATA_GPU_METAL)
 namespace strata::core {
-bool pl_commit_async_qsa_only(Verifier& v, int n_keep, std::string& err, bool flush = true, int row0 = 0);
+bool pl_commit_async_qsa_only(Verifier& v, int n_keep, std::string& err, bool flush = true, int row0 = 0, bool defer_finalize = false);
 } // namespace strata::core
 #endif
 #include "strata/core/mtp.hpp"
@@ -7171,11 +7172,16 @@ int main(int argc, char** argv) {
         return o.spec_pipe || mtp_first_default_on();
     }();
     // DFlash2 on a layer split: its card is the LAST stage's by default (the head rows, the embedding path and the Main role are there; only the
-    // earlier stages' taps cross, a few KB a window), or the FIRST stage's with STRATA_DF2_STAGE=first (a measurement seam, not a default).
+    // earlier stages' taps cross, a few KB a window), or the FIRST stage's with STRATA_DF2_STAGE=first (an OSP split-pipeline measurement seam, not a default).
     const bool df2_first = [&] {
         if (!multi_gpu || stages.empty() || o.draft != "dflash2" || o.draft_auto) return false;
         const char* e = std::getenv("STRATA_DF2_STAGE");
-        return e != nullptr && std::string(e) == "first";
+        if (e == nullptr || std::string(e) != "first") return false;
+        if (o.pipeline_windows < 2 || !df2_split_pipe_cfg) {
+            std::fprintf(stderr, "strata generate: STRATA_DF2_STAGE=first requires --pipeline-windows 2 with DFlash2 split pipeline; keeping DFlash2 on the last stage\n");
+            return false;
+        }
+        return true;
     }();
 
     std::vector<std::pair<int32_t, int32_t>> profile;
@@ -14935,6 +14941,10 @@ int main(int argc, char** argv) {
             const char* v = std::getenv("STRATA_OSP_ALT_GATE_RESCUE");
             return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
         }();
+        static const float osp_alt_max_p1 = [] {
+            const char* v = std::getenv("STRATA_OSP_ALT_MAX_P1");
+            return (v != nullptr && v[0] != '\0') ? std::clamp((float) std::atof(v), 0.0f, 1.0f) : 1.0f;
+        }();
         bool osp_alt_roots_cap = false;
 #if defined(STRATA_HAVE_DFLASH2)
         if (osp_alt_roots_cfg > 0) {
@@ -14967,10 +14977,21 @@ int main(int argc, char** argv) {
 #else
             const bool alt_loop_ok = true;
 #endif
+            const bool alt_ple_ok = !ss.ple.ready() || [&] {
+                if (!strata::kernels::ple_native_postops_enabled() || !strata::kernels::ple_native_bf16_enabled()) return false;
+                const char* pb_env = std::getenv("STRATA_PLE_BATCH");
+                const bool pb_enabled = !pb_env || pb_env[0] != '0';
+                const bool pb_eq_1 = pb_env != nullptr && pb_env[0] == '1';
+                const bool kv_ok = pb_enabled && ss.ple.w.key_bf16 != nullptr && ss.ple.w.value_bf16 != nullptr;
+                const bool nkey = ss.ple.w.key_native_data != nullptr && ss.ple.w.key_bf16 == nullptr;
+                const bool bat_ok = !kv_ok && pb_eq_1 && (ss.ple.w.key_bf16 != nullptr || nkey) &&
+                                    ((int) (g.hc * g.n_embd) == strata::kernels::NG_HC_DIM);
+                return kv_ok || bat_ok;
+            }();
             if (pipe && n_stages == 2 && pl_overlap && pl_snap_ok && use_df2 && df2_split_pipe && !o.spec_split &&
                 osp_early_abort_mode == 0 && ver.has_retained_qsa_kv() && ver_b.has_retained_qsa_kv() &&
                 alt_cb_ok && !alt_per_layer_gdn && !alt_sel_long && !alt_no_batch_kv && alt_dec_batch &&
-                !cyc_split && alt_loop_ok) {
+                !cyc_split && alt_loop_ok && alt_ple_ok) {
                 bool ok_alt = true;
                 for (int st = 0; st < n_stages && ok_alt; ++st)
                     for (int par = 0; par < 2 && ok_alt; ++par)
@@ -14978,8 +14999,9 @@ int main(int argc, char** argv) {
                 if (ok_alt) {
                     osp_alt_roots_cap = true;
                     std::fprintf(stderr,
-                                 "strata osp: multi-root speculative window B enabled (roots=%d min_p=%.3f eff_p=%.3f max_t=%d rescue=%d)\n",
-                                 osp_alt_roots_cfg, osp_alt_min_p, osp_alt_eff_p, osp_alt_max_t, osp_alt_gate_rescue ? 1 : 0);
+                                 "strata osp: multi-root speculative window B enabled (roots=%d min_p=%.3f eff_p=%.3f max_t=%d rescue=%d max_p1=%.3f)\n",
+                                 osp_alt_roots_cfg, osp_alt_min_p, osp_alt_eff_p, osp_alt_max_t, osp_alt_gate_rescue ? 1 : 0,
+                                 (double) osp_alt_max_p1);
                 } else {
                     for (int st = 0; st < n_stages; ++st)
                         for (int par = 0; par < 2; ++par)
@@ -15071,6 +15093,7 @@ int main(int argc, char** argv) {
                 (void) cudaStreamSynchronize(stage_ver_p(st, 0).stream());
                 if (stage_ver_p(st, 1).stream() != nullptr) (void) cudaStreamSynchronize(stage_ver_p(st, 1).stream());
                 if (pl_snap_ok && st < pl_nf && pl_snaps[(size_t) st].side != nullptr) (void) cudaStreamSynchronize(pl_snaps[(size_t) st].side);
+                for (int par = 0; par < 2; ++par) stage_ver_p(st, par).set_handoff_slice(0, 0);
             }
             if (use_mtp) {
                 const strata::core::OnDevice on(mtp.device());
@@ -21879,6 +21902,9 @@ int main(int argc, char** argv) {
             auto read_windows_pl = [&](int64_t a, int64_t b, std::string& e) -> bool {
                 strata::core::progress_at("reading the prompt (pipelined verify windows), from token", a);
                 if (!pl_prepare(e)) return false;
+                for (int st = 0; st < 2; ++st)
+                    for (int par = 0; par < 2; ++par)
+                        if (PV[st][par] != nullptr) PV[st][par]->set_handoff_slice(0, 0);
                 for (int par = 0; par < 2; ++par) PV[0][par]->set_head_sampling(false);   // reaches stage 1 (set_next)
                 struct Restore {
                     strata::core::Verifier* v[2];
@@ -23427,7 +23453,9 @@ int main(int argc, char** argv) {
             // (with STRATA_IQ_MT_MIN=1 bit for bit; sampled requests with the same Philox draw per position).
             bool pl_ran = false;
             const bool df2_pipe_req = use_df2 && req_df2 && df2_split_pipe;
-            const bool alt_roots_active = osp_alt_roots_cap && df2_pipe_req && req_temperature <= 0.0f && hist_n == 0;
+            const bool alt_roots_active = osp_alt_roots_cap &&
+                                          (!ss.ple.ready() || strata::kernels::ple_native_postops_enabled()) &&
+                                          df2_pipe_req && req_temperature <= 0.0f && hist_n == 0;
             const bool pl_want = pipe && pl_pw >= 2 && pl_snap_ok && (!df2_split_pipe || df2_pipe_req);
             const char* pl_serial = !pl_want ? nullptr
                                   : hist_n > 0 ? "repetition penalties (penalty_last_n)"
@@ -23490,8 +23518,12 @@ int main(int argc, char** argv) {
                 auto commit_front_stage = [&](int st, PW& w, int n_keep, bool flush, std::string& e) -> bool {
                     const int r0 = (st == 0 && w.alt_row > 0) ? w.alt_row : 0;
                     const int k = r0 > 0 ? 1 : n_keep;
-                    if (!VF(st, w).pl_commit_async(k, e, flush, r0)) return false;
-                    if (r0 > 0 && !VF(st, w).pl_commit_kv_row(r0, e)) return false;
+                    const bool extra_kv = r0 > 0;
+                    if (!VF(st, w).pl_commit_async(k, e, flush && !extra_kv, r0, extra_kv)) return false;
+                    if (extra_kv) {
+                        if (!VF(st, w).pl_commit_kv_row(r0, e)) return false;
+                        if (!VF(st, w).pl_finalize_commit(flush, e)) return false;
+                    }
                     return true;
                 };
                 auto SDf = [&](const PW& w) { return (void*) PSD[w.seq & 1]; };
@@ -23526,6 +23558,10 @@ int main(int argc, char** argv) {
                     if (const char* v = std::getenv("STRATA_PIPELINE_CAL_PRIOR"); v != nullptr && v[0] != '\0') {
                         const double p = std::atof(v);
                         if (p >= 0.0) w = p;
+                    }
+                    if (const char* cw = std::getenv("STRATA_DF2_CAL_W"); cw != nullptr && cw[0] != '\0') {
+                        const int cw_i = std::atoi(cw);
+                        if (cw_i >= 1) w = (double) cw_i;
                     }
                     PlCal c{};
                     for (int i = 0; i < 11; ++i) { c.n[i] = w; c.on[i] = w * prior[i]; }
@@ -23570,6 +23606,10 @@ int main(int argc, char** argv) {
                 static const bool df2_lowp_cap2 = [] {
                     const char* v = std::getenv("STRATA_DF2_LOWP_CAP2");
                     return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+                }();
+                static const float df2_lowp_cap3_thresh = [] {
+                    const char* v = std::getenv("STRATA_DF2_LOWP_CAP3_THRESH");
+                    return (v != nullptr && v[0] != '\0') ? std::max(0.0f, (float) std::atof(v)) : 0.0f;
                 }();
                 static const bool df2_topk_audit = [] {
                     const char* v = std::getenv("STRATA_DF2_TOPK_AUDIT");
@@ -23645,6 +23685,12 @@ int main(int argc, char** argv) {
                     }
                     const int row = cal_row(p_on, lookup);
                     return cal.n[row] > 0.0 ? (float) (cal.on[row] / cal.n[row]) : 1.0f;
+                };
+                auto apply_df2_lowp_cap = [&](PW& bw, float pon) {
+                    if (!df2_lowp_cap2 && df2_lowp_cap3_thresh <= 0.0f) return;
+                    const float cp = cal_prob(pon, false);
+                    if (df2_lowp_cap2 && cp < 0.25f) bw.T = std::min(bw.T, 2);
+                    else if (df2_lowp_cap3_thresh > 0.0f && cp < df2_lowp_cap3_thresh) bw.T = std::min(bw.T, 3);
                 };
                 auto gate_pass = [&](float p_on, bool lookup, bool fresh_ctx = false) {
                     if (df2_pipe_req) {
@@ -24190,9 +24236,32 @@ int main(int argc, char** argv) {
                     }
                     return best_t;
                 };
+                auto count_alt_roots_for = [&](int t_main, int max_tot, int32_t primary_tok, float p_reach,
+                                               float p_on, const int32_t* alt_t, const float* alt_p,
+                                               int32_t reject_tok, int32_t* out_tok, float* out_sum_p) -> int {
+                    if (!alt_roots_active || alt_t == nullptr || alt_p == nullptr) return 0;
+                    if (osp_alt_max_p1 < 1.0f && p_on > osp_alt_max_p1) return 0;
+                    int n = 0;
+                    float sum = 0.0f;
+                    int32_t seen[3] = {-1, -1, -1};
+                    for (int k = 0; k < 3 && n < osp_alt_roots_cfg && (t_main + n) < max_tot; ++k) {
+                        const int32_t tok = alt_t[k];
+                        const float pr_k = alt_p[k];
+                        if (tok < 0 || tok >= (int32_t) n_vocab || tok == primary_tok || (reject_tok >= 0 && tok == reject_tok)) continue;
+                        bool dup = false;
+                        for (int j = 0; j < n; ++j) if (seen[j] == tok) { dup = true; break; }
+                        if (dup || pr_k < osp_alt_min_p || (p_reach * pr_k) < osp_alt_eff_p) continue;
+                        seen[n] = tok;
+                        if (out_tok != nullptr) out_tok[n] = tok;
+                        sum += p_reach * pr_k;
+                        ++n;
+                    }
+                    if (out_sum_p != nullptr) *out_sum_p = sum;
+                    return n;
+                };
                 auto attach_alt_roots = [&](PW& w, const int32_t* alt_t, const float* alt_p, float p_reach,
                                             bool allow_rescue, bool fresh_b_flag, bool gate_pass_fn_ok,
-                                            auto&& gate_pass_call) {
+                                            auto&& gate_pass_call, int32_t reject_tok = -1) {
                     w.t_main = w.T;
                     w.alt_n = 0;
                     w.alt_row = 0;
@@ -24202,35 +24271,17 @@ int main(int argc, char** argv) {
                     const int max_tot = std::min<int>({osp_alt_max_t, 8, S, (int) std::max<int64_t>(0, o.max_context - w.p)});
                     if (!w.go) {
                         if (!allow_rescue || !osp_alt_gate_rescue || !gate_pass_fn_ok || max_tot < 2 || p_reach <= 0.0f) return;
-                        float sum_p = w.p_on;
-                        int cand = 0;
-                        int32_t seen[3] = {-1, -1, -1};
-                        for (int k = 0; k < 3 && cand < osp_alt_roots_cfg && (1 + cand) < max_tot; ++k) {
-                            const int32_t tok = alt_t[k];
-                            const float pr_k = alt_p[k];
-                            if (tok < 0 || tok >= (int32_t) n_vocab || tok == w.tok[0]) continue;
-                            bool dup = false;
-                            for (int j = 0; j < cand; ++j) if (seen[j] == tok) { dup = true; break; }
-                            if (dup || pr_k < osp_alt_min_p || (p_reach * pr_k) < osp_alt_eff_p) continue;
-                            seen[cand++] = tok;
-                            sum_p += p_reach * pr_k;
-                        }
-                        if (cand <= 0 || !gate_pass_call(std::min(0.99f, sum_p), false, fresh_b_flag)) return;
+                        float alt_sum = 0.0f;
+                        const int cand = count_alt_roots_for(1, max_tot, w.tok[0], p_reach, w.p_on,
+                                                             alt_t, alt_p, reject_tok, nullptr, &alt_sum);
+                        if (cand <= 0 || !gate_pass_call(std::min(0.99f, w.p_on + alt_sum), false, fresh_b_flag)) return;
                         w.go = true;
                         w.T = 1;
                         w.t_main = 1;
                         ++pl_alt_rescued;
                     }
-                    for (int k = 0; k < 3 && w.alt_n < osp_alt_roots_cfg && (w.t_main + w.alt_n) < max_tot; ++k) {
-                        const int32_t tok = alt_t[k];
-                        const float pr_k = alt_p[k];
-                        if (tok < 0 || tok >= (int32_t) n_vocab || tok == w.tok[0]) continue;
-                        bool dup = false;
-                        for (int j = 0; j < w.alt_n; ++j) if (w.tok[w.t_main + j] == tok) { dup = true; break; }
-                        if (dup || pr_k < osp_alt_min_p || (p_reach * pr_k) < osp_alt_eff_p) continue;
-                        w.tok[w.t_main + w.alt_n] = tok;
-                        ++w.alt_n;
-                    }
+                    w.alt_n = count_alt_roots_for(w.t_main, max_tot, w.tok[0], p_reach, w.p_on,
+                                                  alt_t, alt_p, reject_tok, w.tok + w.t_main, nullptr);
                     w.T = w.t_main + w.alt_n;
                     w.stage0_T = w.T;
                 };
@@ -24290,6 +24341,23 @@ int main(int argc, char** argv) {
                                 p_raw[ev_cap] = p_raw[ev_cap - 1] * df2_q.pr[df2_q.off + ev_cap - 1];
                                 p_hit[ev_cap] = cal_prob(p_raw[ev_cap], false);
                             }
+                            auto ev_max_tot = [&](int64_t pos0) -> int {
+                                return alt_roots_active
+                                    ? std::min<int>({osp_alt_max_t, 8, S, (int) std::max<int64_t>(0, o.max_context - pos0)})
+                                    : 0;
+                            };
+                            auto ev_p_reach = [&](int off, float p_joint, bool is_fresh) -> float {
+                                if (!alt_roots_active) return 0.0f;
+                                if (is_fresh) return 1.0f;
+                                return df2_q.pr[off] > 1e-6f ? std::min(1.0f, p_joint / df2_q.pr[off]) : 0.0f;
+                            };
+                            auto ev_est_alt = [&](int off, int t_main, int max_tot, float p_reach, float p_on) -> int {
+                                return alt_roots_active
+                                    ? count_alt_roots_for(t_main, max_tot, df2_q.d[off], p_reach, p_on,
+                                                          df2_q.alt_d + off * 3, df2_q.alt_pr + off * 3,
+                                                          -1, nullptr, nullptr)
+                                    : 0;
+                            };
                             if (df2_split_ev_mode == 2) {
                                 auto c_fresh = [&](int t) {
                                     return ev2_fresh_scale * (df2_ev2_w411 ? (9.80f + 1.80f * (float) t) : (6.80f + 3.18f * (float) t));
@@ -24323,12 +24391,15 @@ int main(int argc, char** argv) {
                                         if (b_cap_ev < 1) continue;
                                         float e_tok_b = 1.0f;
                                         float bp = 1.0f;
+                                        const int max_tot_b = ev_max_tot(A.p + t);
+                                        const float p_reach_b = ev_p_reach(b_off_ev, pa_raw, t == 1);
                                         for (int tb = 1; tb <= b_cap_ev; ++tb) {
                                             if (tb > 1) {
                                                 bp *= df2_q.pr[b_off_ev + tb - 1];
                                                 e_tok_b += cal_prob(bp, false);
                                             }
-                                            const float oh_b = std::max(0.0f, d_stall + c_s0(tb) - c_s1(t)) + c_s1(tb);
+                                            const int est_alt = ev_est_alt(b_off_ev, tb, max_tot_b, p_reach_b, pa_raw);
+                                            const float oh_b = std::max(0.0f, d_stall + c_s0(tb + est_alt) - c_s1(t)) + c_s1(tb);
                                             const float e_tok_2 = e_tok_cal[t] + pa_hit * (e_tok_b + l_after);
                                             const float e_ms_2 = c_fresh(t) + pa_hit * oh_b + (1.0f - pa_hit) * d_undo;
                                             const float rate_2 = e_tok_2 / e_ms_2;
@@ -24344,18 +24415,22 @@ int main(int argc, char** argv) {
                                                 for (int j = 1; j <= tb; ++j) p_c_raw *= df2_q.pr[b_off_ev + j];
                                                 const float c_hit = cal_prob(p_c_raw, false);
                                                 if (c_hit >= df2_reuse_thr) {
-                                                    const int c_avail = df2_q.n - (b_off_ev + tb);
+                                                    const int c_off_ev = b_off_ev + tb;
+                                                    const int c_avail = df2_q.n - c_off_ev;
                                                     const int c_cap_3 = std::min<int>({S_mtp, b_cap_lim_ev, c_avail, 8 - t - tb,
                                                                                        (int) std::max<int64_t>(0, o.max_context - (A.p + t + tb))});
+                                                    const int max_tot_c = ev_max_tot(A.p + t + tb);
+                                                    const float p_reach_c = ev_p_reach(c_off_ev, p_c_raw, false);
                                                     float e_tok_c = 1.0f;
                                                     float cp = 1.0f;
                                                     for (int tc = 1; tc <= c_cap_3; ++tc) {
                                                         if (tc > 1) {
-                                                            cp *= df2_q.pr[b_off_ev + tb + tc - 1];
+                                                            cp *= df2_q.pr[c_off_ev + tc - 1];
                                                             e_tok_c += cal_prob(cp, false);
                                                         }
                                                         if (tc < 2) continue;
-                                                        const float oh_c = std::max(0.0f, c_s0(tc) - c_s1(tb)) + c_s1(tc);
+                                                        const int est_alt_c = ev_est_alt(c_off_ev, tc, max_tot_c, p_reach_c, p_c_raw);
+                                                        const float oh_c = std::max(0.0f, c_s0(tc + est_alt_c) - c_s1(tb)) + c_s1(tc);
                                                         const float e_tok_3 = e_tok_cal[t] + pa_hit * (e_tok_b + c_hit * (e_tok_c + l_after));
                                                         const float e_ms_3 = c_fresh(t) +
                                                                              pa_hit * (oh_b + c_hit * oh_c + (1.0f - c_hit) * d_undo) +
@@ -24419,12 +24494,15 @@ int main(int argc, char** argv) {
                                         float bp = 1.0f;
                                         const float u_a = e_tok_cal[t] - r_star * c_fw(t);
                                         const float undo_a = (1.0f - pa_hit) * r_star * d_undo_eff;
+                                        const int max_tot_b = ev_max_tot(A.p + t);
+                                        const float p_reach_b = ev_p_reach(b_off_ev, pa_raw, t == 1);
                                         for (int tb = 1; tb <= b_cap_ev; ++tb) {
                                             if (tb > 1) {
                                                 bp *= df2_q.pr[b_off_ev + tb - 1];
                                                 e_tok_b += cal_prob(bp, false);
                                             }
-                                            const float oh_b = std::max(0.0f, d_stall + c_s0(tb) - c_sw(t)) + c_sw(tb);
+                                            const int est_alt = ev_est_alt(b_off_ev, tb, max_tot_b, p_reach_b, pa_raw);
+                                            const float oh_b = std::max(0.0f, d_stall + c_s0(tb + est_alt) - c_sw(t)) + c_sw(tb);
                                             const float u_2 = u_a + pa_hit * ((e_tok_b - r_star * oh_b) + v_cont) - undo_a;
                                             if (u_2 > best_u) {
                                                 best_u = u_2;
@@ -24438,18 +24516,22 @@ int main(int argc, char** argv) {
                                                 for (int j = 1; j <= tb; ++j) p_c_raw *= df2_q.pr[b_off_ev + j];
                                                 const float c_hit = cal_prob(p_c_raw, false);
                                                 if (c_hit >= df2_reuse_thr) {
-                                                    const int c_avail = df2_q.n - (b_off_ev + tb);
+                                                    const int c_off_ev = b_off_ev + tb;
+                                                    const int c_avail = df2_q.n - c_off_ev;
                                                     const int c_cap_3 = std::min<int>({S_mtp, b_cap_lim_ev, c_avail, 8 - t - tb,
                                                                                        (int) std::max<int64_t>(0, o.max_context - (A.p + t + tb))});
+                                                    const int max_tot_c = ev_max_tot(A.p + t + tb);
+                                                    const float p_reach_c = ev_p_reach(c_off_ev, p_c_raw, false);
                                                     float e_tok_c = 1.0f;
                                                     float cp = 1.0f;
                                                     for (int tc = 1; tc <= c_cap_3; ++tc) {
                                                         if (tc > 1) {
-                                                            cp *= df2_q.pr[b_off_ev + tb + tc - 1];
+                                                            cp *= df2_q.pr[c_off_ev + tc - 1];
                                                             e_tok_c += cal_prob(cp, false);
                                                         }
                                                         if (tc < 2) continue;
-                                                        const float oh_c = std::max(0.0f, c_s0(tc) - c_sw(tb)) + c_sw(tc);
+                                                        const int est_alt_c = ev_est_alt(c_off_ev, tc, max_tot_c, p_reach_c, p_c_raw);
+                                                        const float oh_c = std::max(0.0f, c_s0(tc + est_alt_c) - c_sw(tb)) + c_sw(tc);
                                                         const float u_c = (e_tok_c - r_star * oh_c) + v_cont;
                                                         const float u_3 = u_a + pa_hit * ((e_tok_b - r_star * oh_b) + c_hit * u_c -
                                                                                           (1.0f - c_hit) * r_star * d_undo_eff) - undo_a;
@@ -24560,7 +24642,7 @@ int main(int argc, char** argv) {
                             B.tok[0] = df2_q.d[df2_q.off];
                             const float b_conf = df2_split_b_conf >= 0.0f ? df2_split_b_conf : (float) o.draft_conf;
                             B.T = (split_tb > 0) ? std::min(split_tb, b_cap) : df2_conf_len(df2_q.off + 1, b_cap, b_conf);
-                            if (df2_lowp_cap2 && cal_prob(split_pon, false) < 0.25f) B.T = std::min(B.T, 2);
+                            apply_df2_lowp_cap(B, split_pon);
                             for (int i = 1; i < B.T; ++i) {
                                 B.tok[i] = df2_q.d[df2_q.off + i];
                                 B.prob[i - 1] = df2_q.pr[df2_q.off + i];
@@ -24836,18 +24918,21 @@ int main(int argc, char** argv) {
                         }
                         const int r0 = (st == 0 && undo_w.alt_row > 0) ? undo_w.alt_row : 0;
                         const int uk = r0 > 0 ? 1 : undo_keep;
+                        const bool need_kv_row = (undo_keep > 0 && r0 > 0);
+                        const bool need_restore = (undo_clobber_from >= 0 && uk > undo_clobber_from);
+                        const bool defer_fin = need_kv_row || need_restore;
                         if (undo_keep > 0) {
 #if !defined(STRATA_GPU_METAL)
                             if (bonus_undo_skip) {
-                                if (!strata::core::pl_commit_async_qsa_only(VF(st, undo_w), uk, err, true, r0)) return false;
+                                if (!strata::core::pl_commit_async_qsa_only(VF(st, undo_w), uk, err, !defer_fin, r0, defer_fin)) return false;
                             } else
 #endif
-                            if (!VF(st, undo_w).pl_commit_async(uk, err, true, r0)) return false;   // 0: the window was dropped (stop_skip)
-                            if (r0 > 0 && !VF(st, undo_w).pl_commit_kv_row(r0, err)) return false;
+                            if (!VF(st, undo_w).pl_commit_async(uk, err, !defer_fin, r0, defer_fin)) return false;   // 0: the window was dropped (stop_skip)
+                            if (need_kv_row && !VF(st, undo_w).pl_commit_kv_row(r0, err)) return false;
                         }
-                        if (undo_clobber_from >= 0 && uk > undo_clobber_from &&
-                            !VF(st, undo_w).pl_restore_kv(undo_clobber_from, uk, err))
+                        if (need_restore && !VF(st, undo_w).pl_restore_kv(undo_clobber_from, uk, err))
                             return false;
+                        if (defer_fin && !VF(st, undo_w).pl_finalize_commit(true, err)) return false;
                         doomed_mask &= ~(1u << st);
                         progressed = true;
                     }
@@ -25086,7 +25171,7 @@ int main(int argc, char** argv) {
                                                   ? df2_bt_lookahead_len(pp, prefix_k + 1, kD, b_cap)
                                                   : df2_conf_len_arr(pp, prefix_k + 1, kD, b_cap, b_conf);
                                         B.p_on = prefix_p;
-                                        if (df2_lowp_cap2 && cal_prob(B.p_on, false) < 0.25f) B.T = std::min(B.T, 2);
+                                        apply_df2_lowp_cap(B, B.p_on);
                                         B.row = cal_row(B.p_on, false);
                                         B.a_keep = prefix_k;
                                         const bool fresh_b_p = !A.spec && D.fl_mask == 0u;
@@ -25102,7 +25187,7 @@ int main(int argc, char** argv) {
                                         B.made = true;
                                         if (!fm_hit) {
                                             attach_alt_roots(B, alt_dd + prefix_k * 3, alt_pp + prefix_k * 3, p_pre,
-                                                             true, fresh_b_p, true, gate_pass);
+                                                             true, fresh_b_p, true, gate_pass, A.tok[prefix_k + 1]);
                                         }
                                         if (B.go) {
                                             B.ready = true;
@@ -25147,7 +25232,7 @@ int main(int argc, char** argv) {
                                                   ? df2_bt_lookahead_len(pp, base + 1, kD, b_cap)
                                                   : df2_conf_len_arr(pp, base + 1, kD, b_cap, b_conf);
                                         B.p_on = pa * pp[base];
-                                        if (df2_lowp_cap2 && cal_prob(B.p_on, false) < 0.25f) B.T = std::min(B.T, 2);
+                                        apply_df2_lowp_cap(B, B.p_on);
                                         B.row = cal_row(B.p_on, false);
                                         const bool fresh_b_b = !A.spec && D.fl_mask == 0u;
                                         B.go = gate_pass(B.p_on, false, fresh_b_b);
@@ -25242,7 +25327,7 @@ int main(int argc, char** argv) {
                                                   ? df2_bt_lookahead_len(pp, 1, kD, b_cap)
                                                   : df2_conf_len_arr(pp, 1, kD, b_cap, b_conf);
                                         B.p_on = pp[0];
-                                        if (df2_lowp_cap2 && cal_prob(B.p_on, false) < 0.25f) B.T = std::min(B.T, 2);
+                                        apply_df2_lowp_cap(B, B.p_on);
                                         B.row = cal_row(B.p_on, false);
                                         B.go = gate_pass(B.p_on, false, !A.spec && D.fl_mask == 0u);
                                         if (df2_cont_reuse_mode >= 2 && B.go && df2_chain_c && kD >= 4 && kD - B.T < 2 && B.T > 2) {
@@ -25306,7 +25391,7 @@ int main(int argc, char** argv) {
                                                       ? df2_bt_lookahead_len(pp, start_idx + 1, kD, b_cap)
                                                       : df2_conf_len_arr(pp, start_idx + 1, kD, b_cap, b_conf);
                                             B.p_on = (prefix_k >= 0) ? prefix_p : (p_pre * pp[start_idx]);
-                                            if (df2_lowp_cap2 && cal_prob(B.p_on, false) < 0.25f) B.T = std::min(B.T, 2);
+                                            apply_df2_lowp_cap(B, B.p_on);
                                             B.row = cal_row(B.p_on, false);
                                             B.go = gate_pass(B.p_on, false, !A.spec && D.fl_mask == 0u);
                                             if (df2_cont_reuse_mode >= 2 && B.go && df2_chain_c) {
@@ -25331,7 +25416,8 @@ int main(int argc, char** argv) {
                                             B.made = true;
                                             if (!fm_hit) {
                                                 attach_alt_roots(B, alt_dd + start_idx * 3, alt_pp + start_idx * 3, p_pre,
-                                                                 true, !A.spec && D.fl_mask == 0u, true, gate_pass);
+                                                                 true, !A.spec && D.fl_mask == 0u, true, gate_pass,
+                                                                 prefix_k >= 0 ? A.tok[prefix_k + 1] : -1);
                                             }
                                             if (B.go) {
                                                 B.ready = true;

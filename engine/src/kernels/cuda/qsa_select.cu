@@ -708,13 +708,13 @@ __global__ void __launch_bounds__(256, 1) block_scores_simt2_kernel(const float*
 // registers (contexts up to 4 * 1024 * TK_PER cells), per-warp histograms, block-wide scans. The selection rule is
 // block_topk_kernel's (radix threshold, ties to the lowest index, cells ascending): identical ids.
 constexpr int TK_T = 1024;
-constexpr int TK_PER = 33;
 #if defined(__HIPCC__)
-// AMD (RDNA, wave32): a 1,024-thread block may use 192 VGPRs per lane, so the keys of 66 blocks per thread fit - contexts
-// up to 4 * 1024 * 66 = 270,336 cells (the 262,144 --max-context) keep the register kernel. NVIDIA's 64 registers per
-// thread at 1,024 threads allow only TK_PER.
-constexpr int TK_PER_MAX = 66;
+// AMD (HIP): cap PER <= 16 so uint32_t key[PER] stays in VGPRs without private scratch spills (sp=0, pr=0)
+// under __launch_bounds__(1024); contexts past tk_t * 16 dispatch cleanly to coalesced block_topk_wide_kernel.
+constexpr int TK_PER = 16;
+constexpr int TK_PER_MAX = 16;
 #else
+constexpr int TK_PER = 33;
 constexpr int TK_PER_MAX = TK_PER;
 #endif
 
@@ -792,7 +792,7 @@ __device__ __forceinline__ int warp_incl_scan32(int v, int lane) {
 #else
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
-        const int y = __shfl_up_sync(0xffffffffu, x, o);
+        const int y = __shfl_up_sync(0xffffffffu, x, o, 32);
         if (lane >= o) x += y;
     }
 #endif
@@ -809,7 +809,7 @@ __device__ __forceinline__ int block_excl_scan(int v, int* s_warp, int& total) {
         x = v;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
-            const int y = __shfl_up_sync(0xffffffffu, x, o);
+            const int y = __shfl_up_sync(0xffffffffu, x, o, 32);
             if (lane >= o) x += y;
         }
     }
@@ -824,7 +824,7 @@ __device__ __forceinline__ int block_excl_scan(int v, int* s_warp, int& total) {
             z = w;
 #pragma unroll
             for (int o = 1; o < 32; o <<= 1) {
-                const int y = __shfl_up_sync(0xffffffffu, z, o);
+                const int y = __shfl_up_sync(0xffffffffu, z, o, 32);
                 if (lane >= o) z += y;
             }
         }
@@ -843,6 +843,19 @@ __global__ void __launch_bounds__(T_THREADS) block_topk_reg_kernel(const float* 
                                                                    const int32_t* __restrict__ steps, int64_t max_blocks,
                                                                    int64_t cap, int32_t* __restrict__ ids) {
     static_assert(T_THREADS >= 256 && T_THREADS % 32 == 0, "block_topk_reg_kernel requires >= 256 threads");
+#if defined(__HIPCC__)
+    static_assert(PER <= 16, "block_topk_reg_kernel on HIP requires PER <= 16 to avoid private scratch spills");
+#endif
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx906__) || defined(__GFX9__))
+    if constexpr (T_THREADS > 512) {
+        (void) scores;
+        (void) steps;
+        (void) max_blocks;
+        (void) cap;
+        (void) ids;
+        return;
+    }
+#endif
     constexpr int NW = T_THREADS / 32;
     __shared__ int hist[NW][256];
     __shared__ int s_warp[33];
@@ -903,7 +916,7 @@ __global__ void __launch_bounds__(T_THREADS) block_topk_reg_kernel(const float* 
                 x = v;
 #pragma unroll
                 for (int o = 1; o < 32; o <<= 1) {
-                    const int y = __shfl_up_sync(0xffffffffu, x, o);
+                    const int y = __shfl_up_sync(0xffffffffu, x, o, 32);
                     if (lane >= o) x += y;
                 }
             }
@@ -1041,8 +1054,8 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
     }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        gt += __shfl_xor_sync(0xffffffffu, gt, o);
-        eq += __shfl_xor_sync(0xffffffffu, eq, o);
+        gt += __shfl_xor_sync(0xffffffffu, gt, o, 32);
+        eq += __shfl_xor_sync(0xffffffffu, eq, o, 32);
     }
     if (lane == 0) { s_gt[warp] = gt; s_eq[warp] = eq; }
     __syncthreads();
@@ -1064,11 +1077,15 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
         const int w = b < nb ? weight(b) : 0;
         const uint32_t k = w ? order_key(sc[b]) : 0u;
         const int my_gt = (w && k > thr) ? w : 0, my_eq = (w && k == thr) ? w : 0;
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx906__) || defined(__GFX9__))
+        if (static_cast<uint32_t>(__ballot((my_gt | my_eq) != 0) >> (t & 32)) == 0u) continue;   // a row without a selected block
+#else
         if (__ballot_sync(0xffffffffu, (my_gt | my_eq) != 0) == 0u) continue;   // a row without a selected block
+#endif
         int pe = my_eq;                               // tied cells up to and with this lane
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
-            const int y = __shfl_up_sync(0xffffffffu, pe, o);
+            const int y = __shfl_up_sync(0xffffffffu, pe, o, 32);
             if (lane >= o) pe += y;
         }
         const int left = eq_budget - (run_eq + pe - my_eq);
@@ -1077,13 +1094,13 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
         int ps = my_sel;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
-            const int y = __shfl_up_sync(0xffffffffu, ps, o);
+            const int y = __shfl_up_sync(0xffffffffu, ps, o, 32);
             if (lane >= o) ps += y;
         }
         int32_t* dst = out + run_sel + ps - my_sel;
         for (int c = 0; c < my_sel; ++c) dst[c] = map_cell(b * R + c);
-        run_eq += __shfl_sync(0xffffffffu, pe, 31);
-        run_sel += __shfl_sync(0xffffffffu, ps, 31);
+        run_eq += __shfl_sync(0xffffffffu, pe, 31, 32);
+        run_sel += __shfl_sync(0xffffffffu, ps, 31, 32);
     }
 }
 
@@ -1127,17 +1144,27 @@ __device__ __forceinline__ void block_scores_multi_body(const float* __restrict_
     for (int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + (threadIdx.x >> 5); b <= top && b < max_blocks; b += wstride) {
         // srow.n > 0: each query reads its own sequence's keys; else one set of keys for every query
         const bool own = srow.n > 0;
-        const float4 kp = own ? float4{} : *reinterpret_cast<const float4*>(pooled + b * IDX_DIM + lane * 4);
-        const float4 kd = own ? float4{} : *reinterpret_cast<const float4*>(dead + lane * 4);
+        float4 kp = make_float4(0.f, 0.f, 0.f, 0.f);
+        float4 kd = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (!own) {
+            kp = *reinterpret_cast<const float4*>(pooled + b * IDX_DIM + lane * 4);
+            kd = *reinterpret_cast<const float4*>(dead + lane * 4);
+        }
         for (int qi = 0; qi < nq; ++qi) {
             const int64_t n_bid = s_nbid[qi];
             if (b > n_bid) continue;
             const bool alt_k = (alt_pooled != nullptr) && (s_pos[qi] != s_nkv[qi] - 1) &&
                                ((s_nkv[qi] % R) == 0) && (b == n_bid - 1);
-            const float4 k4 = alt_k ? *reinterpret_cast<const float4*>(alt_pooled + (size_t) qi * IDX_DIM + lane * 4)
-                            : !own ? ((b == n_bid) ? kd : kp)
-                            : (b == n_bid) ? *reinterpret_cast<const float4*>(srow.dead[qi] + lane * 4)
-                                           : *reinterpret_cast<const float4*>(srow.pooled[qi] + b * IDX_DIM + lane * 4);
+            float4 k4 = kp;
+            if (alt_k) {
+                k4 = *reinterpret_cast<const float4*>(alt_pooled + (size_t) qi * IDX_DIM + lane * 4);
+            } else if (!own) {
+                if (b == n_bid) k4 = kd;
+            } else {
+                const float* kptr = (b == n_bid) ? (srow.dead[qi] + lane * 4)
+                                                 : (srow.pooled[qi] + b * IDX_DIM + lane * 4);
+                k4 = *reinterpret_cast<const float4*>(kptr);
+            }
             const float* q = qs + qi * IDX_HEADS * IDX_DIM + lane * 4;
             float score = 0.0f;
 #pragma unroll
@@ -1259,9 +1286,12 @@ __device__ __forceinline__ void block_scores_rows_body(const float* __restrict__
             if (b > n_bid) continue;
             const bool alt_k = (alt_pooled != nullptr) && (s_pos[qi] != s_nkv[qi] - 1) &&
                                ((s_nkv[qi] % R) == 0) && (b == n_bid - 1);
-            const float4 k4 = (b == n_bid) ? kd
-                            : alt_k ? *reinterpret_cast<const float4*>(alt_pooled + (size_t) qi * IDX_DIM + lane * 4)
-                                    : kp;
+            float4 k4 = kp;
+            if (b == n_bid) {
+                k4 = kd;
+            } else if (alt_k) {
+                k4 = *reinterpret_cast<const float4*>(alt_pooled + (size_t) qi * IDX_DIM + lane * 4);
+            }
             float d[IDX_HEADS];
 #pragma unroll
             for (int h = 0; h < IDX_HEADS; ++h) {
@@ -1286,15 +1316,15 @@ __device__ __forceinline__ void block_scores_rows_body(const float* __restrict__
             } else {
 #pragma unroll
                 for (int i = 0; i < 2; ++i)
-                    r2[i] = (hi16 ? d[i + 2] : d[i]) + __shfl_xor_sync(0xffffffffu, hi16 ? d[i] : d[i + 2], 16);
-                r = (hi8 ? r2[1] : r2[0]) + __shfl_xor_sync(0xffffffffu, hi8 ? r2[0] : r2[1], 8);
-                r += __shfl_xor_sync(0xffffffffu, r, 4);
-                r += __shfl_xor_sync(0xffffffffu, r, 2);
-                r += __shfl_xor_sync(0xffffffffu, r, 1);
+                    r2[i] = (hi16 ? d[i + 2] : d[i]) + __shfl_xor_sync(0xffffffffu, hi16 ? d[i] : d[i + 2], 16, 32);
+                r = (hi8 ? r2[1] : r2[0]) + __shfl_xor_sync(0xffffffffu, hi8 ? r2[0] : r2[1], 8, 32);
+                r += __shfl_xor_sync(0xffffffffu, r, 4, 32);
+                r += __shfl_xor_sync(0xffffffffu, r, 2, 32);
+                r += __shfl_xor_sync(0xffffffffu, r, 1, 32);
                 // lane 8h holds head h's full sum: gather to lane 0 and add the relus in head order, as the warp kernel
-                s1 = __shfl_sync(0xffffffffu, r, 8);
-                s2 = __shfl_sync(0xffffffffu, r, 16);
-                s3 = __shfl_sync(0xffffffffu, r, 24);
+                s1 = __shfl_sync(0xffffffffu, r, 8, 32);
+                s2 = __shfl_sync(0xffffffffu, r, 16, 32);
+                s3 = __shfl_sync(0xffffffffu, r, 24, 32);
             }
             if (lane == 0) {
                 float score = 0.0f;
@@ -2347,20 +2377,20 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_halve_kernel(co
                     if (i < half) {
                         const float send = hi ? v[i] : v[i + half];
                         const float keep = hi ? v[i + half] : v[i];
-                        const float recv = __shfl_xor_sync(0xffffffffu, send, o);
+                        const float recv = __shfl_xor_sync(0xffffffffu, send, o, 32);
                         v[i] = keep + recv;
                     }
                 }
                 cnt = half;
             } else {
-                v[0] += __shfl_xor_sync(0xffffffffu, v[0], o);
+                v[0] += __shfl_xor_sync(0xffffffffu, v[0], o, 32);
             }
         }
         // lane l holds value j = l >> SH = qi * 4 + h; the head-0 lane of each query gathers heads 1-3
         const int j = lane >> SH, qi = j >> 2;
-        const float d1 = __shfl_sync(0xffffffffu, v[0], (lane + (1 << SH)) & 31);
-        const float d2 = __shfl_sync(0xffffffffu, v[0], (lane + (2 << SH)) & 31);
-        const float d3 = __shfl_sync(0xffffffffu, v[0], (lane + (3 << SH)) & 31);
+        const float d1 = __shfl_sync(0xffffffffu, v[0], (lane + (1 << SH)) & 31, 32);
+        const float d2 = __shfl_sync(0xffffffffu, v[0], (lane + (2 << SH)) & 31, 32);
+        const float d3 = __shfl_sync(0xffffffffu, v[0], (lane + (3 << SH)) & 31, 32);
         if ((j & 3) == 0 && (lane & ((1 << SH) - 1)) == 0 && qi < nq && b <= s_nbid_r[qi & (NQ - 1)]) {
             const float d[4] = {v[0], d1, d2, d3};
             float score = 0.0f;
@@ -3300,7 +3330,9 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     // Decode (no count) keeps the capacity rule and the original register width: nothing changes there.
 #if defined(__HIPCC__)
     const bool counted = active_blocks > 0;
-    const bool w64_512 = qsa_select_is_wave64_dev() && gfx906_topk_512_on();
+    const bool is_w64 = qsa_select_is_wave64_dev();
+    const bool w64_512 = is_w64 && gfx906_topk_512_on();
+    const bool w64_no_reg1024 = is_w64 && !w64_512;
     const int tk_t = w64_512 ? 512 : TK_T;
 #else
     // Turing: --max-context 262144 makes the stride 65538, even while a 131K prompt's active blocks fit in
@@ -3313,6 +3345,7 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     static const bool any_card = [] { const char* v = std::getenv("STRATA_TOPK_ACTIVE_ANY"); return v && v[0] == '1'; }();
     const bool counted = !capacity_guard && active_blocks > 0 && active_blocks <= max_blocks &&
                          (any_card || topk_active_turing_device());
+    constexpr bool w64_no_reg1024 = false;
     constexpr int tk_t = TK_T;
 #endif
     const int64_t reach = counted && active_blocks < max_blocks ? active_blocks : max_blocks;
@@ -3349,7 +3382,7 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         return v == nullptr || v[0] != '0';
     }();
     cudaStream_t st = (cudaStream_t) stream;
-    if (reach > fit || (turing_wide && counted && reach > 22528)) {   // past the register kernel's reach, or Turing's band
+    if (w64_no_reg1024 || reach > fit || (turing_wide && counted && reach > 22528)) {   // past the register kernel's reach, Turing's band, or gfx906 with 512-thr reg off
 #if !defined(__HIPCC__)
         if (counted && nq <= TS_MAXQ && reach > 28672 && topk_sample_on()) {   // one read of the scores (below ~115K cells the wide kernel is as fast)
             block_topk_sample_kernel<<<(unsigned) nq, TK_T, 0, st>>>(scores, steps, max_blocks, cap, ids);
@@ -3360,16 +3393,24 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     } else
 #if defined(__HIPCC__)
     if (w64_512) {
-        if (reach <= (int64_t) 512 * TK_PER)
+        if constexpr (TK_PER != TK_PER_MAX) {
+            if (reach <= (int64_t) 512 * TK_PER)
+                launch_topk_reg<TK_PER, 512>(scores, steps, max_blocks, cap, ids, (unsigned) nq, st);
+            else
+                launch_topk_reg<TK_PER_MAX, 512>(scores, steps, max_blocks, cap, ids, (unsigned) nq, st);
+        } else {
             launch_topk_reg<TK_PER, 512>(scores, steps, max_blocks, cap, ids, (unsigned) nq, st);
-        else
-            launch_topk_reg<TK_PER_MAX, 512>(scores, steps, max_blocks, cap, ids, (unsigned) nq, st);
+        }
     } else
 #endif
-    if (reach <= (int64_t) TK_T * TK_PER)
+    if constexpr (TK_PER != TK_PER_MAX) {
+        if (reach <= (int64_t) TK_T * TK_PER)
+            launch_topk_reg<TK_PER, TK_T>(scores, steps, max_blocks, cap, ids, (unsigned) nq, st);
+        else
+            launch_topk_reg<TK_PER_MAX, TK_T>(scores, steps, max_blocks, cap, ids, (unsigned) nq, st);
+    } else {
         launch_topk_reg<TK_PER, TK_T>(scores, steps, max_blocks, cap, ids, (unsigned) nq, st);
-    else
-        launch_topk_reg<TK_PER_MAX, TK_T>(scores, steps, max_blocks, cap, ids, (unsigned) nq, st);
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk: %s\n", cudaGetErrorString(e)); std::exit(1); }
 }

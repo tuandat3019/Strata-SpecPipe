@@ -216,6 +216,7 @@ struct Pending {
     DevicePtr data;
     DevicePtr packed;   // STRATA_Q8_PACKED=1 copy, or null
     bool inplace_packed = false;
+    bool is_shexp = false;
 };
 }
 
@@ -532,7 +533,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     strata::core::manifest::instance().tensors("dense", strata::gguf_type_name((uint32_t) tensor.type), 1, bytes);
                     if (packed) strata::core::manifest::instance().tensors("dense_packed_copy", "Q8_0", 1, bytes);
                 }
-                pending.push_back(Pending{&ref, (int) tensor.type, bytes, std::move(data), std::move(packed), do_inplace});
+                pending.push_back(Pending{&ref, (int) tensor.type, bytes, std::move(data), std::move(packed), do_inplace,
+                                          tensor.name.find("_shexp.") != std::string::npos});
             }
             if (strata::core::manifest::enabled()) {
                 const char* v = std::getenv("STRATA_HC_Q8");
@@ -674,7 +676,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             } else if (item.type == 12) {
                 strata::kernels::register_q4k_repack_w64(item.data.get(), (int) item.ref->ne0, (int) item.ref->ne1);
             }
-            if (rdna_dense_w32 && (item.type == 12 || item.type == 14)) {
+            if (rdna_dense_w32 && !item.is_shexp && (item.type == 12 || item.type == 14)) {
                 strata::kernels::rdna_dense_repack_w32_register(
                     rdna_cur_dev, item.data.get(), item.type, (int) item.ref->ne1, (int) item.ref->ne0, nullptr);
             }

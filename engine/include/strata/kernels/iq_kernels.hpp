@@ -212,6 +212,7 @@ bool iq_old_kernels();
 /// Sixvolts ExpertCache SoA repack helpers (pack-trunk40: Q4_K GU, Q4_K/Q6_K Down, 2048x512).
 void register_expert_cache_repack(const void* base, size_t total_bytes, int repack_mode, int device);
 void unregister_expert_cache_repack(const void* base);
+const void* set_expert_cache_repack_limit(const void* base, const void* limit);
 bool repack_expert_slot(int repack_mode, int gu_type, int d_type, int64_t n_embd, int64_t n_ff,
                         const void* raw_dev, void* repacked_dev, void* stream);
 bool unrepack_expert_slot(int repack_mode, int gu_type, int d_type, int64_t n_embd, int64_t n_ff,

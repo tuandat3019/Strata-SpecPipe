@@ -454,7 +454,9 @@ public:
     void set_handoff_slice(int src_T, int row_off) { pl_handoff_src_T_ = src_T; pl_handoff_row_off_ = row_off; }
     /// The commit without a host sync; `ss.ple_prev` advances now (host side).  A second call for the same window
     /// (after its state was restored) replays it with another count.
-    bool pl_commit_async(int n_keep, std::string& err, bool flush = true, int row0 = 0);
+    bool pl_commit_async(int n_keep, std::string& err, bool flush = true, int row0 = 0, bool defer_finalize = false);
+    /// Record `ev_commit_` and optionally flush `cs_` after extra commit / KV rollback ops complete on `cs_`.
+    bool pl_finalize_commit(bool flush, std::string& err);
     /// Commit single QSA KV row `src_row` (saved in `kcur_L_/vcur_L_`) at physical cell `step_[0].kStepPos` on `cs_`.
     bool pl_commit_kv_row(int src_row, std::string& err);
     /// Re-append QSA KV cache rows [from_row, keep_rows) from the retained per-layer kcur_L_/vcur_L_ of the last
