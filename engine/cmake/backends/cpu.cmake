@@ -17,7 +17,7 @@ macro(strata_cpu_kernels)
 #     worse opt-out.  `cpu_require_expert_support()` therefore refuses at startup on a CPU without the
 #     features, and the fallback exists for tests, exactly as P2.S3 specifies.
 # Plan v0.3 P6: speculation components that need no GPU.
-add_library(strata_spec STATIC src/spec/suffix_drafter.cpp src/spec/controller.cpp src/spec/draft_policy.cpp
+add_library(strata_spec STATIC src/spec/suffix_drafter.cpp src/spec/pack_bpe_codec.cpp src/spec/controller.cpp src/spec/draft_policy.cpp
             src/spec/draft_source.cpp)
 target_include_directories(strata_spec PUBLIC include)
 if(STRATA_BUILD_TESTS)
@@ -28,6 +28,10 @@ if(STRATA_BUILD_TESTS)
   add_executable(pcie_share_rule_test src/core/pcie_share_rule_test.cpp)
   target_include_directories(pcie_share_rule_test PRIVATE include)
   add_test(NAME pcie_share_rule_test COMMAND pcie_share_rule_test)
+  # STRATA_RDNA23: the RX 7900 XT and the RX 6700 XT only, by name; the PCI ID only without a model name (header only, no GPU)
+  add_executable(rdna23_match_test src/core/rdna23_match_test.cpp)
+  target_include_directories(rdna23_match_test PRIVATE include)
+  add_test(NAME rdna23_match_test COMMAND rdna23_match_test)
   add_executable(kpack_path_test src/core/kpack_path_test.cpp)   # #5060: the package's kpack archives for ROCM_KPACK_PATH
   target_include_directories(kpack_path_test PRIVATE include)
   add_test(NAME kpack_path_test COMMAND kpack_path_test)
@@ -83,6 +87,9 @@ if(STRATA_BUILD_TESTS)
     target_link_options(draft_policy_test PRIVATE /STACK:8388608)
   endif()
   add_test(NAME draft_policy_test COMMAND draft_policy_test)
+  add_executable(ubtree_test src/spec/ubtree_test.cpp)
+  target_include_directories(ubtree_test PRIVATE include)
+  add_test(NAME ubtree_test COMMAND ubtree_test)
   add_executable(window_rule_test src/spec/window_rule_test.cpp)   # which rule picks the window / whose q judges it, by the active draft source
   target_include_directories(window_rule_test PRIVATE include)
   add_test(NAME window_rule_test COMMAND window_rule_test)
@@ -650,6 +657,12 @@ if(STRATA_BUILD_TESTS)
     target_include_directories(direct_file_async_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_link_libraries(direct_file_async_test PRIVATE Threads::Threads)
     add_test(NAME direct_file_async_test COMMAND direct_file_async_test)
+  endif()
+  if(WIN32)
+    # #8132: DirectFile::open of a path in the ANSI code page (what main() gets from the command line) and of a UTF-8 path
+    add_executable(direct_file_ansi_path_win_test tests/platform/direct_file_ansi_path_win.cpp src/platform/direct_file.cpp)
+    target_include_directories(direct_file_ansi_path_win_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME direct_file_ansi_path_win_test COMMAND direct_file_ansi_path_win_test)
   endif()
   # --aux-cpus: the CPU-set derivation (pure) and the placement of live threads; header-only, no GPU
   add_executable(aux_cpus_test tests/platform/aux_cpus_test.cpp)
